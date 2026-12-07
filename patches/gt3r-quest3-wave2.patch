@@ -201,7 +201,7 @@ index 5a46804..e30fd93 100644
  
  // Mesh "body" (all materials), plus "body_env" (reflection passes) when
 diff --git a/src/formats/texture_pack.cpp b/src/formats/texture_pack.cpp
-index 3e6bdad..32e5f5c 100644
+index 3e6bdad..2be8abc 100644
 --- a/src/formats/texture_pack.cpp
 +++ b/src/formats/texture_pack.cpp
 @@ -13,6 +13,7 @@
@@ -221,7 +221,7 @@ index 3e6bdad..32e5f5c 100644
 +#else
 +constexpr u32 kDefaultMaxSide = Pack::kMaxSide;
 +#endif
-+std::atomic<u64> g_cache_bytes{Pack::kCacheBytes};
++std::atomic<u64> g_cache_bytes{512ull << 20};
 +std::atomic<u32> g_max_side{kDefaultMaxSide};
 +
 +std::vector<u32> downscale_box(u32 src_w, u32 src_h, const std::vector<u32>& src, u32 dst_w, u32 dst_h) {

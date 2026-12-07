@@ -135,7 +135,7 @@ struct Glb {
             case 5123: { u16 v; std::memcpy(&v, p + c * 2, 2); return normalized ? v / 65535.0f : float(v); }
             case 5121: { u8 v = p[c]; return normalized ? v / 255.0f : float(v); }
             case 5122: { s16 v; std::memcpy(&v, p + c * 2, 2); return normalized ? std::max(v / 32767.0f, -1.0f) : float(v); }
-            case 5120: { s8 v = s8(p[c]); return normalized ? std::max(v / 127.0f, -1.0f) : float(v); }
+            case 5120: { gt3r::s8 v = gt3r::s8(p[c]); return normalized ? std::max(v / 127.0f, -1.0f) : float(v); }
             }
             return 0;
         }
@@ -196,7 +196,7 @@ Glb parse_glb(ByteSpan file) {
         pos += 8;
         if (clen > total - pos) throw FormatError("glTF course: truncated chunk");
         if (ctype == 0x4E4F534Au && !has_json) { // "JSON"
-            g.doc = gt3r::json::parse(std::string_view(reinterpret_cast<const char*>(file.data() + pos), clen));
+            g.doc = gt3r::json::Value::parse(std::string_view(reinterpret_cast<const char*>(file.data() + pos), clen));
             has_json = true;
         } else if (ctype == 0x004E4942u) { // "BIN\0"
             g.bin = file.subspan(pos, clen);
