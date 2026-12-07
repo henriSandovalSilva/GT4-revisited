@@ -301,17 +301,136 @@ def downscale_rgba_premultiplied(image: Image.Image, dst_w: int, dst_h: int) -> 
     return Image.fromarray(out, mode="RGBA")
 
 
-def build_mip_chain(image: Image.Image) -> list[Image.Image]:
-    """Generate a full mipmap chain from base resolution down to 1x1."""
+_CASTANO_SUBSAMPLES = (0.125, 0.375, 0.625, 0.875)
+
+
+def _bilinear_alpha_coverage(alpha_f: np.ndarray, alpha_cutoff: float) -> float:
+    """Evaluate alpha-test coverage using Castaño's 4x4 bilinear sub-texel grid (matches GPU linear filtering)."""
+    if alpha_f.size == 0:
+        return 0.0
+    if float(alpha_f.min()) >= alpha_cutoff:
+        return 1.0
+    if float(alpha_f.max()) < alpha_cutoff:
+        return 0.0
+
+    # Clamp-to-edge neighbor arrays for bilinear interpolation across texel centers.
+    a00 = alpha_f
+    a10 = np.empty_like(alpha_f)
+    a10[:, :-1] = alpha_f[:, 1:]
+    a10[:, -1] = alpha_f[:, -1]
+
+    a01 = np.empty_like(alpha_f)
+    a01[:-1, :] = alpha_f[1:, :]
+    a01[-1, :] = alpha_f[-1, :]
+
+    a11 = np.empty_like(alpha_f)
+    a11[:-1, :-1] = alpha_f[1:, 1:]
+    a11[:-1, -1] = alpha_f[1:, -1]
+    a11[-1, :-1] = alpha_f[-1, 1:]
+    a11[-1, -1] = alpha_f[-1, -1]
+
+    hits = 0
+    for u in _CASTANO_SUBSAMPLES:
+        iu = 1.0 - u
+        top = iu * a00 + u * a10
+        bot = iu * a01 + u * a11
+        for v in _CASTANO_SUBSAMPLES:
+            hits += int(np.count_nonzero(((1.0 - v) * top + v * bot) >= alpha_cutoff))
+    return hits / float(alpha_f.size * len(_CASTANO_SUBSAMPLES) * len(_CASTANO_SUBSAMPLES))
+
+
+def alpha_coverage(image: Image.Image, alpha_cutoff: float = 0.5) -> float:
+    """Return GPU-equivalent bilinear alpha-test coverage fraction at `alpha_cutoff`."""
+    arr = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+    alpha_f = arr[:, :, 3].astype(np.float32) / 255.0
+    return _bilinear_alpha_coverage(alpha_f, alpha_cutoff)
+
+
+def preserve_alpha_coverage(
+    mip_image: Image.Image,
+    target_coverage: float,
+    alpha_cutoff: float = 0.5,
+    *,
+    max_scale: float = 16.0,
+    iterations: int = 16,
+) -> Image.Image:
+    """Scale mip alpha channel (Castaño method) so bilinear coverage at alpha_cutoff matches mip 0.
+
+    Prevents alpha-tested MASK geometry (fences, foliage, trees) from thinning out and vanishing
+    at distance when Lanczos downscaling averages thin opaque features with transparent neighbors.
+    """
+    if not (0.0 < alpha_cutoff < 1.0) or not (0.0 < target_coverage < 1.0):
+        return mip_image
+
+    rgba = mip_image.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8)
+    alpha_u8 = arr[:, :, 3].astype(np.float32)
+    if float(alpha_u8.max()) <= 0.0:
+        return rgba
+
+    cur_cov = _bilinear_alpha_coverage(alpha_u8 / 255.0, alpha_cutoff)
+    if abs(cur_cov - target_coverage) <= 1e-4:
+        return rgba
+
+    if cur_cov < target_coverage:
+        lo, hi = 1.0, max(1.0, float(max_scale))
+    else:
+        lo, hi = 0.0, 1.0
+
+    best_scale = 1.0
+    best_err = abs(cur_cov - target_coverage)
+
+    for _ in range(iterations):
+        mid = 0.5 * (lo + hi)
+        scaled_f = np.clip(np.rint(alpha_u8 * mid), 0.0, 255.0) / 255.0
+        cov = _bilinear_alpha_coverage(scaled_f, alpha_cutoff)
+        err = abs(cov - target_coverage)
+        if err < best_err - 1e-9 or (abs(err - best_err) <= 1e-9 and abs(mid - 1.0) < abs(best_scale - 1.0)):
+            best_err = err
+            best_scale = mid
+        if cov < target_coverage:
+            lo = mid
+        else:
+            hi = mid
+
+    if abs(best_scale - 1.0) <= 1e-4:
+        return rgba
+
+    out = arr.copy()
+    out[:, :, 3] = np.clip(np.rint(alpha_u8 * best_scale), 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(out, mode="RGBA")
+
+
+def build_mip_chain(
+    image: Image.Image,
+    *,
+    alpha_cutoff: float | None = 0.5,
+) -> list[Image.Image]:
+    """Generate a full mipmap chain from base resolution down to 1x1.
+
+    When `alpha_cutoff` is set (default 0.5) and mip 0 has partial alpha coverage
+    (0 < coverage < 1), each downscaled mip level applies Castaño alpha-coverage
+    preservation while keeping the underlying premultiplied downscale chain unscaled.
+    """
     base = image.convert("RGBA")
     w, h = base.size
     levels = [base]
+
+    target_cov: float | None = None
+    if alpha_cutoff is not None and 0.0 < alpha_cutoff < 1.0:
+        cov0 = alpha_coverage(base, alpha_cutoff)
+        if 0.0 < cov0 < 1.0:
+            target_cov = cov0
+
     cur = base
     while w > 1 or h > 1:
         w = max(1, w >> 1)
         h = max(1, h >> 1)
         cur = downscale_rgba_premultiplied(cur, w, h)
-        levels.append(cur)
+        if target_cov is not None and alpha_cutoff is not None:
+            levels.append(preserve_alpha_coverage(cur, target_cov, alpha_cutoff))
+        else:
+            levels.append(cur)
     return levels
 
 
@@ -403,10 +522,11 @@ def image_to_ktx2(
     astcenc_bin: str | Path | None = None,
     allow_fallback: bool = False,
     generate_mipmaps: bool = True,
+    alpha_cutoff: float | None = 0.5,
 ) -> bytes:
     """Convert a PIL Image to a complete KTX2 v2 ASTC 4x4/6x6 byte payload with mipmaps."""
     base = image.convert("RGBA")
-    mip_images = build_mip_chain(base) if generate_mipmaps else [base]
+    mip_images = build_mip_chain(base, alpha_cutoff=alpha_cutoff) if generate_mipmaps else [base]
     encoded = [
         encode_image_level_astc(
             mip,
@@ -528,6 +648,7 @@ def write_ktx2_file(
     astcenc_bin: str | Path | None = None,
     allow_fallback: bool = False,
     generate_mipmaps: bool = True,
+    alpha_cutoff: float | None = 0.5,
 ) -> int:
     """Encode `image` to KTX2 ASTC and write to `output_path`. Returns bytes written."""
     payload = image_to_ktx2(
@@ -538,6 +659,7 @@ def write_ktx2_file(
         astcenc_bin=astcenc_bin,
         allow_fallback=allow_fallback,
         generate_mipmaps=generate_mipmaps,
+        alpha_cutoff=alpha_cutoff,
     )
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)

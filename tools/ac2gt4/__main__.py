@@ -34,6 +34,43 @@ def _find_car_kn5(car_dir: Path) -> Path:
     return candidates[0]
 
 
+def _find_car_lod_kn5s(car_dir: Path, main_kn5: Path) -> Dict[str, Path]:
+    """Locate native AC car LOD_B (lod1) and LOD_C (lod2) .kn5 files alongside main_kn5."""
+    candidates = [
+        p for p in sorted(car_dir.glob("*.kn5"))
+        if p != main_kn5 and "collider" not in p.stem.lower()
+    ]
+    if not candidates:
+        return {}
+
+    base_stem = main_kn5.stem.lower()
+    for suf in ("_lod_a", "_a"):
+        if base_stem.endswith(suf):
+            base_stem = base_stem[: -len(suf)]
+            break
+
+    by_stem = {p.stem.lower(): p for p in candidates}
+    found: Dict[str, Path] = {}
+    for lod_name, suffixes in (("lod1", ("_lod_b", "_b")), ("lod2", ("_lod_c", "_c"))):
+        match: Optional[Path] = None
+        for suf in suffixes:
+            exact = by_stem.get(f"{base_stem}{suf}")
+            if exact is not None:
+                match = exact
+                break
+        if match is None:
+            for suf in suffixes:
+                for p in candidates:
+                    if p.stem.lower().endswith(suf):
+                        match = p
+                        break
+                if match is not None:
+                    break
+        if match is not None:
+            found[lod_name] = match
+    return found
+
+
 def _find_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Path:
     """Locate the main track .kn5 (fallback when no models.ini is present)."""
     candidates = sorted(track_dir.glob("*.kn5"))
@@ -261,12 +298,23 @@ def convert_car_dir(
     kn5_path = _find_car_kn5(car_dir)
     kn5 = parse_kn5(kn5_path)
 
+    lod_kn5s: Dict[str, Kn5File] = {}
+    lod_warnings: List[str] = []
+    for lod_name, lod_path in _find_car_lod_kn5s(car_dir, kn5_path).items():
+        try:
+            lod_kn5s[lod_name] = parse_kn5(lod_path)
+        except (Kn5Error, OSError) as exc:
+            lod_warnings.append(f"Skipped {lod_name} ({lod_path.name}): {exc}")
+
     cars_out = out_dir / "cars"
     cars_out.mkdir(parents=True, exist_ok=True)
     glb_path = cars_out / f"{car_label}.glb"
     ini_path = cars_out / f"{car_label}.ini"
 
-    report = convert_car_kn5_to_glb(kn5, glb_path, max_tex_dim=max_tex)
+    report = convert_car_kn5_to_glb(
+        kn5, glb_path, max_tex_dim=max_tex, lod_kn5s=lod_kn5s or None
+    )
+    report.warnings.extend(lod_warnings)
     ini_text = generate_car_ini(
         label=car_label,
         car=car_data,
@@ -387,7 +435,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(
                 f"ac2gt4 car OK -> {out_dir} "
                 f"(meshes={rep.meshes_written}, textures={rep.textures_written}, "
-                f"steering_wheel={rep.has_steering_wheel}, interior={rep.has_interior})"
+                f"steering_wheel={rep.has_steering_wheel}, interior={rep.has_interior}, "
+                f"lods={rep.lods_written})"
             )
         else:
             rep = convert_track_dir(

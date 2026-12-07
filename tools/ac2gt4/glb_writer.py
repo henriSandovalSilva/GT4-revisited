@@ -74,6 +74,7 @@ class ConversionReport:
     col_decimated: bool = False
     has_steering_wheel: bool = False
     has_interior: bool = False
+    lods_written: List[str] = field(default_factory=list)
     start_markers: int = 0
     checkpoints: int = 0
     warnings: List[str] = field(default_factory=list)
@@ -298,15 +299,20 @@ def _build_materials_and_textures(
     builder: _GlbBuilder,
     max_tex_dim: int,
     report: ConversionReport,
+    tex_by_name: Optional[Dict[str, int]] = None,
 ) -> Dict[int, int]:
     """Convert KN5 textures & materials into glTF embedded PNGs & PBR materials."""
-    tex_by_name: Dict[str, int] = {}
+    if tex_by_name is None:
+        tex_by_name = {}
     for kn5_tex in kn5.textures:
         if not kn5_tex.data:
             continue
+        key = kn5_tex.name.lower()
+        if key in tex_by_name:
+            continue
         png_bytes, _w, _h = optimize_texture_to_png(kn5_tex.data, max_dim=max_tex_dim, name=kn5_tex.name)
         tex_idx = builder.add_image_png(png_bytes, kn5_tex.name)
-        tex_by_name[kn5_tex.name.lower()] = tex_idx
+        tex_by_name[key] = tex_idx
     report.textures_written = len(tex_by_name)
 
     mat_map: Dict[int, int] = {}
@@ -322,9 +328,11 @@ def _build_materials_and_textures(
             "metallicFactor": 0.1,
             "roughnessFactor": 0.7,
         }
-        diff_tex = km.get_texture("txDiffuse", "txMaps", "txDetail")
-        if diff_tex and diff_tex.lower() in tex_by_name:
-            pbr["baseColorTexture"] = {"index": tex_by_name[diff_tex.lower()]}
+        for slot_name in ("txDiffuse", "txDetail", "txMaps"):
+            diff_tex = km.get_texture(slot_name)
+            if diff_tex and diff_tex.lower() in tex_by_name:
+                pbr["baseColorTexture"] = {"index": tex_by_name[diff_tex.lower()]}
+                break
 
         ks_diff = km.get_property("ksDiffuse")
         if ks_diff is not None and 0.05 <= ks_diff.value_a <= 1.0:
@@ -343,7 +351,7 @@ def _build_materials_and_textures(
 
         mat_map[idx] = builder.add_material(mat_dict)
 
-    report.materials_written = len(mat_map)
+    report.materials_written += len(mat_map)
     return mat_map
 
 
@@ -396,11 +404,15 @@ def convert_car_kn5_to_glb(
     kn5: Kn5File,
     out_path: Path | str,
     max_tex_dim: int = 1024,
+    lod_kn5s: Optional[Dict[str, Kn5File]] = None,
 ) -> ConversionReport:
-    """Convert an Assetto Corsa car .kn5 to a GT4 Revisited .glb."""
+    """Convert an Assetto Corsa car .kn5 (and optional lod1/lod2 .kn5s) to a GT4 Revisited .glb."""
     report = ConversionReport()
     builder = _GlbBuilder()
-    mat_map = _build_materials_and_textures(kn5, builder, max_tex_dim=max_tex_dim, report=report)
+    tex_by_name: Dict[str, int] = {}
+    mat_map = _build_materials_and_textures(
+        kn5, builder, max_tex_dim=max_tex_dim, report=report, tex_by_name=tex_by_name
+    )
 
     steer_nodes: List[Tuple[Kn5Node, Tuple[float, ...]]] = []
     interior_nodes: List[Tuple[Kn5Node, Tuple[float, ...]]] = []
@@ -502,6 +514,23 @@ def convert_car_kn5_to_glb(
         if int_children:
             builder.add_node(name="interior", children=int_children, is_root=True)
             report.has_interior = True
+
+    # Emit native AC car LODs (_lod_b -> lod1, _lod_c -> lod2) matching gltf.cpp separate_lods
+    if lod_kn5s:
+        for lod_name in ("lod1", "lod2"):
+            lod_kn5 = lod_kn5s.get(lod_name)
+            if lod_kn5 is None:
+                continue
+            lod_mat_map = _build_materials_and_textures(
+                lod_kn5, builder, max_tex_dim=max_tex_dim, report=report, tex_by_name=tex_by_name
+            )
+            lod_children: List[int] = []
+            _emit_kn5_subtree_local(
+                lod_kn5.root, IDENTITY_MAT4, builder, lod_mat_map, report, lod_children
+            )
+            if lod_children:
+                builder.add_node(name=lod_name, children=lod_children, is_root=True)
+                report.lods_written.append(lod_name)
 
     Path(out_path).write_bytes(builder.to_glb_bytes())
     return report

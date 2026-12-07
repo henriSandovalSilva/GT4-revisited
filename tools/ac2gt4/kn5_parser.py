@@ -55,10 +55,11 @@ class Kn5Material:
     textures: List[Kn5TextureMapping] = field(default_factory=list)
 
     def get_texture(self, *slot_names: str) -> Optional[str]:
-        wanted = {s.lower() for s in slot_names}
-        for mapping in self.textures:
-            if mapping.name.lower() in wanted and mapping.texture:
-                return mapping.texture
+        for slot_name in slot_names:
+            target = slot_name.lower()
+            for mapping in self.textures:
+                if mapping.name.lower() == target and mapping.texture:
+                    return mapping.texture
         return None
 
     def get_property(self, name: str) -> Optional[Kn5MaterialProperty]:

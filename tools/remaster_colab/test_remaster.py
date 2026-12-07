@@ -185,6 +185,33 @@ class TestKtx2BinaryIntegrity(unittest.TestCase):
         with self.assertRaises(ValueError):
             ktx2_writer.write_ktx2([b"\x00" * 16], 8192, 64, "4x4")
 
+    def test_build_mip_chain_preserves_alpha_coverage_for_mask_fence(self) -> None:
+        # 128x128 chainlink/wire fence mask: 1px vertical bars every 8 cols + 1px horizontal wires every 8 rows
+        # (~23.4% coverage at alphaCutoff=0.5). Thin 1px features drop below 0.5 quickly under Lanczos downscaling.
+        arr = np.zeros((128, 128, 4), dtype=np.uint8)
+        arr[:, ::8] = (200, 210, 220, 255)
+        arr[::8, :] = (200, 210, 220, 255)
+        fence = Image.fromarray(arr, mode="RGBA")
+        cov0 = ktx2_writer.alpha_coverage(fence, 0.5)
+        self.assertGreater(cov0, 0.18)
+        self.assertLess(cov0, 0.30)
+
+        # Without Castaño preservation, mip 1 and mip 2 lose almost all coverage (fence vanishes at distance).
+        raw_mips = ktx2_writer.build_mip_chain(fence, alpha_cutoff=None)
+        self.assertLess(ktx2_writer.alpha_coverage(raw_mips[2], 0.5), 0.02)
+
+        # With default Castaño coverage preservation (alpha_cutoff=0.5), mips 1..3 keep fence coverage close to mip 0.
+        preserved_mips = ktx2_writer.build_mip_chain(fence, alpha_cutoff=0.5)
+        self.assertEqual(len(preserved_mips), ktx2_writer.expected_mip_count(128, 128))
+        for lvl in (1, 2, 3):
+            cov = ktx2_writer.alpha_coverage(preserved_mips[lvl], 0.5)
+            self.assertAlmostEqual(cov, cov0, delta=0.08, msg=f"Mip {lvl} drifted from mip 0 coverage ({cov} vs {cov0})")
+            # Visible pixels keep clean straight RGB (no dark halo).
+            lvl_arr = np.asarray(preserved_mips[lvl])
+            vis = lvl_arr[:, :, 3] >= 128
+            self.assertTrue(np.any(vis), f"Mip {lvl} has no visible alpha-tested pixels")
+            self.assertGreaterEqual(int(lvl_arr[:, :, 0][vis].min()), 180)
+
 
 class TestEndToEndPackAndZip(unittest.TestCase):
     def test_pack_directory_and_create_mod_zip(self) -> None:

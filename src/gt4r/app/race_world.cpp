@@ -1692,8 +1692,9 @@ render::DrawOptions draw_options(const race::CourseScene& course, float far, boo
         o.panorama[0] = env.panorama[0], o.panorama[1] = env.panorama[1];
     }
     const float* sky = course.sky_color();
+    const float* horizon = course.horizon_color();
     const float* ground = course.ground_color();
-    for (int i = 0; i < 3; ++i) o.env_sky[i] = sky[i], o.env_horizon[i] = ground[i], o.env_ground[i] = ground[i];
+    for (int i = 0; i < 3; ++i) o.env_sky[i] = sky[i], o.env_horizon[i] = horizon[i], o.env_ground[i] = ground[i];
     // The cars' reflection passes: weighted C0 + C1 min(cos, 0) with the course's C0 = Env0 +0x34 and C1 = +0x34 x +0x30 (put on the
     // passes' own rows: CarVisual's weigh_reflections); a pass without rows takes 1 + +0x30 min(cos, 0) here, at full strength.
     o.reflection_fresnel = 0.8f;

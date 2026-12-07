@@ -518,6 +518,131 @@ class TestAc2Gt4(unittest.TestCase):
                         hits += 1
             self.assertEqual(hits, total, f"Expected 100% watertight coverage, got {hits}/{total}")
 
+    def test_material_get_texture_strict_priority_over_kn5_order(self) -> None:
+        # Regression test: txMaps listed before txDiffuse in KN5 must never hijack baseColorTexture.
+        mat = Kn5Material(
+            name="body_paint",
+            shader="ksPerPixelMultiMap",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+            textures=[
+                Kn5TextureMapping("txMaps", 0, "spec_maps.png"),
+                Kn5TextureMapping("txDetail", 1, "detail.png"),
+                Kn5TextureMapping("txDiffuse", 2, "albedo.png"),
+            ],
+        )
+        self.assertEqual(mat.get_texture("txDiffuse", "txMaps", "txDetail"), "albedo.png")
+        self.assertEqual(mat.get_texture("txDetail", "txMaps"), "detail.png")
+        self.assertEqual(mat.get_texture("txNormal", "txMaps"), "spec_maps.png")
+
+        albedo_png = _make_png(16, 16, (220, 30, 30, 255))
+        maps_png = _make_png(16, 16, (40, 200, 80, 255))
+        root = Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("BODY", 0)])
+        kn5 = Kn5File(
+            version=6,
+            textures=[
+                Kn5Texture("spec_maps.png", 1, maps_png),
+                Kn5Texture("albedo.png", 1, albedo_png),
+            ],
+            materials=[mat],
+            root=root,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "prio.glb"
+            convert_car_kn5_to_glb(kn5, glb_path)
+            doc, _ = _parse_glb_chunks(glb_path.read_bytes())
+            tex_idx = doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            img_idx = doc["textures"][tex_idx]["source"]
+            self.assertEqual(doc["images"][img_idx]["name"], "albedo.png")
+
+    def test_car_cli_loads_native_lod_b_and_lod_c(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            car_dir = root_tmp / "gt3_lod_car"
+            (car_dir / "data").mkdir(parents=True)
+            (car_dir / "data" / "car.ini").write_text(
+                "[INFO]\nSCREEN_NAME=GT3 LOD Test\n[BASIC]\nTOTALMASS=1250\n",
+                encoding="utf-8",
+            )
+            livery_png = _make_png(32, 32, (200, 50, 50, 255))
+            lod1_extra_png = _make_png(16, 16, (50, 50, 200, 255))
+            mat_main = Kn5Material(
+                name="paint",
+                shader="ksPerPixelReflection",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                textures=[Kn5TextureMapping("txDiffuse", 0, "livery.png")],
+            )
+            mat_lod1_extra = Kn5Material(
+                name="lod1_mat",
+                shader="ksPerPixel",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                textures=[Kn5TextureMapping("txDiffuse", 0, "lod1_extra.png")],
+            )
+
+            kn5_a = Kn5File(
+                version=6,
+                textures=[Kn5Texture("livery.png", 1, livery_png)],
+                materials=[mat_main],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("BODY_LOD0", 0, size=4.0)]),
+            )
+            kn5_b = Kn5File(
+                version=6,
+                textures=[
+                    Kn5Texture("livery.png", 1, livery_png),
+                    Kn5Texture("lod1_extra.png", 1, lod1_extra_png),
+                ],
+                materials=[mat_main, mat_lod1_extra],
+                root=Kn5Node(
+                    node_class=1,
+                    name="ROOT_B",
+                    children=[
+                        _quad_mesh("BODY_LOD1", 1, size=4.0),
+                        Kn5Node(node_class=1, name="WHEEL_LF", children=[_quad_mesh("rim_b", 0, size=0.6)]),
+                    ],
+                ),
+            )
+            kn5_c = Kn5File(
+                version=6,
+                textures=[Kn5Texture("livery.png", 1, livery_png)],
+                materials=[mat_main],
+                root=Kn5Node(
+                    node_class=1,
+                    name="ROOT_C",
+                    children=[
+                        _quad_mesh("BODY_LOD2", 0, size=4.0),
+                        _quad_mesh("COLLIDER", 0, size=4.0),
+                    ],
+                ),
+            )
+            (car_dir / "gt3_lod_car.kn5").write_bytes(write_kn5_bytes(kn5_a))
+            (car_dir / "gt3_lod_car_lod_b.kn5").write_bytes(write_kn5_bytes(kn5_b))
+            (car_dir / "gt3_lod_car_lod_c.kn5").write_bytes(write_kn5_bytes(kn5_c))
+
+            out_dir = root_tmp / "out_lod_car"
+            rc = cli_main(["car", str(car_dir), "-o", str(out_dir)])
+            self.assertEqual(rc, 0)
+
+            glb_path = out_dir / "cars" / "gt3_lod_car.glb"
+            doc, _ = _parse_glb_chunks(glb_path.read_bytes())
+            nodes_by_name = {n["name"]: n for n in doc["nodes"]}
+            scene_root_names = {doc["nodes"][i]["name"] for i in doc["scenes"][0]["nodes"]}
+
+            self.assertIn("lod1", scene_root_names)
+            self.assertIn("lod2", scene_root_names)
+            lod1_child_names = {doc["nodes"][i]["name"] for i in nodes_by_name["lod1"]["children"]}
+            lod2_child_names = {doc["nodes"][i]["name"] for i in nodes_by_name["lod2"]["children"]}
+            self.assertIn("BODY_LOD1", lod1_child_names)
+            self.assertIn("BODY_LOD2", lod2_child_names)
+            self.assertNotIn("WHEEL_LF", nodes_by_name)
+            self.assertNotIn("COLLIDER", nodes_by_name)
+            # Shared livery.png deduplicated across LOD0/LOD1/LOD2; only livery.png + lod1_extra.png embedded
+            self.assertEqual(len(doc["images"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
