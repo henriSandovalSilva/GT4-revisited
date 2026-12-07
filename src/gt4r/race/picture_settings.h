@@ -56,4 +56,8 @@ PictureSettings::Correction screen_correction(float b, float k, float saturation
 // monochrome); any other: as it is.
 PictureSettings::Correction photo_filter(PictureSettings::Correction c, int filter);
 
+// Applies a calibrated Blender AgX Punchy filmic S-curve into a 256-entry PostGrade LUT
+// (shader-free: uses the existing gt3_grade own_table pass with zero extra GPU cost).
+void apply_filmic_tone(gt3r::render::DrawOptions::PostGrade& g);
+
 } // namespace gt4r::race

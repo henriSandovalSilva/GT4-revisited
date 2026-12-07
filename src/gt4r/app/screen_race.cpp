@@ -2737,7 +2737,12 @@ public:
             if (const gt3r::race::SunParams& env = world_->course().env(); env.has_env && env.grade)
                 grade = race::correction_grade(env.grade_g.data(), env.grade_black, env.grade_white, env.saturation, 235), grade.on = true;
         }
-        world_->set_grade(dive ? dive_.grade(grade) : grade);
+        gt3r::render::DrawOptions::PostGrade final_grade = dive ? dive_.grade(grade) : grade;
+#if GT3R_XR
+        if (const gt3r::xr::Session* x = app_->xr(); x && x->settings().filmic_tone)
+            race::apply_filmic_tone(final_grade);
+#endif
+        world_->set_grade(final_grade);
         world_->set_trail(dive && effect_settings_.trail ? std::min(dive_.trail(), 0.8f) : 0.0f);
         race::ViewPose pose = current_pose(shown(), look_back);
         // (A cut is shown at once: two shots of one trackside camera stand too close together for blend_poses to tell.)
@@ -3192,6 +3197,10 @@ public:
             auto grade = picture_settings(true).grade();
             if (const gt3r::race::SunParams& env = world_->course().env(); env.has_env && env.grade)
                 grade = race::correction_grade(env.grade_g.data(), env.grade_black, env.grade_white, env.saturation, 235), grade.on = true;
+#if GT3R_XR
+            if (const gt3r::xr::Session* x = app_->xr(); x && x->settings().filmic_tone)
+                race::apply_filmic_tone(grade);
+#endif
             world_->set_grade(grade);
             world_->set_trail(0);
             world_->set_dissolve(false, 0, false);

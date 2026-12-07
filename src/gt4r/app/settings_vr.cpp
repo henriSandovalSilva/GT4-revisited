@@ -147,6 +147,12 @@ void vr_display_rows(App& app, PageRows& rows) {
             if (std::abs(kScreenRes[i] - s.screen_resolution) < std::abs(kScreenRes[sri] - s.screen_resolution)) sri = i;
         vr.choice(tr(pt, "Qualidade da tela 2D", "2D Screen Quality"), {"720p", "1080p", "1440p"}, sri,
                   [set](size_t i) { set([&](Settings& n) { n.screen_resolution = kScreenRes[i]; }); });
+        vr.choice(tr(pt, "Tela 2D curva (cinema)", "Curved 2D screen"),
+                  {tr(pt, "Plana", "Flat"), tr(pt, "Curva", "Curved")}, s.curved_screen ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.curved_screen = i == 1; }); });
+        vr.choice(tr(pt, "Cor cinematográfica (AgX)", "Filmic tone (AgX)"),
+                  {tr(pt, "Desligada", "Off"), tr(pt, "Ligada", "On")}, s.filmic_tone ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.filmic_tone = i == 1; }); });
         const std::vector<float>& rates = x->refresh_rates();
         if (!rates.empty()) {
             std::vector<std::string> names;

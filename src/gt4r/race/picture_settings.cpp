@@ -3,6 +3,7 @@
 #include "base/ee_float.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -229,6 +230,71 @@ gt3r::render::DrawOptions::PostGrade correction_grade(const float gamma[3], floa
     for (size_t i = 0; i < 256; ++i)
         for (size_t c = 0; c < 3; ++c) g.table[i][c] = levels[i][c];
     return g;
+}
+
+void apply_filmic_tone(gt3r::render::DrawOptions::PostGrade& g) {
+    static const std::array<u8, 256> kAgxLut = [] {
+        // Blender AgX default contrast 6th-order polynomial (Benjamin Wrensch) over log2 EV
+        // [-12.47393, +4.026069], followed by a Punchy look blended for SDR racing fidelity
+        // (preserves pure black 0 and pure white 255, deepens shadows, rolls off highlights).
+        auto agx_poly = [](double t) {
+            const double t2 = t * t;
+            const double t4 = t2 * t2;
+            return 15.5 * t4 * t2 - 40.14 * t4 * t + 31.96 * t4 - 6.868 * t2 * t + 0.4298 * t2 + 0.1191 * t - 0.00232;
+        };
+        constexpr double kMinEv = -12.47393;
+        constexpr double kMaxEv = 4.026069;
+        auto raw = [&](double lin) {
+            const double ev = std::log2(std::max(lin, 1e-6));
+            const double t = std::clamp((ev - kMinEv) / (kMaxEv - kMinEv), 0.0, 1.0);
+            return std::clamp(agx_poly(t), 0.0, 1.0);
+        };
+        const double y0 = raw(0.0);
+        const double y1 = raw(1.0);
+        const double inv_span = (y1 > y0) ? 1.0 / (y1 - y0) : 1.0;
+
+        std::array<u8, 256> lut{};
+        for (size_t i = 0; i < 256; ++i) {
+            const double x = double(i) / 255.0;
+            const double lin = std::pow(x, 2.2);
+            const double y = std::clamp((raw(lin) - y0) * inv_span, 0.0, 1.0);
+            const double punchy = std::pow(y, 1.55);
+            const double out = std::clamp(x * 0.35 + punchy * 0.65, 0.0, 1.0);
+            lut[i] = u8(std::clamp(std::lround(out * 255.0), 0l, 255l));
+        }
+        return lut;
+    }();
+
+    if (!g.on) {
+        g.on = true;
+        g.black = 0.0f;
+        g.white = 1.0f;
+        g.saturation = 1.0f;
+        g.own_table = true;
+        for (size_t i = 0; i < 256; ++i) {
+            const u8 v = kAgxLut[i];
+            g.table[i] = {v, v, v};
+        }
+        return;
+    }
+
+    if (!g.own_table) {
+        const float d = g.white - g.black;
+        const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+        for (size_t i = 0; i < 256; ++i) {
+            float t = (float(i) / 255.0f - g.black) * inv;
+            if (i > 0) t = std::clamp(t, 0.0f, 1.0f);
+            for (size_t c = 0; c < 3; ++c) {
+                const float k = std::clamp(g.curve[c], 0.0f, 1.0f);
+                const float v = std::floor(std::clamp(255.0f * (t * t + 2.0f * k * t * (1.0f - t)), 0.0f, 255.0f));
+                g.table[i][c] = u8(v);
+            }
+        }
+        g.own_table = true;
+    }
+
+    for (size_t i = 0; i < 256; ++i)
+        for (size_t c = 0; c < 3; ++c) g.table[i][c] = kAgxLut[g.table[i][c]];
 }
 
 } // namespace gt4r::race
