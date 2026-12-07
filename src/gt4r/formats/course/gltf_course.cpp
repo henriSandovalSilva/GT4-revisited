@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <compare>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -26,7 +27,51 @@ using gt3r::json::Value;
 namespace scene = gt3r::scene;
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kScenerySectorSize = 120.0f;
 constexpr u32 kMaxCourseTextureDim = 4096;
+#ifdef __ANDROID__
+constexpr u32 kSceneryTextureMaxDim = 1024;
+constexpr u32 kSkyTextureMaxDim = 2048;
+#else
+constexpr u32 kSceneryTextureMaxDim = kMaxCourseTextureDim;
+constexpr u32 kSkyTextureMaxDim = kMaxCourseTextureDim;
+#endif
+
+// Repeatedly halves an RGBA8 image with a 2x2 box filter until both dimensions fit in max_dim.
+bool downscale_to_max_dim(gt3r::PngImage& img, u32 max_dim) {
+    bool scaled = false;
+    while (img.width > max_dim || img.height > max_dim) {
+        const u32 w = img.width;
+        const u32 h = img.height;
+        const u32 hw = std::max(1u, w / 2);
+        const u32 hh = std::max(1u, h / 2);
+        std::vector<u32> next(size_t(hw) * hh);
+        for (u32 y = 0; y < hh; ++y) {
+            const u32 y0 = std::min(2 * y, h - 1);
+            const u32 y1 = std::min(2 * y + 1, h - 1);
+            const u32* row0 = img.rgba.data() + size_t(y0) * w;
+            const u32* row1 = img.rgba.data() + size_t(y1) * w;
+            u32* dst = next.data() + size_t(y) * hw;
+            for (u32 x = 0; x < hw; ++x) {
+                const u32 x0 = std::min(2 * x, w - 1);
+                const u32 x1 = std::min(2 * x + 1, w - 1);
+                const u32 p0 = row0[x0], p1 = row0[x1], p2 = row1[x0], p3 = row1[x1];
+                u32 c = 0;
+                for (int shift = 0; shift < 32; shift += 8) {
+                    const u32 sum = ((p0 >> shift) & 0xFFu) + ((p1 >> shift) & 0xFFu) +
+                                    ((p2 >> shift) & 0xFFu) + ((p3 >> shift) & 0xFFu) + 2u;
+                    c |= (sum >> 2) << shift;
+                }
+                dst[x] = c;
+            }
+        }
+        img.width = hw;
+        img.height = hh;
+        img.rgba = std::move(next);
+        scaled = true;
+    }
+    return scaled;
+}
 
 void put32(Bytes& b, size_t o, u32 v) {
     if (o + 4 <= b.size())
@@ -668,8 +713,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     const Value& j_samplers = g.doc["samplers"];
     std::vector<int> tex_to_scenery(j_textures.size(), -1);
     std::vector<int> tex_to_sky(j_textures.size(), -1);
+    size_t downscaled_textures = 0;
 
-    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
+    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache, u32 max_dim) -> int {
         if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
         if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
         const Value& jt = j_textures[size_t(gltf_tex)];
@@ -686,6 +732,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         try {
             const ByteSpan img_bytes = g.view(ji["bufferView"].integer());
             gt3r::PngImage png = gt3r::decode_png(img_bytes, kMaxCourseTextureDim);
+            if (downscale_to_max_dim(png, max_dim)) ++downscaled_textures;
             scene::Texture t;
             t.name = ji["name"].string();
             t.width = png.width;
@@ -735,8 +782,154 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     std::vector<AiSample> ai_mesh_samples;
     std::vector<std::array<Vec3, 3>> wall_tris;
 
-    auto append_visual_node = [&](int mesh_idx, int node_id, const std::string& node_name, const Mat4& world,
-                                  scene::Model& target, std::vector<int>& tex_cache, bool force_unlit) {
+    struct SectorKey {
+        int x = 0;
+        int z = 0;
+        auto operator<=>(const SectorKey&) const = default;
+    };
+    struct MaterialKey {
+        bool blended = false;
+        u32 flags = 0;
+        int texture = -1;
+        int alpha_ref_milli = -1;
+        auto operator<=>(const MaterialKey&) const = default;
+    };
+    struct MaterialBucket {
+        float alpha_ref = -1.0f;
+        std::vector<u32> indices;
+    };
+    struct SectorBucket {
+        std::vector<scene::Vertex> vertices;
+        std::map<MaterialKey, MaterialBucket> materials;
+    };
+    std::map<SectorKey, SectorBucket> scenery_sectors;
+    size_t scenery_source_nodes = 0;
+
+    auto decode_primitive_material = [&](const Value& pr, scene::Model& target, std::vector<int>& tex_cache,
+                                         u32 tex_max_dim, bool force_unlit, float base_color[4], int& tex_idx,
+                                         u32& flags, float& alpha_ref, bool& unlit) {
+        base_color[0] = base_color[1] = base_color[2] = base_color[3] = 1.0f;
+        tex_idx = -1;
+        flags = 0;
+        alpha_ref = -1.0f;
+        unlit = force_unlit;
+        if (pr.has("material")) {
+            const int mi = pr["material"].integer();
+            if (mi >= 0 && size_t(mi) < j_materials.size()) {
+                const Value& mat = j_materials[size_t(mi)];
+                const Value& pbr = mat["pbrMetallicRoughness"];
+                if (pbr.is_object()) {
+                    if (pbr["baseColorFactor"].size() == 4)
+                        for (int k = 0; k < 4; ++k) base_color[k] = float(pbr["baseColorFactor"][size_t(k)].number());
+                    if (pbr["baseColorTexture"].is_object() && pbr["baseColorTexture"].has("index"))
+                        tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache, tex_max_dim);
+                }
+                if (mat["extensions"].is_object() && mat["extensions"].has("KHR_materials_unlit")) unlit = true;
+                if (mat["doubleSided"].boolean()) flags |= scene::kDoubleSided;
+                const std::string am = mat["alphaMode"].string();
+                if (am == "MASK") {
+                    flags |= scene::kAlphaTest;
+                    alpha_ref = mat.has("alphaCutoff") ? float(mat["alphaCutoff"].number()) : 0.5f;
+                } else if (am == "BLEND") {
+                    flags |= scene::kAlphaBlend | scene::kNoDepthWrite;
+                }
+            }
+        }
+        if (unlit) flags |= scene::kUnlit;
+    };
+
+    auto decode_primitive_geometry = [&](const Value& pr, const Mat4& world, const float base_color[4],
+                                         std::vector<scene::Vertex>& out_verts, std::vector<u32>& out_indices) -> bool {
+        const int mode = pr.has("mode") ? pr["mode"].integer() : 4;
+        if (mode != 4) return false;
+        const Value& attrs = pr["attributes"];
+        if (!attrs.has("POSITION")) return false;
+
+        const Glb::Accessor pos_acc = g.accessor(attrs["POSITION"].integer());
+        const bool has_norm = attrs.has("NORMAL");
+        const bool has_uv = attrs.has("TEXCOORD_0");
+        const bool has_col = attrs.has("COLOR_0");
+        const Glb::Accessor norm_acc = has_norm ? g.accessor(attrs["NORMAL"].integer()) : Glb::Accessor{};
+        const Glb::Accessor uv_acc = has_uv ? g.accessor(attrs["TEXCOORD_0"].integer()) : Glb::Accessor{};
+        const Glb::Accessor col_acc = has_col ? g.accessor(attrs["COLOR_0"].integer()) : Glb::Accessor{};
+
+        out_verts.clear();
+        out_verts.reserve(pos_acc.count);
+        for (size_t i = 0; i < pos_acc.count; ++i) {
+            scene::Vertex v;
+            const float lp[3] = {pos_acc.get(i, 0), pos_acc.get(i, 1), pos_acc.get(i, 2)};
+            world.point(lp, v.pos);
+            if (has_norm && i < norm_acc.count) {
+                const float ln[3] = {norm_acc.get(i, 0), norm_acc.get(i, 1), norm_acc.get(i, 2)};
+                world.dir(ln, v.normal);
+                const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+                if (nl > 1e-6f) v.normal[0] /= nl, v.normal[1] /= nl, v.normal[2] /= nl;
+            } else {
+                v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
+            }
+            if (has_uv && i < uv_acc.count) {
+                v.uv[0] = uv_acc.get(i, 0);
+                v.uv[1] = uv_acc.get(i, 1);
+            }
+            float cr = base_color[0], cg = base_color[1], cb = base_color[2], ca = base_color[3];
+            if (has_col && i < col_acc.count) {
+                cr *= col_acc.get(i, 0);
+                cg *= col_acc.get(i, 1);
+                cb *= col_acc.get(i, 2);
+                if (col_acc.comps >= 4) ca *= col_acc.get(i, 3);
+            }
+            v.color = rgba8(cr, cg, cb, ca);
+            out_verts.push_back(v);
+        }
+
+        const float det = world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
+                          world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
+                          world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
+        out_indices.clear();
+        if (pr.has("indices")) {
+            const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
+            out_indices.reserve(idx_acc.count);
+            for (size_t i = 0; i + 2 < idx_acc.count; i += 3) {
+                u32 a = idx_acc.index(i), b = idx_acc.index(i + 1), c = idx_acc.index(i + 2);
+                if (a < pos_acc.count && b < pos_acc.count && c < pos_acc.count) {
+                    if (det < 0.0f) std::swap(b, c);
+                    out_indices.push_back(a);
+                    out_indices.push_back(b);
+                    out_indices.push_back(c);
+                }
+            }
+        } else {
+            out_indices.reserve(pos_acc.count);
+            for (size_t i = 0; i + 2 < pos_acc.count; i += 3) {
+                u32 a = u32(i), b = u32(i + 1), c = u32(i + 2);
+                if (det < 0.0f) std::swap(b, c);
+                out_indices.push_back(a);
+                out_indices.push_back(b);
+                out_indices.push_back(c);
+            }
+        }
+        if (out_indices.empty()) return false;
+
+        // Compute flat normals if NORMAL was absent.
+        if (!has_norm) {
+            for (size_t i = 0; i + 2 < out_indices.size(); i += 3) {
+                scene::Vertex &va = out_verts[out_indices[i]];
+                scene::Vertex &vb = out_verts[out_indices[i + 1]];
+                scene::Vertex &vc = out_verts[out_indices[i + 2]];
+                const float ux = vb.pos[0] - va.pos[0], uy = vb.pos[1] - va.pos[1], uz = vb.pos[2] - va.pos[2];
+                const float vx = vc.pos[0] - va.pos[0], vy = vc.pos[1] - va.pos[1], vz = vc.pos[2] - va.pos[2];
+                float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+                const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nl > 1e-6f) {
+                    nx /= nl, ny /= nl, nz /= nl;
+                    for (scene::Vertex* p : {&va, &vb, &vc}) p->normal[0] = nx, p->normal[1] = ny, p->normal[2] = nz;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto append_sky_node = [&](int mesh_idx, int node_id, const std::string& node_name, const Mat4& world) {
         if (mesh_idx < 0 || size_t(mesh_idx) >= j_meshes.size()) return;
         const Value& jm = j_meshes[size_t(mesh_idx)];
         const Value& prims = jm["primitives"];
@@ -746,143 +939,125 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         out_mesh.name = node_name.empty() ? ("node_" + std::to_string(node_id)) : node_name;
         out_mesh.node = node_id;
 
+        std::vector<scene::Vertex> prim_verts;
+        std::vector<u32> prim_indices;
         for (size_t pi = 0; pi < prims.size(); ++pi) {
             const Value& pr = prims[pi];
-            const int mode = pr.has("mode") ? pr["mode"].integer() : 4;
-            if (mode != 4) continue;
-            const Value& attrs = pr["attributes"];
-            if (!attrs.has("POSITION")) continue;
-
-            const Glb::Accessor pos_acc = g.accessor(attrs["POSITION"].integer());
-            const bool has_norm = attrs.has("NORMAL");
-            const bool has_uv = attrs.has("TEXCOORD_0");
-            const bool has_col = attrs.has("COLOR_0");
-            const Glb::Accessor norm_acc = has_norm ? g.accessor(attrs["NORMAL"].integer()) : Glb::Accessor{};
-            const Glb::Accessor uv_acc = has_uv ? g.accessor(attrs["TEXCOORD_0"].integer()) : Glb::Accessor{};
-            const Glb::Accessor col_acc = has_col ? g.accessor(attrs["COLOR_0"].integer()) : Glb::Accessor{};
-
-            float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            float base_color[4];
             int tex_idx = -1;
             u32 flags = 0;
             float alpha_ref = -1.0f;
-            bool unlit = force_unlit;
-            if (pr.has("material")) {
-                const int mi = pr["material"].integer();
-                if (mi >= 0 && size_t(mi) < j_materials.size()) {
-                    const Value& mat = j_materials[size_t(mi)];
-                    const Value& pbr = mat["pbrMetallicRoughness"];
-                    if (pbr.is_object()) {
-                        if (pbr["baseColorFactor"].size() == 4)
-                            for (int k = 0; k < 4; ++k) base_color[k] = float(pbr["baseColorFactor"][size_t(k)].number());
-                        if (pbr["baseColorTexture"].is_object() && pbr["baseColorTexture"].has("index"))
-                            tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache);
-                    }
-                    if (mat["extensions"].is_object() && mat["extensions"].has("KHR_materials_unlit")) unlit = true;
-                    if (mat["doubleSided"].boolean()) flags |= scene::kDoubleSided;
-                    const std::string am = mat["alphaMode"].string();
-                    if (am == "MASK") {
-                        flags |= scene::kAlphaTest;
-                        alpha_ref = mat.has("alphaCutoff") ? float(mat["alphaCutoff"].number()) : 0.5f;
-                    } else if (am == "BLEND") {
-                        flags |= scene::kAlphaBlend | scene::kNoDepthWrite;
-                    }
-                }
-            }
-            if (unlit) flags |= scene::kUnlit;
+            bool unlit = true;
+            decode_primitive_material(pr, out.sky, tex_to_sky, kSkyTextureMaxDim, true, base_color, tex_idx, flags, alpha_ref, unlit);
+            if (!decode_primitive_geometry(pr, world, base_color, prim_verts, prim_indices)) continue;
 
             const u32 base_v = u32(out_mesh.vertices.size());
-            out_mesh.vertices.reserve(out_mesh.vertices.size() + pos_acc.count);
-            for (size_t i = 0; i < pos_acc.count; ++i) {
-                scene::Vertex v;
-                const float lp[3] = {pos_acc.get(i, 0), pos_acc.get(i, 1), pos_acc.get(i, 2)};
-                world.point(lp, v.pos);
-                if (has_norm && i < norm_acc.count) {
-                    const float ln[3] = {norm_acc.get(i, 0), norm_acc.get(i, 1), norm_acc.get(i, 2)};
-                    world.dir(ln, v.normal);
-                    const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
-                    if (nl > 1e-6f) v.normal[0] /= nl, v.normal[1] /= nl, v.normal[2] /= nl;
-                } else {
-                    v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
-                }
-                if (has_uv && i < uv_acc.count) {
-                    v.uv[0] = uv_acc.get(i, 0);
-                    v.uv[1] = uv_acc.get(i, 1);
-                }
-                float cr = base_color[0], cg = base_color[1], cb = base_color[2], ca = base_color[3];
-                if (has_col && i < col_acc.count) {
-                    cr *= col_acc.get(i, 0);
-                    cg *= col_acc.get(i, 1);
-                    cb *= col_acc.get(i, 2);
-                    if (col_acc.comps >= 4) ca *= col_acc.get(i, 3);
-                }
-                v.color = rgba8(cr, cg, cb, ca);
-                out_mesh.vertices.push_back(v);
-            }
-
-            const float det = world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
-                              world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
-                              world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
             const u32 first_idx = u32(out_mesh.indices.size());
-            if (pr.has("indices")) {
-                const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
-                out_mesh.indices.reserve(out_mesh.indices.size() + idx_acc.count);
-                for (size_t i = 0; i + 2 < idx_acc.count; i += 3) {
-                    u32 a = idx_acc.index(i), b = idx_acc.index(i + 1), c = idx_acc.index(i + 2);
-                    if (a < pos_acc.count && b < pos_acc.count && c < pos_acc.count) {
-                        if (det < 0.0f) std::swap(b, c);
-                        out_mesh.indices.push_back(base_v + a);
-                        out_mesh.indices.push_back(base_v + b);
-                        out_mesh.indices.push_back(base_v + c);
-                    }
-                }
-            } else {
-                for (size_t i = 0; i + 2 < pos_acc.count; i += 3) {
-                    u32 a = u32(i), b = u32(i + 1), c = u32(i + 2);
-                    if (det < 0.0f) std::swap(b, c);
-                    out_mesh.indices.push_back(base_v + a);
-                    out_mesh.indices.push_back(base_v + b);
-                    out_mesh.indices.push_back(base_v + c);
-                }
-            }
+            out_mesh.vertices.insert(out_mesh.vertices.end(), prim_verts.begin(), prim_verts.end());
+            out_mesh.indices.reserve(out_mesh.indices.size() + prim_indices.size());
+            for (u32 vi : prim_indices) out_mesh.indices.push_back(base_v + vi);
 
-            // Compute flat normals if NORMAL was absent.
-            if (!has_norm) {
-                for (size_t i = first_idx; i + 2 < out_mesh.indices.size(); i += 3) {
-                    scene::Vertex &va = out_mesh.vertices[out_mesh.indices[i]];
-                    scene::Vertex &vb = out_mesh.vertices[out_mesh.indices[i + 1]];
-                    scene::Vertex &vc = out_mesh.vertices[out_mesh.indices[i + 2]];
-                    const float ux = vb.pos[0] - va.pos[0], uy = vb.pos[1] - va.pos[1], uz = vb.pos[2] - va.pos[2];
-                    const float vx = vc.pos[0] - va.pos[0], vy = vc.pos[1] - va.pos[1], vz = vc.pos[2] - va.pos[2];
-                    float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (nl > 1e-6f) {
-                        nx /= nl, ny /= nl, nz /= nl;
-                        for (scene::Vertex* p : {&va, &vb, &vc}) p->normal[0] = nx, p->normal[1] = ny, p->normal[2] = nz;
-                    }
-                }
-            }
-
-            const u32 count = u32(out_mesh.indices.size()) - first_idx;
-            if (count == 0) continue;
             scene::Primitive p;
             p.first_index = first_idx;
-            p.index_count = count;
+            p.index_count = u32(prim_indices.size());
             p.texture = tex_idx;
             p.flags = flags;
             p.alpha_ref = alpha_ref;
-            if (!unlit) {
-                p.material.valid = true;
-                p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
-                p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
-            }
             out_mesh.primitives.push_back(p);
         }
 
-        if (!out_mesh.primitives.empty()) target.meshes.push_back(std::move(out_mesh));
+        if (!out_mesh.primitives.empty()) out.sky.meshes.push_back(std::move(out_mesh));
+    };
+
+    auto append_scenery_node = [&](int mesh_idx, const Mat4& world) {
+        if (mesh_idx < 0 || size_t(mesh_idx) >= j_meshes.size()) return;
+        const Value& jm = j_meshes[size_t(mesh_idx)];
+        const Value& prims = jm["primitives"];
+        if (prims.size() == 0) return;
+        ++scenery_source_nodes;
+
+        std::vector<scene::Vertex> prim_verts;
+        std::vector<u32> prim_indices;
+        for (size_t pi = 0; pi < prims.size(); ++pi) {
+            const Value& pr = prims[pi];
+            float base_color[4];
+            int tex_idx = -1;
+            u32 flags = 0;
+            float alpha_ref = -1.0f;
+            bool unlit = false;
+            decode_primitive_material(pr, out.scenery, tex_to_scenery, kSceneryTextureMaxDim, false, base_color, tex_idx, flags, alpha_ref, unlit);
+            if (!decode_primitive_geometry(pr, world, base_color, prim_verts, prim_indices)) continue;
+
+            MaterialKey mat_key;
+            mat_key.blended = (flags & scene::kAlphaBlend) != 0;
+            mat_key.flags = flags;
+            mat_key.texture = tex_idx;
+            mat_key.alpha_ref_milli = (flags & scene::kAlphaTest)
+                                          ? int(std::lround(std::clamp(alpha_ref, 0.0f, 1.0f) * 1000.0f))
+                                          : -1;
+
+            auto sector_of_tri = [&](u32 a, u32 b, u32 c) -> SectorKey {
+                const float cx = (prim_verts[a].pos[0] + prim_verts[b].pos[0] + prim_verts[c].pos[0]) * (1.0f / 3.0f);
+                const float cz = (prim_verts[a].pos[2] + prim_verts[b].pos[2] + prim_verts[c].pos[2]) * (1.0f / 3.0f);
+                if (!std::isfinite(cx) || !std::isfinite(cz)) return SectorKey{0, 0};
+                return SectorKey{int(std::floor(cx / kScenerySectorSize)), int(std::floor(cz / kScenerySectorSize))};
+            };
+
+            const SectorKey first_sec = sector_of_tri(prim_indices[0], prim_indices[1], prim_indices[2]);
+            bool single_sector = true;
+            for (size_t i = 3; i + 2 < prim_indices.size(); i += 3) {
+                if (sector_of_tri(prim_indices[i], prim_indices[i + 1], prim_indices[i + 2]) != first_sec) {
+                    single_sector = false;
+                    break;
+                }
+            }
+
+            if (single_sector) {
+                SectorBucket& sec = scenery_sectors[first_sec];
+                MaterialBucket& mb = sec.materials[mat_key];
+                mb.alpha_ref = alpha_ref;
+                mb.indices.reserve(mb.indices.size() + prim_indices.size());
+                std::vector<u32> remap(prim_verts.size(), ~u32(0));
+                for (u32 vi : prim_indices) {
+                    u32& dst = remap[vi];
+                    if (dst == ~u32(0)) {
+                        dst = u32(sec.vertices.size());
+                        sec.vertices.push_back(prim_verts[vi]);
+                    }
+                    mb.indices.push_back(dst);
+                }
+            } else {
+                std::map<SectorKey, std::vector<u32>> by_sector;
+                for (size_t i = 0; i + 2 < prim_indices.size(); i += 3) {
+                    const u32 a = prim_indices[i], b = prim_indices[i + 1], c = prim_indices[i + 2];
+                    auto& dst_tris = by_sector[sector_of_tri(a, b, c)];
+                    dst_tris.push_back(a);
+                    dst_tris.push_back(b);
+                    dst_tris.push_back(c);
+                }
+                std::vector<u32> remap_idx(prim_verts.size(), 0);
+                std::vector<u32> remap_stamp(prim_verts.size(), 0);
+                u32 stamp = 0;
+                for (const auto& [sec_key, tri_idx] : by_sector) {
+                    ++stamp;
+                    SectorBucket& sec = scenery_sectors[sec_key];
+                    MaterialBucket& mb = sec.materials[mat_key];
+                    mb.alpha_ref = alpha_ref;
+                    mb.indices.reserve(mb.indices.size() + tri_idx.size());
+                    for (u32 vi : tri_idx) {
+                        if (remap_stamp[vi] != stamp) {
+                            remap_stamp[vi] = stamp;
+                            remap_idx[vi] = u32(sec.vertices.size());
+                            sec.vertices.push_back(prim_verts[vi]);
+                        }
+                        mb.indices.push_back(remap_idx[vi]);
+                    }
+                }
+            }
+        }
     };
 
     // Walk scene hierarchy
-    int next_scenery_node = 0;
     std::function<void(int, const Mat4&)> walk = [&](int idx, const Mat4& parent) {
         if (idx < 0 || size_t(idx) >= j_nodes.size()) return;
         const Value& node = j_nodes[size_t(idx)];
@@ -982,9 +1157,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 ai_markers.push_back({parse_trailing_index(uname, "AI_LINE_"), {p.x, p.y, p.z, hw, hw, 0.0f}});
             }
         } else if (starts_with(uname, "SKY_")) {
-            if (mesh_idx >= 0) append_visual_node(mesh_idx, 0, node_name, world, out.sky, tex_to_sky, true);
+            if (mesh_idx >= 0) append_sky_node(mesh_idx, 0, node_name, world);
         } else {
-            if (mesh_idx >= 0) append_visual_node(mesh_idx, next_scenery_node++, node_name, world, out.scenery, tex_to_scenery, false);
+            if (mesh_idx >= 0) append_scenery_node(mesh_idx, world);
         }
 
         const Value& children = node["children"];
@@ -999,6 +1174,43 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     } else {
         for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{});
     }
+
+    // Assemble spatially batched scenery sectors (one scene::Mesh per ~120 m XZ sector,
+    // with triangles merged per material/render-state to minimize draw calls while preserving
+    // compact bounding spheres for View3D frustum culling).
+    int next_scenery_node = 0;
+    size_t scenery_primitives = 0;
+    out.scenery.meshes.reserve(scenery_sectors.size());
+    for (auto& [sec_key, sec] : scenery_sectors) {
+        if (sec.materials.empty()) continue;
+        scene::Mesh mesh;
+        mesh.name = "sector_" + std::to_string(sec_key.x) + "_" + std::to_string(sec_key.z);
+        mesh.node = next_scenery_node++;
+        mesh.vertices = std::move(sec.vertices);
+        size_t total_idx = 0;
+        for (const auto& [mk, mb] : sec.materials) total_idx += mb.indices.size();
+        mesh.indices.reserve(total_idx);
+        mesh.primitives.reserve(sec.materials.size());
+        for (const auto& [mk, mb] : sec.materials) {
+            if (mb.indices.empty()) continue;
+            scene::Primitive p;
+            p.first_index = u32(mesh.indices.size());
+            p.index_count = u32(mb.indices.size());
+            p.texture = mk.texture;
+            p.flags = mk.flags;
+            p.alpha_ref = mb.alpha_ref;
+            if ((mk.flags & scene::kUnlit) == 0) {
+                p.material.valid = true;
+                p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
+                p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
+            }
+            mesh.indices.insert(mesh.indices.end(), mb.indices.begin(), mb.indices.end());
+            mesh.primitives.push_back(p);
+            ++scenery_primitives;
+        }
+        if (!mesh.primitives.empty()) out.scenery.meshes.push_back(std::move(mesh));
+    }
+    scenery_sectors.clear();
 
     if (out.road.triangles.empty())
         throw FormatError("glTF course '" + name + "' has no collision road (name road meshes COL_ASPHALT, COL_GRASS, etc.)");
@@ -1096,8 +1308,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     out.env0 = make_synthetic_env0(def);
     out.env = gt3r::race::SunParams::from_env0(out.env0);
 
-    LOG_INFO("glTF course %s: %zu scenery nodes, %zu textures, %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
-             name.c_str(), out.scenery.meshes.size(), out.scenery.textures.size(), out.road.triangles.size(),
+    LOG_INFO("glTF course %s: %zu scenery sectors (%zu prims from %zu nodes), %zu textures (%zu downscaled), %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
+             name.c_str(), out.scenery.meshes.size(), scenery_primitives, scenery_source_nodes,
+             out.scenery.textures.size(), downscaled_textures, out.road.triangles.size(),
              out.road.wall_vertices.size(), out.road.checkpoints.size(), out.road.grid.size(), out.road.length);
     return out;
 }

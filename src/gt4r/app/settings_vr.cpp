@@ -8,6 +8,7 @@
 
 #include "base/config.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -175,6 +176,14 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice(tr(pt, "Resolução por olho", "Eye resolution"), {"70%", "80%", "90%", "100%", "110%", "120%", "130%"}, si,
                   [set](size_t i) { set([&](Settings& n) { n.eye_scale = kScales[i]; }); })
             .tag = tr(pt, "ao reiniciar", "after a restart");
+        const size_t fi = size_t(std::clamp(s.foveation, 0, 3));
+        vr.choice(tr(pt, "Foveated Rendering (FFR)", "Foveated Rendering (FFR)"),
+                  {tr(pt, "Desligado", "Off"), tr(pt, "Baixo", "Low"), tr(pt, "Médio", "Medium"), tr(pt, "Alto", "High")}, fi,
+                  [set](size_t i) { set([&](Settings& n) { n.foveation = int(i); }); })
+            .enabled = x->foveation_supported();
+        vr.choice(tr(pt, "Resolução dinâmica VR", "VR dynamic resolution"),
+                  {tr(pt, "Desligada", "Off"), tr(pt, "Ligada", "On")}, s.dynamic_resolution ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.dynamic_resolution = i == 1; }); });
         vr.slider(tr(pt, "Tamanho da tela", "Screen size"), s.screen_width, 1.2f, 6.0f, 0.2f, [](float v) { return metres(v); },
                   [set](float v) { set([&](Settings& n) { n.screen_width = v; }); });
         vr.slider(tr(pt, "Distância da tela", "Screen distance"), s.screen_distance, 1.0f, 6.0f, 0.2f, [](float v) { return metres(v); },

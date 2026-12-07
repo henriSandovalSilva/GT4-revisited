@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
+import math
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .acd_parser import load_car_data
 from .ai_parser import generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
 from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb
 from .ini_gen import generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
-from .kn5_parser import EncryptedKn5Error, Kn5Error, parse_kn5
+from .kn5_parser import EncryptedKn5Error, Kn5Error, Kn5File, Kn5Material, Kn5Node, Kn5Texture, parse_kn5
 
 
 def _find_car_kn5(car_dir: Path) -> Path:
@@ -32,7 +34,7 @@ def _find_car_kn5(car_dir: Path) -> Path:
 
 
 def _find_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Path:
-    """Locate the main track .kn5 (either via models_<layout>.ini or largest .kn5)."""
+    """Locate the main track .kn5 (fallback when no models.ini is present)."""
     candidates = sorted(track_dir.glob("*.kn5"))
     if not candidates:
         raise FileNotFoundError(f"No .kn5 file found in {track_dir}")
@@ -42,6 +44,129 @@ def _find_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Path:
                 return p
     # Prefer the largest .kn5 (main track mesh rather than small props/map)
     return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def _parse_vec3(raw: str) -> Tuple[float, float, float]:
+    parts = [s.strip() for s in raw.split(",") if s.strip()]
+    if len(parts) != 3:
+        return (0.0, 0.0, 0.0)
+    try:
+        return (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError:
+        return (0.0, 0.0, 0.0)
+
+
+def _euler_pos_matrix(
+    pos: Tuple[float, float, float],
+    rot_deg: Tuple[float, float, float],
+) -> Tuple[float, ...]:
+    """Build column-major 4x4 matrix for AC models.ini POSITION and ROTATION (degrees, Y*X*Z)."""
+    rx, ry, rz = (math.radians(a) for a in rot_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    # R = Ry * Rx * Rz (column-major)
+    m00 = cy * cz + sy * sx * sz
+    m01 = cx * sz
+    m02 = -sy * cz + cy * sx * sz
+    m10 = -cy * sz + sy * sx * cz
+    m11 = cx * cz
+    m12 = sy * sz + cy * sx * cz
+    m20 = sy * cx
+    m21 = -sx
+    m22 = cy * cx
+    return (
+        m00, m01, m02, 0.0,
+        m10, m11, m12, 0.0,
+        m20, m21, m22, 0.0,
+        pos[0], pos[1], pos[2], 1.0,
+    )
+
+
+def _parse_models_ini(
+    track_dir: Path,
+    layout: Optional[str] = None,
+) -> List[Tuple[Path, Tuple[float, float, float], Tuple[float, float, float]]]:
+    """Parse AC models_<layout>.ini or models.ini for [MODEL_*] KN5 entries."""
+    ini_candidates: List[Path] = []
+    if layout:
+        ini_candidates.append(track_dir / f"models_{layout}.ini")
+    ini_candidates.append(track_dir / "models.ini")
+    models_ini = next((p for p in ini_candidates if p.is_file()), None)
+    if models_ini is None:
+        return []
+
+    cfg = configparser.ConfigParser(strict=False, interpolation=None)
+    cfg.read_string(models_ini.read_text(encoding="utf-8", errors="replace"))
+    entries: List[Tuple[Path, Tuple[float, float, float], Tuple[float, float, float]]] = []
+    for section in cfg.sections():
+        if not section.upper().startswith("MODEL_"):
+            continue
+        file_rel = cfg.get(section, "FILE", fallback="").strip()
+        if not file_rel:
+            continue
+        kn5_path = track_dir / file_rel
+        if not kn5_path.is_file():
+            continue
+        pos = _parse_vec3(cfg.get(section, "POSITION", fallback="0,0,0"))
+        rot = _parse_vec3(cfg.get(section, "ROTATION", fallback="0,0,0"))
+        entries.append((kn5_path, pos, rot))
+    return entries
+
+
+def _offset_material_ids(node: Kn5Node, offset: int) -> None:
+    if offset and node.material_id >= 0:
+        node.material_id += offset
+    for child in node.children:
+        _offset_material_ids(child, offset)
+
+
+def _load_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Kn5File:
+    """Load and merge all track .kn5 files from models[_<layout>].ini, or single .kn5 fallback."""
+    entries = _parse_models_ini(track_dir, layout=layout)
+    if not entries:
+        return parse_kn5(_find_track_kn5(track_dir, layout=layout))
+    if len(entries) == 1 and entries[0][1] == (0.0, 0.0, 0.0) and entries[0][2] == (0.0, 0.0, 0.0):
+        return parse_kn5(entries[0][0])
+
+    merged_textures: List[Kn5Texture] = []
+    seen_tex: Dict[str, int] = {}
+    merged_materials: List[Kn5Material] = []
+    root_children: List[Kn5Node] = []
+    version = 5
+
+    for kn5_path, pos, rot in entries:
+        sub = parse_kn5(kn5_path)
+        version = max(version, sub.version)
+        for tex in sub.textures:
+            key = tex.name.lower()
+            if key not in seen_tex:
+                seen_tex[key] = len(merged_textures)
+                merged_textures.append(tex)
+            elif not merged_textures[seen_tex[key]].data and tex.data:
+                merged_textures[seen_tex[key]] = tex
+
+        mat_offset = len(merged_materials)
+        merged_materials.extend(sub.materials)
+        _offset_material_ids(sub.root, mat_offset)
+
+        if pos != (0.0, 0.0, 0.0) or rot != (0.0, 0.0, 0.0):
+            wrapper = Kn5Node(
+                node_class=1,
+                name=f"MODEL_{kn5_path.stem}",
+                matrix=_euler_pos_matrix(pos, rot),
+                children=[sub.root],
+            )
+            root_children.append(wrapper)
+        else:
+            root_children.append(sub.root)
+
+    return Kn5File(
+        version=version,
+        textures=merged_textures,
+        materials=merged_materials,
+        root=Kn5Node(node_class=1, name="AC_MODELS_ROOT", children=root_children),
+    )
 
 
 def _find_fast_lane(track_dir: Path, layout: Optional[str] = None) -> Optional[Path]:
@@ -119,8 +244,7 @@ def convert_track_dir(
 ) -> ConversionReport:
     track_label = sanitize_label(label or track_dir.name, fallback="ac_track")
     track_name = _read_track_name(track_dir, track_label)
-    kn5_path = _find_track_kn5(track_dir, layout=layout)
-    kn5 = parse_kn5(kn5_path)
+    kn5 = _load_track_kn5(track_dir, layout=layout)
 
     courses_out = out_dir / "courses"
     courses_out.mkdir(parents=True, exist_ok=True)

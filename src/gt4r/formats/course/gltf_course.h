@@ -2,8 +2,9 @@
 
 // Binary glTF 2.0 (.glb) course loader for custom tracks (docs/MOD_TRACKS.md).
 //
-// Splits a Blender-exported .glb into:
-// - visual scenery (one scene::Mesh per glTF node for per-node frustum culling on Quest 3),
+// Splits a Blender-exported or AC-converted .glb into:
+// - visual scenery (spatially batched by ~120 m XZ sector and material for compact frustum
+//   culling and low draw-call counts on Quest 3),
 // - optional sky dome (SKY_* nodes, or a procedural gradient dome from ModCourseDef),
 // - GT4 Runway collision road (COL_* meshes with KD-tree + clusters),
 // - GT4 wall chains (WALL_* meshes, indexed per road triangle for sim::Walls),
