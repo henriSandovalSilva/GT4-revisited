@@ -30,7 +30,7 @@ def _c_mod(a: int, b: int) -> int:
 
 def derive_acd_key(folder_name: str) -> str:
     """Derive the 8-octet Assetto Corsa data.acd key from the car folder name."""
-    b = folder_name.encode("latin-1", errors="ignore")
+    b = folder_name.lower().encode("latin-1", errors="ignore")
     n = len(b)
     if n == 0:
         raise AcdError("Cannot derive ACD key from empty folder name")
@@ -235,6 +235,58 @@ def _format_tire_size(width_m: Optional[float], radius_m: Optional[float], rim_r
     return f"{width_mm}/{aspect}R{rim_in}"
 
 
+def apply_turbo_boost(
+    power_curve: List[Tuple[float, float]],
+    engine_ini: Dict[str, Dict[str, str]],
+) -> List[Tuple[float, float]]:
+    """Apply AC [TURBO_0..N] boost multipliers to the naturally aspirated power.lut curve.
+
+    Assetto Corsa computes each turbo stage at a given RPM as:
+        boost_i(rpm) = ((rpm / REFERENCE_RPM) ** GAMMA) * MAX_BOOST
+        if WASTEGATE > 0: boost_i = min(boost_i, WASTEGATE)
+    and multiplies base torque by (1.0 + sum(boost_i)).
+    """
+    if not power_curve or not engine_ini:
+        return power_curve
+
+    turbos: List[Tuple[float, float, float, float]] = []
+    for sec_name, sec in engine_ini.items():
+        if not sec_name.startswith("turbo_"):
+            continue
+        suffix = sec_name[6:]
+        if not suffix.isdigit():
+            continue
+        max_boost = _float(sec, "max_boost", 0.0) or 0.0
+        wastegate = _float(sec, "wastegate", 0.0) or 0.0
+        ref_rpm = _float(sec, "reference_rpm", 0.0) or 0.0
+        gamma = _float(sec, "gamma", 1.0)
+        if gamma is None:
+            gamma = 1.0
+        if max_boost > 0.0 and ref_rpm > 0.0:
+            turbos.append((max_boost, wastegate, ref_rpm, gamma))
+
+    if not turbos:
+        return power_curve
+
+    boosted: List[Tuple[float, float]] = []
+    for rpm, torque in power_curve:
+        total_boost = 0.0
+        if rpm > 0.0:
+            for max_boost, wastegate, ref_rpm, gamma in turbos:
+                ratio = rpm / ref_rpm
+                try:
+                    b = max_boost * (ratio ** gamma)
+                except OverflowError:
+                    b = wastegate if wastegate > 0.0 else max_boost
+                cap = wastegate if wastegate > 0.0 else max_boost
+                if b > cap:
+                    b = cap
+                if b > 0.0:
+                    total_boost += b
+        boosted.append((rpm, torque * (1.0 + total_boost)))
+    return boosted
+
+
 def load_car_data(car_dir: Path | str) -> CarData:
     """Load Assetto Corsa car physics/metadata from data/ or data.acd + ui/ui_car.json."""
     root = Path(car_dir)
@@ -297,6 +349,7 @@ def load_car_data(car_dir: Path | str) -> CarData:
             cd.driver_eyes = eyes
 
     # engine.ini & power.lut
+    eini: Dict[str, Dict[str, str]] = {}
     if "engine.ini" in raw_text:
         eini = parse_ac_ini(raw_text["engine.ini"])
         ed = eini.get("engine_data", {})
@@ -304,7 +357,8 @@ def load_car_data(car_dir: Path | str) -> CarData:
         cd.max_rpm = _float(ed, "limiter")
 
     if "power.lut" in raw_text:
-        cd.power_curve = parse_lut(raw_text["power.lut"])
+        base_curve = parse_lut(raw_text["power.lut"])
+        cd.power_curve = apply_turbo_boost(base_curve, eini)
 
     # drivetrain.ini
     if "drivetrain.ini" in raw_text:

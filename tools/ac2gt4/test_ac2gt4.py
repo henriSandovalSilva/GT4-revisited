@@ -14,7 +14,8 @@ from typing import Dict, List, Tuple
 from PIL import Image
 
 from tools.ac2gt4.__main__ import main as cli_main
-from tools.ac2gt4.acd_parser import load_car_data, pack_acd_bytes, unpack_acd_bytes
+from tools.ac2gt4.acd_parser import apply_turbo_boost, load_car_data, pack_acd_bytes, unpack_acd_bytes
+from tools.ac2gt4.ini_gen import DEFAULT_CAR_DONOR, normalize_car_donor
 from tools.ac2gt4.ai_parser import (
     AiPoint,
     generate_checkpoints_from_ai_line,
@@ -239,9 +240,44 @@ class TestAc2Gt4(unittest.TestCase):
 
             ini_text = ini_path.read_text(encoding="utf-8")
             self.assertIn("label = f1_test_car", ini_text)
+            self.assertIn(f"donor = {DEFAULT_CAR_DONOR}", ini_text)
             self.assertIn("wheel = f1_pirelli_18", ini_text)
             self.assertIn("has_interior = 1", ini_text)
             self.assertIn("seat = 0.000, 0.600, -0.200", ini_text)
+
+    def test_turbo_boost_applied_to_power_curve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            car_dir = Path(tmp) / "F40_Turbo_Test"
+            (car_dir / "data").mkdir(parents=True)
+            (car_dir / "data" / "engine.ini").write_text(
+                "[ENGINE_DATA]\nMINIMUM=1000\nLIMITER=7600\n"
+                "[TURBO_0]\nMAX_BOOST=1.0\nWASTEGATE=0.58\nREFERENCE_RPM=3600\nGAMMA=5\n"
+                "[TURBO_1]\nMAX_BOOST=1.0\nWASTEGATE=0.58\nREFERENCE_RPM=3600\nGAMMA=5\n",
+                encoding="utf-8",
+            )
+            (car_dir / "data" / "power.lut").write_text(
+                "0|0\n1800|100\n3600|200\n7000|200\n",
+                encoding="utf-8",
+            )
+            cd = load_car_data(car_dir)
+            curve = dict(cd.power_curve)
+            self.assertAlmostEqual(curve[0.0], 0.0, places=4)
+            # At 1800 RPM (half reference_rpm), each turbo adds (0.5**5)*1.0 = 0.03125 -> total multiplier 1.0625
+            self.assertAlmostEqual(curve[1800.0], 100.0 * (1.0 + 2.0 * (0.5 ** 5)), places=4)
+            # At 3600 and 7000 RPM, both turbos are wastegate-capped at 0.58 -> total multiplier 2.16
+            self.assertAlmostEqual(curve[3600.0], 200.0 * 2.16, places=4)
+            self.assertAlmostEqual(curve[7000.0], 200.0 * 2.16, places=4)
+
+        # Verify no-turbo engine leaves curve untouched
+        plain = [(1000.0, 150.0), (5000.0, 300.0)]
+        self.assertEqual(apply_turbo_boost(plain, {"engine_data": {"limiter": "7000"}}), plain)
+
+    def test_donor_defaults_and_aliases(self) -> None:
+        self.assertEqual(DEFAULT_CAR_DONOR, "formula_gran_turismo_04")
+        self.assertEqual(normalize_car_donor("formula_gt_04"), "formula_gran_turismo_04")
+        self.assertEqual(normalize_car_donor("m3_gtr_race_01"), "m3_gtr_alms_01")
+        self.assertEqual(normalize_car_donor("787b_91"), "_787b_91")
+        self.assertEqual(normalize_car_donor("nsx_r_02"), "nsx_r_02")
 
     def test_track_cli_and_ai_line_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

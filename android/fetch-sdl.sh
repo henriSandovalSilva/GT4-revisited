@@ -19,6 +19,10 @@ if [ "$1" = "--xr" ]; then
     git -C third_party/SDL-xr fetch -q --depth 1 https://github.com/libsdl-org/SDL.git "$XR_COMMIT"
     git -C third_party/SDL-xr checkout -q FETCH_HEAD
   fi
+  patch=../../../engine/gt3r/android/sdl-pipeline-cache-xr.patch
+  if ! git -C third_party/SDL-xr apply --reverse --check "$patch" 2>/dev/null; then
+    git -C third_party/SDL-xr apply "$patch"
+  fi
   exit 0
 fi
 if [ ! -d third_party/SDL ]; then

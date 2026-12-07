@@ -48,15 +48,30 @@ def generate_mod_ini(mod_name: str, description: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
+DEFAULT_CAR_DONOR = "formula_gran_turismo_04"
+
+CAR_DONOR_ALIASES = {
+    "formula_gt_04": "formula_gran_turismo_04",
+    "m3_gtr_race_01": "m3_gtr_alms_01",
+    "787b_91": "_787b_91",
+}
+
+
+def normalize_car_donor(donor: str) -> str:
+    """Resolve known GT4 donor label typos/aliases to exact GT4 cardb labels."""
+    return CAR_DONOR_ALIASES.get(donor, donor)
+
+
 def generate_car_ini(
     label: str,
     car: CarData,
     glb_rel_path: str,
-    donor: str = "formula_gt_04",
+    donor: str = DEFAULT_CAR_DONOR,
     has_interior: bool = False,
     wheel_label: Optional[str] = None,
 ) -> str:
     """Generate cars/<label>.ini compatible with src/gt4r/formats/db/mod_cars.cpp."""
+    donor = normalize_car_donor(donor)
     lines: List[str] = [
         "[car]",
         f"label = {label}",

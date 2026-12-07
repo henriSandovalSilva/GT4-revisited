@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Tuple
 from .acd_parser import load_car_data
 from .ai_parser import generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
 from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb
-from .ini_gen import generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
+from .ini_gen import DEFAULT_CAR_DONOR, generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
 from .kn5_parser import EncryptedKn5Error, Kn5Error, Kn5File, Kn5Material, Kn5Node, Kn5Texture, parse_kn5
 
 
@@ -232,7 +232,7 @@ def convert_car_dir(
     car_dir: Path,
     out_dir: Path,
     label: Optional[str] = None,
-    donor: str = "formula_gt_04",
+    donor: str = DEFAULT_CAR_DONOR,
     max_tex: int = 1024,
     wheel: Optional[str] = None,
 ) -> ConversionReport:
@@ -331,7 +331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_car.add_argument("source", type=Path, help="Path to AC car folder (containing .kn5 and data/ or data.acd)")
     p_car.add_argument("-o", "--out", type=Path, default=None, help="Output mod directory (default: ./out_<label>)")
     p_car.add_argument("--label", type=str, default=None, help="Override GT4 car label")
-    p_car.add_argument("--donor", type=str, default="formula_gt_04", help="GT4 donor car label")
+    p_car.add_argument("--donor", type=str, default=DEFAULT_CAR_DONOR, help="GT4 donor car label")
     p_car.add_argument("--wheel", type=str, default=None, help="Optional [model] wheel label")
     p_car.add_argument("--max-tex", type=int, default=1024, help="Max PNG texture dimension (default: 1024)")
 
