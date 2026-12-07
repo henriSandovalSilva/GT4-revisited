@@ -335,31 +335,30 @@ index 3ccd541..2fc3ae6 100644
          s32 acc_l = scaled(bus_l), acc_r = scaled(bus_r);
          if (rev) {
 diff --git a/src/audio/voice_mixer.h b/src/audio/voice_mixer.h
-index 83885eb..19a6dda 100644
+index 83885eb..fefc949 100644
 --- a/src/audio/voice_mixer.h
 +++ b/src/audio/voice_mixer.h
-@@ -51,13 +51,18 @@ struct VoiceId {
- };
+@@ -52,7 +52,7 @@ struct VoiceId {
  
  struct VoiceParams {
--    std::shared_ptr<const Bytes> data; // ADPCM bytes; kept alive while playing
+     std::shared_ptr<const Bytes> data; // ADPCM bytes; kept alive while playing
 -    u32 start = 0;                     // byte offset of the first frame
--    u16 pitch = 0x1000;                // game units: 0x1000 = 44.1 kHz
-+    std::shared_ptr<const Bytes> data;            // ADPCM bytes; kept alive while playing
-+    std::shared_ptr<const std::vector<s16>> pcm;  // optional PCM s16 mono buffer (overrides ADPCM `data`)
-+    u32 start = 0;                                // byte offset (ADPCM) or sample offset (PCM)
-+    u16 pitch = 0x1000;                           // game units: 0x1000 = 44.1 kHz
++    u32 start = 0;                     // byte offset (ADPCM) or sample offset (PCM)
+     u16 pitch = 0x1000;                // game units: 0x1000 = 44.1 kHz
      s16 vol_l = 0x3FFF, vol_r = 0x3FFF;
      u16 adsr1 = 0x000F; // instant attack, full sustain
-     u16 adsr2 = 0x0003; // fast linear release
+@@ -60,6 +60,11 @@ struct VoiceParams {
      bool reverb = false; // send to the reverb unit
-+    bool pcm_loop = false; // loop PCM buffer from sample 0
-+    bool engine = false;   // tag engine/exhaust voices for Engine DSP & tunnel reverb boost
-+    bool spatial = false;  // apply parametric binaural HRTF when hrtf() is enabled
-+    float dir_x = 0.0f, dir_y = 0.0f, dir_z = 1.0f; // listener-space direction (+X right, +Y up, +Z ahead)
      u8 priority = 0;     // may steal voices whose priority value is >= this
      VoiceBus bus = VoiceBus::Effects;
++    std::shared_ptr<const std::vector<s16>> pcm;    // optional PCM s16 mono buffer (overrides ADPCM `data`)
++    bool pcm_loop = false;                          // loop PCM buffer from sample 0
++    bool engine = false;                            // tag engine/exhaust voices for Engine DSP & tunnel reverb boost
++    bool spatial = false;                           // apply parametric binaural HRTF when hrtf() is enabled
++    float dir_x = 0.0f, dir_y = 0.0f, dir_z = 1.0f; // listener-space direction (+X right, +Y up, +Z ahead)
  };
+ 
+ class VoiceMixer {
 @@ -91,6 +96,7 @@ public:
      void stop_all();
      void set_pitch(VoiceId v, u16 pitch); // game units
