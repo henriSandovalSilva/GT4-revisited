@@ -2,8 +2,11 @@
 #include "gt4r/race/gadget_bodies.h"
 #include "gt4r/race/picture_scale.h"
 
+#include "gt4r/formats/course/gltf_course.h"
 #include "gt4r/formats/course/runway_gtrw.h"
+#include "gt4r/formats/db/mod_courses.h"
 
+#include "base/file.h"
 #include "base/log.h"
 #include "formats/model/coplanar_overlays.h"
 #include "gt4r/formats/model/mdls.h"
@@ -254,9 +257,52 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan course_file, const st
                  env_.grade_g[1], env_.grade_g[2], env_.grade_black, env_.grade_white, env_.saturation);
 }
 
+CourseScene::CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_course, const std::string& name)
+    : custom_(true) {
+    const std::optional<Bytes> glb = gt3r::read_host_file(mod_course.glb_path);
+    if (!glb) throw FormatError("Cannot read custom course model: " + mod_course.glb_path);
+    course::GltfCourse gc = course::load_gltf_course(*glb, mod_course, name);
+    road_ = std::move(gc.road);
+    custom_env0_ = std::move(gc.env0);
+    env_ = gc.env;
+    color_scale_ = 1.0f;
+    scenery_fix_ = 128;
+
+    stats_.models = gc.scenery.meshes.size();
+    stats_.textures = gc.scenery.textures.size();
+    for (const scene::Mesh& m : gc.scenery.meshes)
+        for (const scene::Primitive& p : m.primitives) stats_.triangles += p.index_count / 3;
+
+    scenery_ = std::make_unique<render::GpuModel>(ctx, gc.scenery, true);
+    occluder_.add(gc.scenery);
+    gc.scenery = {};
+    try {
+        occluder_job_ = std::async(std::launch::async, [this] { occluder_.build(); });
+    } catch (const std::system_error&) {
+        occluder_.build();
+    }
+
+    if (!gc.sky.meshes.empty()) sky_ = std::make_unique<render::GpuModel>(ctx, gc.sky, false);
+    for (int k = 0; k < 3; ++k) {
+        sky_rgb_[k] = mod_course.sky_color[size_t(k)];
+        horizon_[k] = mod_course.horizon_color[size_t(k)];
+        ground_[k] = mod_course.ground_color[size_t(k)];
+    }
+
+    if (env_.has_env) {
+        env_.course_lights(lights_);
+        has_lights_ = true;
+    }
+    LOG_INFO("Custom course %s: %zu scenery nodes, %zu triangles, %zu textures; far %.0f m", name.c_str(),
+             stats_.models, stats_.triangles, stats_.textures, env_.far_clip);
+}
+
 CourseScene::~CourseScene() = default;
 
-ByteSpan CourseScene::section(int slot) const { return file_.section(data_, slot); }
+ByteSpan CourseScene::section(int slot) const {
+    if (custom_) return slot == course::kSlotEnv ? ByteSpan(custom_env0_) : ByteSpan{};
+    return file_.section(data_, slot);
+}
 
 void CourseScene::restart_animations() { animated_.models.restart(), animated_sky_.models.restart(); }
 void CourseScene::animate(float seconds, std::span<const CarState> cars) { animated_.models.tick(seconds, cars), animated_sky_.models.tick(seconds, cars); }

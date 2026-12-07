@@ -95,7 +95,7 @@ public:
     };
     Done update(App& app);
     void render(gt3r::Ui& ui, const gt3r::UiRect& area, bool focused = true);
-    std::string hint() const; // the selected row's keys
+    std::string hint(bool pt = true) const; // the selected row's keys
 
     int selected = -1;
     ListScroll scroll;

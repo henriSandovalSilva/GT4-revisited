@@ -1,0 +1,995 @@
+#include "gt4r/formats/course/gltf_course.h"
+
+#include "gt4r/formats/course/runway_gtrw.h"
+
+#include "base/log.h"
+#include "formats/json.h"
+#include "formats/png_reader.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace gt4r::course {
+
+namespace {
+
+using gt3r::json::Value;
+namespace scene = gt3r::scene;
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr u32 kMaxCourseTextureDim = 4096;
+
+void put32(Bytes& b, size_t o, u32 v) {
+    if (o + 4 <= b.size())
+        for (size_t i = 0; i < 4; ++i) b[o + i] = u8(v >> (8 * i));
+}
+
+void putf(Bytes& b, size_t o, float v) {
+    if (o + 4 <= b.size()) std::memcpy(b.data() + o, &v, 4);
+}
+
+void putf3(Bytes& b, size_t o, const std::array<float, 3>& v) {
+    putf(b, o, v[0]), putf(b, o + 4, v[1]), putf(b, o + 8, v[2]);
+}
+
+std::string upper(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+int parse_trailing_index(std::string_view name, std::string_view prefix) {
+    if (name.size() <= prefix.size()) return 0;
+    const std::string_view tail = name.substr(prefix.size());
+    int val = 0;
+    bool any = false;
+    for (char c : tail) {
+        if (c >= '0' && c <= '9') {
+            val = val * 10 + (c - '0');
+            any = true;
+        } else if (any) {
+            break;
+        }
+    }
+    return any ? val : 0;
+}
+
+u32 rgba8(float r, float g, float b, float a) {
+    auto c = [](float v) { return u32(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+    return c(r) | (c(g) << 8) | (c(b) << 16) | (c(a) << 24);
+}
+
+struct Mat4 {
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // column-major
+
+    Mat4 operator*(const Mat4& b) const {
+        Mat4 r;
+        for (int c = 0; c < 4; ++c)
+            for (int rr = 0; rr < 4; ++rr) {
+                float s = 0;
+                for (int k = 0; k < 4; ++k) s += m[k * 4 + rr] * b.m[c * 4 + k];
+                r.m[c * 4 + rr] = s;
+            }
+        return r;
+    }
+    void point(const float* p, float* out) const {
+        for (int r = 0; r < 3; ++r) out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r];
+    }
+    void dir(const float* p, float* out) const {
+        for (int r = 0; r < 3; ++r) out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2];
+    }
+    Vec3 translation() const { return {m[12], m[13], m[14]}; }
+};
+
+Mat4 node_matrix(const Value& n) {
+    Mat4 out;
+    if (n.has("matrix") && n["matrix"].size() == 16) {
+        for (int i = 0; i < 16; ++i) out.m[i] = float(n["matrix"][size_t(i)].number());
+        return out;
+    }
+    float t[3] = {0, 0, 0}, s[3] = {1, 1, 1}, q[4] = {0, 0, 0, 1};
+    for (int i = 0; i < 3; ++i) {
+        if (n["translation"].size() == 3) t[i] = float(n["translation"][size_t(i)].number());
+        if (n["scale"].size() == 3) s[i] = float(n["scale"][size_t(i)].number());
+    }
+    if (n["rotation"].size() == 4)
+        for (int i = 0; i < 4; ++i) q[i] = float(n["rotation"][size_t(i)].number());
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                        2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                        2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+    for (int c = 0; c < 3; ++c)
+        for (int rr = 0; rr < 3; ++rr) out.m[c * 4 + rr] = r[c * 3 + rr] * s[c];
+    out.m[12] = t[0], out.m[13] = t[1], out.m[14] = t[2];
+    return out;
+}
+
+struct Glb {
+    Value doc;
+    ByteSpan bin;
+
+    struct Accessor {
+        const u8* base = nullptr;
+        size_t count = 0, stride = 0, comps = 0;
+        int ctype = 0;
+        bool normalized = false;
+
+        float get(size_t i, size_t c) const {
+            const u8* p = base + i * stride;
+            switch (ctype) {
+            case 5126: { float f; std::memcpy(&f, p + c * 4, 4); return f; }
+            case 5125: { u32 v; std::memcpy(&v, p + c * 4, 4); return float(v); }
+            case 5123: { u16 v; std::memcpy(&v, p + c * 2, 2); return normalized ? v / 65535.0f : float(v); }
+            case 5121: { u8 v = p[c]; return normalized ? v / 255.0f : float(v); }
+            case 5122: { s16 v; std::memcpy(&v, p + c * 2, 2); return normalized ? std::max(v / 32767.0f, -1.0f) : float(v); }
+            case 5120: { s8 v = s8(p[c]); return normalized ? std::max(v / 127.0f, -1.0f) : float(v); }
+            }
+            return 0;
+        }
+        u32 index(size_t i) const { return u32(get(i, 0)); }
+    };
+
+    static size_t size_of(const Value& v, size_t max, const char* what) {
+        const double d = v.number();
+        if (!std::isfinite(d) || d < 0 || d > double(max) || d != std::floor(d))
+            throw FormatError(std::string("glTF course: bad ") + what);
+        return size_t(d);
+    }
+
+    ByteSpan view(int v) const {
+        if (v < 0) throw FormatError("glTF course: missing buffer view");
+        const Value& bv = doc["bufferViews"][size_t(v)];
+        if (!bv.is_object()) throw FormatError("glTF course: missing buffer view");
+        if (bv["buffer"].integer() != 0) throw FormatError("glTF course: only embedded GLB binary buffer is supported");
+        const size_t off = size_of(bv["byteOffset"], bin.size(), "buffer view offset");
+        const size_t len = size_of(bv["byteLength"], bin.size() - off, "buffer view length");
+        return bin.subspan(off, len);
+    }
+
+    Accessor accessor(int a) const {
+        const Value& ac = doc["accessors"][size_t(a)];
+        if (!ac.is_object()) throw FormatError("glTF course: missing accessor");
+        if (ac.has("sparse")) throw FormatError("glTF course: sparse accessors are not supported");
+        static const std::map<std::string, size_t> kComps = {{"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}};
+        Accessor r;
+        const auto it = kComps.find(ac["type"].string());
+        if (it == kComps.end()) throw FormatError("glTF course: unsupported accessor type " + ac["type"].string());
+        r.comps = it->second;
+        r.ctype = ac["componentType"].integer();
+        r.normalized = ac["normalized"].boolean();
+        const size_t csize = r.ctype == 5126 || r.ctype == 5125 ? 4 : r.ctype == 5123 || r.ctype == 5122 ? 2 : 1;
+        const ByteSpan v = view(ac["bufferView"].integer());
+        r.count = size_of(ac["count"], v.size(), "accessor count");
+        const size_t stride = size_of(doc["bufferViews"][size_t(ac["bufferView"].integer())]["byteStride"], 252, "byte stride");
+        r.stride = stride ? stride : csize * r.comps;
+        const size_t off = size_of(ac["byteOffset"], v.size(), "accessor offset");
+        if (r.count && (u64(r.count) - 1) * r.stride + csize * r.comps > u64(v.size() - off))
+            throw FormatError("glTF course: accessor out of range");
+        r.base = v.data() + off;
+        return r;
+    }
+};
+
+Glb parse_glb(ByteSpan file) {
+    if (file.size() < 20 || !gt3r::has_magic(file, "glTF")) throw FormatError("glTF course: not a GLB file");
+    if (rd32(file, 4) != 2) throw FormatError("glTF course: only glTF 2.0 is supported");
+    const u32 total = rd32(file, 8);
+    if (total > file.size()) throw FormatError("glTF course: truncated GLB");
+    Glb g;
+    size_t pos = 12;
+    bool has_json = false;
+    while (pos + 8 <= total) {
+        const u32 clen = rd32(file, pos), ctype = rd32(file, pos + 4);
+        pos += 8;
+        if (clen > total - pos) throw FormatError("glTF course: truncated chunk");
+        if (ctype == 0x4E4F534Au && !has_json) { // "JSON"
+            g.doc = gt3r::json::parse(std::string_view(reinterpret_cast<const char*>(file.data() + pos), clen));
+            has_json = true;
+        } else if (ctype == 0x004E4942u) { // "BIN\0"
+            g.bin = file.subspan(pos, clen);
+        }
+        pos += clen;
+    }
+    if (!has_json || !g.doc.is_object()) throw FormatError("glTF course: missing JSON chunk");
+    return g;
+}
+
+// Surface classification from COL_* node name: returns {bits (material), kind (flags)}.
+// GT4 RNW4 materials: 0 asphalt, 1 concrete, 2 dirt, 3 gravel/sand, 4 grass, 5 snow, 10 curb.
+// GT4 RNW4 kind flags: bit 0 = pit lane, bit 1 = wet.
+std::pair<u8, u8> classify_col_surface(std::string_view upper_name) {
+    u8 bits = 0, kind = 0;
+    std::string_view rest = upper_name.substr(4); // strip "COL_"
+    if (starts_with(rest, "WET_")) {
+        kind |= 2;
+        rest = rest.substr(4);
+    }
+    if (starts_with(rest, "PIT")) {
+        kind |= 1;
+        bits = 0;
+    } else if (starts_with(rest, "ASPHALT") || starts_with(rest, "TARMAC")) {
+        bits = 0;
+    } else if (starts_with(rest, "CONCRETE") || starts_with(rest, "ROAD")) {
+        bits = 1;
+    } else if (starts_with(rest, "DIRT")) {
+        bits = 2;
+    } else if (starts_with(rest, "GRAVEL") || starts_with(rest, "SAND")) {
+        bits = 3;
+    } else if (starts_with(rest, "GRASS")) {
+        bits = 4;
+    } else if (starts_with(rest, "SNOW") || starts_with(rest, "ICE")) {
+        bits = 5;
+    } else if (starts_with(rest, "CURB") || starts_with(rest, "KERB")) {
+        bits = 10;
+    }
+    return {bits, kind};
+}
+
+// Extracts raw world-space triangles from a glTF mesh under `world`.
+void extract_mesh_triangles(const Glb& g, int mesh_idx, const Mat4& world,
+                            std::vector<std::array<Vec3, 3>>& out_tris) {
+    const Value& mesh = g.doc["meshes"][size_t(mesh_idx)];
+    if (!mesh.is_object()) return;
+    const Value& prims = mesh["primitives"];
+    for (size_t pi = 0; pi < prims.size(); ++pi) {
+        const Value& pr = prims[pi];
+        const int mode = pr.has("mode") ? pr["mode"].integer() : 4;
+        if (mode != 4) continue; // TRIANGLES only
+        const Value& attrs = pr["attributes"];
+        if (!attrs.has("POSITION")) continue;
+        const Glb::Accessor pos_acc = g.accessor(attrs["POSITION"].integer());
+        std::vector<Vec3> verts(pos_acc.count);
+        for (size_t i = 0; i < pos_acc.count; ++i) {
+            const float lp[3] = {pos_acc.get(i, 0), pos_acc.get(i, 1), pos_acc.get(i, 2)};
+            float wp[3];
+            world.point(lp, wp);
+            verts[i] = {wp[0], wp[1], wp[2]};
+        }
+        if (pr.has("indices")) {
+            const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
+            for (size_t i = 0; i + 2 < idx_acc.count; i += 3) {
+                const u32 a = idx_acc.index(i), b = idx_acc.index(i + 1), c = idx_acc.index(i + 2);
+                if (a < verts.size() && b < verts.size() && c < verts.size()) out_tris.push_back({verts[a], verts[b], verts[c]});
+            }
+        } else {
+            for (size_t i = 0; i + 2 < verts.size(); i += 3) out_tris.push_back({verts[i], verts[i + 1], verts[i + 2]});
+        }
+    }
+}
+
+// Builds a procedural gradient sky dome when the .glb does not include a SKY_* mesh.
+scene::Model make_procedural_sky(const db::ModCourseDef& def, const std::string& name) {
+    scene::Model m;
+    m.name = name + "/sky";
+    scene::Mesh mesh;
+    mesh.name = "procedural_sky";
+    mesh.node = 0;
+
+    constexpr int kRings = 12;
+    constexpr int kSectors = 24;
+    constexpr float kRadius = 500.0f;
+    for (int r = 0; r <= kRings; ++r) {
+        // Elevation from -15 deg (below horizon) to +90 deg (zenith)
+        const float t = float(r) / float(kRings);
+        const float elev = (-15.0f + 105.0f * t) * (kPi / 180.0f);
+        const float y = std::sin(elev) * kRadius;
+        const float rad = std::cos(elev) * kRadius;
+        // Blend horizon -> sky smoothly above horizon, ground -> horizon below
+        std::array<float, 3> col{};
+        if (elev <= 0.0f) {
+            const float u = std::clamp((elev * 180.0f / kPi + 15.0f) / 15.0f, 0.0f, 1.0f);
+            for (int k = 0; k < 3; ++k) col[k] = def.ground_color[k] * (1.0f - u) + def.horizon_color[k] * u;
+        } else {
+            const float u = std::pow(std::clamp(elev / (0.5f * kPi), 0.0f, 1.0f), 0.55f);
+            for (int k = 0; k < 3; ++k) col[k] = def.horizon_color[k] * (1.0f - u) + def.sky_color[k] * u;
+        }
+        const u32 c32 = rgba8(col[0], col[1], col[2], 1.0f);
+        for (int s = 0; s <= kSectors; ++s) {
+            const float az = 2.0f * kPi * float(s) / float(kSectors);
+            scene::Vertex v;
+            v.pos[0] = std::cos(az) * rad;
+            v.pos[1] = y;
+            v.pos[2] = std::sin(az) * rad;
+            v.normal[0] = -std::cos(az) * std::cos(elev);
+            v.normal[1] = -std::sin(elev);
+            v.normal[2] = -std::sin(az) * std::cos(elev);
+            v.color = c32;
+            mesh.vertices.push_back(v);
+        }
+    }
+    const u32 stride = u32(kSectors + 1);
+    for (int r = 0; r < kRings; ++r) {
+        for (int s = 0; s < kSectors; ++s) {
+            const u32 i0 = u32(r) * stride + u32(s);
+            const u32 i1 = i0 + 1;
+            const u32 i2 = i0 + stride;
+            const u32 i3 = i2 + 1;
+            // Inside of sphere faces inward
+            mesh.indices.push_back(i0), mesh.indices.push_back(i1), mesh.indices.push_back(i2);
+            mesh.indices.push_back(i1), mesh.indices.push_back(i3), mesh.indices.push_back(i2);
+        }
+    }
+    scene::Primitive prim;
+    prim.first_index = 0;
+    prim.index_count = u32(mesh.indices.size());
+    prim.texture = -1;
+    prim.flags = scene::kUnlit | scene::kDoubleSided;
+    mesh.primitives.push_back(prim);
+    m.meshes.push_back(std::move(mesh));
+    m.compute_bounds();
+    return m;
+}
+
+// Extracts closed wall chains from a WALL_* mesh's horizontal bottom edges, oriented so the face
+// normal points toward the track (matching sim::Walls sweep_segment in collide.cpp).
+void append_wall_chains(const std::vector<std::array<Vec3, 3>>& tris, std::vector<Runway::WallVertex>& out_walls) {
+    struct Edge {
+        Vec3 a, b;
+        bool used = false;
+    };
+    std::vector<Edge> edges;
+    for (const auto& tri : tris) {
+        const Vec3 &p0 = tri[0], &p1 = tri[1], &p2 = tri[2];
+        const float ux = p1.x - p0.x, uy = p1.y - p0.y, uz = p1.z - p0.z;
+        const float vx = p2.x - p0.x, vy = p2.y - p0.y, vz = p2.z - p0.z;
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len < 1e-6f) continue;
+        // Skip near-horizontal cap triangles; keep wall faces.
+        if (std::fabs(ny / len) > 0.7f) continue;
+
+        // Pick the lowest horizontal edge of this triangle (the edge closest to the ground).
+        const std::pair<Vec3, Vec3> cand[3] = {{p0, p1}, {p1, p2}, {p2, p0}};
+        int best = -1;
+        float best_y = 1e30f;
+        for (int k = 0; k < 3; ++k) {
+            const float dx = cand[k].second.x - cand[k].first.x;
+            const float dz = cand[k].second.z - cand[k].first.z;
+            const float horiz = std::sqrt(dx * dx + dz * dz);
+            const float dy = std::fabs(cand[k].second.y - cand[k].first.y);
+            if (horiz < 0.05f || dy > horiz * 1.5f) continue;
+            const float avg_y = 0.5f * (cand[k].first.y + cand[k].second.y);
+            if (avg_y < best_y) best_y = avg_y, best = k;
+        }
+        if (best < 0) continue;
+        Vec3 a = cand[best].first, b = cand[best].second;
+        // Orient a -> b so that dz * nx - dx * nz > 0 (collide.cpp sweep_segment: inside = left in (x, -z)).
+        const float dx = b.x - a.x, dz = b.z - a.z;
+        if (dz * nx - dx * nz < 0.0f) std::swap(a, b);
+        edges.push_back({a, b, false});
+    }
+
+    auto near_xz = [](const Vec3& p, const Vec3& q) {
+        const float dx = p.x - q.x, dz = p.z - q.z;
+        return dx * dx + dz * dz < 0.04f; // within 20 cm
+    };
+
+    // Chain directed edges end-to-start into polylines.
+    for (size_t i = 0; i < edges.size(); ++i) {
+        if (edges[i].used) continue;
+        edges[i].used = true;
+        std::vector<Vec3> chain = {edges[i].a, edges[i].b};
+        // Extend forward
+        for (;;) {
+            bool found = false;
+            for (size_t j = 0; j < edges.size(); ++j) {
+                if (edges[j].used) continue;
+                if (near_xz(chain.back(), edges[j].a)) {
+                    edges[j].used = true;
+                    chain.push_back(edges[j].b);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || near_xz(chain.front(), chain.back())) break;
+        }
+        // Extend backward if not yet closed
+        if (!near_xz(chain.front(), chain.back())) {
+            for (;;) {
+                bool found = false;
+                for (size_t j = 0; j < edges.size(); ++j) {
+                    if (edges[j].used) continue;
+                    if (near_xz(edges[j].b, chain.front())) {
+                        edges[j].used = true;
+                        chain.insert(chain.begin(), edges[j].a);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found || near_xz(chain.front(), chain.back())) break;
+            }
+        }
+        const bool closed = chain.size() >= 3 && near_xz(chain.front(), chain.back());
+        if (closed) chain.pop_back();
+        if (chain.size() < 2) continue;
+        if (out_walls.size() + chain.size() > 32767) break; // s16 wall_indices limit
+
+        const u32 len = u32(chain.size());
+        for (u32 k = 0; k < len; ++k) {
+            u32 tag = 0;
+            if (k == 0) tag = u32(u16(s16(len)));
+            else if (k + 1 == len) {
+                tag = u32(u16(s16(-int(len))));
+                // For open polylines, flag the wrap-around closing segment as non-colliding (bit 1 of high half).
+                if (!closed) tag |= (2u << 16);
+            }
+            out_walls.push_back({chain[k], tag});
+        }
+    }
+}
+
+// Populates Runway::wall_indices and Triangle::flags ((count << 24) | first) so sim::Walls
+// tests every nearby wall segment for the triangle under a car.
+void index_walls_per_triangle(Runway& r) {
+    r.wall_indices.clear();
+    if (r.wall_vertices.empty() || r.triangles.empty()) return;
+
+    const auto segs = r.wall_segments();
+    struct SegBox {
+        s16 idx;
+        float x0, z0, x1, z1;
+    };
+    std::vector<SegBox> boxes;
+    boxes.reserve(segs.size());
+    for (const auto& [a, b] : segs) {
+        if (a > 32767 || (r.wall_vertices[a].tag & (2u << 16)) != 0) continue;
+        const Vec3 &pa = r.wall_vertices[a].pos, &pb = r.wall_vertices[b].pos;
+        boxes.push_back({s16(a), std::min(pa.x, pb.x), std::min(pa.z, pb.z), std::max(pa.x, pb.x), std::max(pa.z, pb.z)});
+    }
+    if (boxes.empty()) return;
+
+    // Spatial hash grid for fast lookup while indexing
+    constexpr float kCell = 25.0f;
+    const float margin = 25.0f;
+    std::map<std::pair<int, int>, std::vector<size_t>> grid;
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const int gx0 = int(std::floor((boxes[i].x0 - margin) / kCell));
+        const int gx1 = int(std::floor((boxes[i].x1 + margin) / kCell));
+        const int gz0 = int(std::floor((boxes[i].z0 - margin) / kCell));
+        const int gz1 = int(std::floor((boxes[i].z1 + margin) / kCell));
+        for (int gz = gz0; gz <= gz1; ++gz)
+            for (int gx = gx0; gx <= gx1; ++gx) grid[{gx, gz}].push_back(i);
+    }
+
+    std::vector<s16> hits;
+    for (Runway::Triangle& t : r.triangles) {
+        const Vec3 &a = r.vertices[t.v[0]].pos, &b = r.vertices[t.v[1]].pos, &c = r.vertices[t.v[2]].pos;
+        const float tx0 = std::min({a.x, b.x, c.x}) - margin, tx1 = std::max({a.x, b.x, c.x}) + margin;
+        const float tz0 = std::min({a.z, b.z, c.z}) - margin, tz1 = std::max({a.z, b.z, c.z}) + margin;
+        const int cx = int(std::floor(((tx0 + tx1) * 0.5f) / kCell));
+        const int cz = int(std::floor(((tz0 + tz1) * 0.5f) / kCell));
+        const auto it = grid.find({cx, cz});
+        if (it == grid.end()) {
+            t.flags = 0;
+            continue;
+        }
+        hits.clear();
+        for (size_t bi : it->second) {
+            const SegBox& sb = boxes[bi];
+            if (sb.x1 < tx0 || sb.x0 > tx1 || sb.z1 < tz0 || sb.z0 > tz1) continue;
+            hits.push_back(sb.idx);
+            if (hits.size() == 255) break;
+        }
+        if (hits.empty() || r.wall_indices.size() + hits.size() > 0xFFFFFFu) {
+            t.flags = 0;
+            continue;
+        }
+        const u32 first = u32(r.wall_indices.size());
+        r.wall_indices.insert(r.wall_indices.end(), hits.begin(), hits.end());
+        t.flags = (u32(hits.size()) << 24) | (first & 0xFFFFFFu);
+    }
+}
+
+} // namespace
+
+Bytes make_synthetic_env0(const db::ModCourseDef& def) {
+    Bytes b(0x1800, 0);
+    b[0] = 'E', b[1] = 'n', b[2] = 'v', b[3] = '0';
+
+    // Flags at +0x10: bit 0 = car light 0, bit 11 = scene light 0, bit 15 = night.
+    // Glow filter (+0x1750) stays zeroed (disabled for Quest 3 performance).
+    u32 flags = 1u | (1u << 11);
+    if (def.night) flags |= 0x8000u;
+    put32(b, 0x10, flags);
+
+    putf(b, 0x20, def.far_clip);
+    // Reflection factors (+0x30 fresnel, +0x34 strength) and picture scale (+0x38 = 1.0, +0x3C = 128).
+    putf(b, 0x30, 0.5f);
+    putf(b, 0x34, 0.35f);
+    putf(b, 0x38, 1.0f);
+    putf(b, 0x3C, 128.0f);
+    putf(b, 0x4C, 1.0f); // brake disc glow gain
+    if (def.night) putf(b, 0x58, 0.8f); // headlamp pool
+
+    // Fog (+0x60 RGB, +0x70 distance A, +0x74 min visibility b)
+    putf3(b, 0x60, def.fog_color);
+    putf(b, 0x70, def.fog_distance);
+    putf(b, 0x74, def.fog_min);
+
+    // Direction towards the sun (matches SunParams::direction())
+    const float el = -def.sun_elevation * (kPi / 180.0f);
+    const float az = -def.sun_azimuth * (kPi / 180.0f);
+    const std::array<float, 3> sun_dir{std::sin(az) * std::cos(el), -std::sin(el), std::cos(az) * std::cos(el)};
+    const std::array<float, 3> spec{def.sun_color[0] * 0.7f, def.sun_color[1] * 0.7f, def.sun_color[2] * 0.7f};
+
+    // Car light 0 (+0xD0)
+    putf3(b, 0xD0, sun_dir);
+    putf3(b, 0xE0, def.ambient_color);
+    putf3(b, 0xF0, def.sun_color);
+    putf3(b, 0x100, spec);
+    putf(b, 0xD0 + 0x50, 180.0f); // cutoff
+    putf(b, 0xD0 + 0x54, 1.0f);   // c0
+
+    // Sun glare params (+0x9C0..+0x9E8)
+    putf3(b, 0x9C0, def.sun_color);
+    putf(b, 0x9CC, 0.5f);
+    putf(b, 0x9DC, def.sun_elevation);
+    putf(b, 0x9E0, def.sun_azimuth);
+
+    // Car shadows (+0xA60..+0xA78, +0xAB0 / +0xAB8)
+    putf3(b, 0xA60, {0.0f, 0.0f, 0.0f});
+    putf(b, 0xA6C, def.shadow_alpha);
+    putf(b, 0xA70, def.sun_elevation);
+    putf(b, 0xA74, def.sun_azimuth);
+    putf(b, 0xA78, def.shadow_length);
+    putf(b, 0xAB0, 1.0f);
+    putf(b, 0xAB8, 0.5f);
+
+    // Mirror fog (+0xA90..+0xAA4)
+    putf3(b, 0xA90, def.fog_color);
+    putf(b, 0xAA0, 120.0f);
+    putf(b, 0xAA4, 0.25f);
+
+    // Road shade scaling (+0xAB4..+0xACC)
+    putf(b, 0xAB4, 1.0f), putf(b, 0xABC, 1.0f);
+    putf(b, 0xAC0, 1.0f), putf(b, 0xAC4, 1.0f);
+    putf(b, 0xAC8, 1.0f), putf(b, 0xACC, 1.0f);
+
+    // Scene light 0 (+0xAD0)
+    putf3(b, 0xAD0, sun_dir);
+    putf3(b, 0xAE0, def.ambient_color);
+    putf3(b, 0xAF0, def.sun_color);
+    putf3(b, 0xB00, spec);
+
+    // Panorama lookup (+0xEC0) & view flags (+0xF30)
+    putf(b, 0xEC0, 4.0f), putf(b, 0xEC4, 0.25f);
+    put32(b, 0xF30, 0xFFFFFFFFu), put32(b, 0xF34, 0xFFFFFFFFu), put32(b, 0xF38, 0xFFFFFFFFu);
+
+    // Car lamp strengths (+0x1794..+0x17A0)
+    putf(b, 0x1794, 1.0f), putf(b, 0x1798, 1.0f), putf(b, 0x179C, 1.0f), putf(b, 0x17A0, 1.0f);
+
+    return b;
+}
+
+GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, const std::string& name) {
+    const Glb g = parse_glb(glb_bytes);
+    GltfCourse out;
+    out.scenery.name = name + "/scenery";
+    out.sky.name = name + "/sky";
+
+    // Decode all embedded PNG textures once, shared by index with scenery/sky models.
+    const Value& j_textures = g.doc["textures"];
+    const Value& j_images = g.doc["images"];
+    const Value& j_samplers = g.doc["samplers"];
+    std::vector<int> tex_to_scenery(j_textures.size(), -1);
+    std::vector<int> tex_to_sky(j_textures.size(), -1);
+
+    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
+        if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
+        if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
+        const Value& jt = j_textures[size_t(gltf_tex)];
+        if (!jt.has("source")) return -1;
+        const int src = jt["source"].integer();
+        if (src < 0 || size_t(src) >= j_images.size()) return -1;
+        const Value& ji = j_images[size_t(src)];
+        if (!ji.has("bufferView")) return -1;
+        const std::string mime = ji["mimeType"].string();
+        if (!mime.empty() && mime != "image/png") {
+            LOG_WARN("Course %s: texture %d has unsupported mimeType '%s' (use PNG)", name.c_str(), gltf_tex, mime.c_str());
+            return -1;
+        }
+        try {
+            const ByteSpan img_bytes = g.view(ji["bufferView"].integer());
+            gt3r::PngImage png = gt3r::decode_png(img_bytes, kMaxCourseTextureDim);
+            scene::Texture t;
+            t.name = ji["name"].string();
+            t.width = png.width;
+            t.height = png.height;
+            t.rgba = std::move(png.rgba);
+            if (jt.has("sampler")) {
+                const int si = jt["sampler"].integer();
+                if (si >= 0 && size_t(si) < j_samplers.size()) {
+                    const Value& js = j_samplers[size_t(si)];
+                    if (js.has("wrapS") && js["wrapS"].integer() == 33071) t.clamp_u = true;
+                    if (js.has("wrapT") && js["wrapT"].integer() == 33071) t.clamp_v = true;
+                }
+            }
+            const int idx = int(target.textures.size());
+            target.textures.push_back(std::move(t));
+            cache[size_t(gltf_tex)] = idx;
+            return idx;
+        } catch (const std::exception& e) {
+            LOG_WARN("Course %s: failed to decode PNG texture %d: %s", name.c_str(), gltf_tex, e.what());
+            return -1;
+        }
+    };
+
+    const Value& j_materials = g.doc["materials"];
+    const Value& j_nodes = g.doc["nodes"];
+    const Value& j_meshes = g.doc["meshes"];
+
+    struct GridMarker {
+        int index = 0;
+        Vec3 pos;
+        float heading = 0;
+    };
+    struct CpMarker {
+        int index = 0;
+        Vec3 left, middle, right;
+        bool has_ends = false;
+        Vec3 right_axis{1, 0, 0};
+        float half_width = 30.0f;
+    };
+    std::vector<GridMarker> grid_markers;
+    std::vector<CpMarker> cp_markers;
+    std::vector<std::array<Vec3, 3>> wall_tris;
+
+    auto append_visual_node = [&](int mesh_idx, int node_id, const std::string& node_name, const Mat4& world,
+                                  scene::Model& target, std::vector<int>& tex_cache, bool force_unlit) {
+        if (mesh_idx < 0 || size_t(mesh_idx) >= j_meshes.size()) return;
+        const Value& jm = j_meshes[size_t(mesh_idx)];
+        const Value& prims = jm["primitives"];
+        if (prims.size() == 0) return;
+
+        scene::Mesh out_mesh;
+        out_mesh.name = node_name.empty() ? ("node_" + std::to_string(node_id)) : node_name;
+        out_mesh.node = node_id;
+
+        for (size_t pi = 0; pi < prims.size(); ++pi) {
+            const Value& pr = prims[pi];
+            const int mode = pr.has("mode") ? pr["mode"].integer() : 4;
+            if (mode != 4) continue;
+            const Value& attrs = pr["attributes"];
+            if (!attrs.has("POSITION")) continue;
+
+            const Glb::Accessor pos_acc = g.accessor(attrs["POSITION"].integer());
+            const bool has_norm = attrs.has("NORMAL");
+            const bool has_uv = attrs.has("TEXCOORD_0");
+            const bool has_col = attrs.has("COLOR_0");
+            const Glb::Accessor norm_acc = has_norm ? g.accessor(attrs["NORMAL"].integer()) : Glb::Accessor{};
+            const Glb::Accessor uv_acc = has_uv ? g.accessor(attrs["TEXCOORD_0"].integer()) : Glb::Accessor{};
+            const Glb::Accessor col_acc = has_col ? g.accessor(attrs["COLOR_0"].integer()) : Glb::Accessor{};
+
+            float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            int tex_idx = -1;
+            u32 flags = 0;
+            float alpha_ref = -1.0f;
+            bool unlit = force_unlit;
+            if (pr.has("material")) {
+                const int mi = pr["material"].integer();
+                if (mi >= 0 && size_t(mi) < j_materials.size()) {
+                    const Value& mat = j_materials[size_t(mi)];
+                    const Value& pbr = mat["pbrMetallicRoughness"];
+                    if (pbr.is_object()) {
+                        if (pbr["baseColorFactor"].size() == 4)
+                            for (int k = 0; k < 4; ++k) base_color[k] = float(pbr["baseColorFactor"][size_t(k)].number());
+                        if (pbr["baseColorTexture"].is_object() && pbr["baseColorTexture"].has("index"))
+                            tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache);
+                    }
+                    if (mat["extensions"].is_object() && mat["extensions"].has("KHR_materials_unlit")) unlit = true;
+                    if (mat["doubleSided"].boolean()) flags |= scene::kDoubleSided;
+                    const std::string am = mat["alphaMode"].string();
+                    if (am == "MASK") {
+                        flags |= scene::kAlphaTest;
+                        alpha_ref = mat.has("alphaCutoff") ? float(mat["alphaCutoff"].number()) : 0.5f;
+                    } else if (am == "BLEND") {
+                        flags |= scene::kAlphaBlend | scene::kNoDepthWrite;
+                    }
+                }
+            }
+            if (unlit) flags |= scene::kUnlit;
+
+            const u32 base_v = u32(out_mesh.vertices.size());
+            out_mesh.vertices.reserve(out_mesh.vertices.size() + pos_acc.count);
+            for (size_t i = 0; i < pos_acc.count; ++i) {
+                scene::Vertex v;
+                const float lp[3] = {pos_acc.get(i, 0), pos_acc.get(i, 1), pos_acc.get(i, 2)};
+                world.point(lp, v.pos);
+                if (has_norm && i < norm_acc.count) {
+                    const float ln[3] = {norm_acc.get(i, 0), norm_acc.get(i, 1), norm_acc.get(i, 2)};
+                    world.dir(ln, v.normal);
+                    const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+                    if (nl > 1e-6f) v.normal[0] /= nl, v.normal[1] /= nl, v.normal[2] /= nl;
+                } else {
+                    v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
+                }
+                if (has_uv && i < uv_acc.count) {
+                    v.uv[0] = uv_acc.get(i, 0);
+                    v.uv[1] = uv_acc.get(i, 1);
+                }
+                float cr = base_color[0], cg = base_color[1], cb = base_color[2], ca = base_color[3];
+                if (has_col && i < col_acc.count) {
+                    cr *= col_acc.get(i, 0);
+                    cg *= col_acc.get(i, 1);
+                    cb *= col_acc.get(i, 2);
+                    if (col_acc.comps >= 4) ca *= col_acc.get(i, 3);
+                }
+                v.color = rgba8(cr, cg, cb, ca);
+                out_mesh.vertices.push_back(v);
+            }
+
+            const float det = world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
+                              world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
+                              world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
+            const u32 first_idx = u32(out_mesh.indices.size());
+            if (pr.has("indices")) {
+                const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
+                out_mesh.indices.reserve(out_mesh.indices.size() + idx_acc.count);
+                for (size_t i = 0; i + 2 < idx_acc.count; i += 3) {
+                    u32 a = idx_acc.index(i), b = idx_acc.index(i + 1), c = idx_acc.index(i + 2);
+                    if (a < pos_acc.count && b < pos_acc.count && c < pos_acc.count) {
+                        if (det < 0.0f) std::swap(b, c);
+                        out_mesh.indices.push_back(base_v + a);
+                        out_mesh.indices.push_back(base_v + b);
+                        out_mesh.indices.push_back(base_v + c);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i + 2 < pos_acc.count; i += 3) {
+                    u32 a = u32(i), b = u32(i + 1), c = u32(i + 2);
+                    if (det < 0.0f) std::swap(b, c);
+                    out_mesh.indices.push_back(base_v + a);
+                    out_mesh.indices.push_back(base_v + b);
+                    out_mesh.indices.push_back(base_v + c);
+                }
+            }
+
+            // Compute flat normals if NORMAL was absent.
+            if (!has_norm) {
+                for (size_t i = first_idx; i + 2 < out_mesh.indices.size(); i += 3) {
+                    scene::Vertex &va = out_mesh.vertices[out_mesh.indices[i]];
+                    scene::Vertex &vb = out_mesh.vertices[out_mesh.indices[i + 1]];
+                    scene::Vertex &vc = out_mesh.vertices[out_mesh.indices[i + 2]];
+                    const float ux = vb.pos[0] - va.pos[0], uy = vb.pos[1] - va.pos[1], uz = vb.pos[2] - va.pos[2];
+                    const float vx = vc.pos[0] - va.pos[0], vy = vc.pos[1] - va.pos[1], vz = vc.pos[2] - va.pos[2];
+                    float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nl > 1e-6f) {
+                        nx /= nl, ny /= nl, nz /= nl;
+                        for (scene::Vertex* p : {&va, &vb, &vc}) p->normal[0] = nx, p->normal[1] = ny, p->normal[2] = nz;
+                    }
+                }
+            }
+
+            const u32 count = u32(out_mesh.indices.size()) - first_idx;
+            if (count == 0) continue;
+            scene::Primitive p;
+            p.first_index = first_idx;
+            p.index_count = count;
+            p.texture = tex_idx;
+            p.flags = flags;
+            p.alpha_ref = alpha_ref;
+            if (!unlit) {
+                p.material.valid = true;
+                p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
+                p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
+            }
+            out_mesh.primitives.push_back(p);
+        }
+
+        if (!out_mesh.primitives.empty()) target.meshes.push_back(std::move(out_mesh));
+    };
+
+    // Walk scene hierarchy
+    int next_scenery_node = 0;
+    std::function<void(int, const Mat4&)> walk = [&](int idx, const Mat4& parent) {
+        if (idx < 0 || size_t(idx) >= j_nodes.size()) return;
+        const Value& node = j_nodes[size_t(idx)];
+        const Mat4 world = parent * node_matrix(node);
+        const std::string node_name = node["name"].string();
+        const std::string uname = upper(node_name);
+        const int mesh_idx = node.has("mesh") ? node["mesh"].integer() : -1;
+
+        if (starts_with(uname, "COL_")) {
+            if (mesh_idx >= 0) {
+                const auto [bits, kind] = classify_col_surface(uname);
+                std::vector<std::array<Vec3, 3>> tris;
+                extract_mesh_triangles(g, mesh_idx, world, tris);
+                for (const auto& tri : tris) {
+                    const Vec3 &a = tri[0], &b = tri[1], &c = tri[2];
+                    const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+                    const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+                    const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nl < 1e-6f || std::fabs(ny / nl) < 0.05f) continue; // skip degenerate or vertical skirts
+                    if (out.road.vertices.size() + 3 > 0xFFFF || out.road.triangles.size() + 1 > 0xFFFF)
+                        throw FormatError("glTF course: collision mesh exceeds 65535 vertices/triangles (decimate COL_* meshes)");
+                    const u16 v0 = u16(out.road.vertices.size());
+                    out.road.vertices.push_back({a, -1, 255, 127});
+                    out.road.vertices.push_back({b, -1, 255, 127});
+                    out.road.vertices.push_back({c, -1, 255, 127});
+                    Runway::Triangle rt;
+                    // GT4 RNW4 requires (b - a) x (c - a) pointing +Y
+                    rt.v = ny >= 0.0f ? std::array<u16, 3>{v0, u16(v0 + 1), u16(v0 + 2)}
+                                      : std::array<u16, 3>{v0, u16(v0 + 2), u16(v0 + 1)};
+                    rt.bits = bits;
+                    rt.kind = kind;
+                    rt.flags = 0;
+                    out.road.triangles.push_back(rt);
+                }
+            }
+        } else if (starts_with(uname, "WALL_")) {
+            if (mesh_idx >= 0) extract_mesh_triangles(g, mesh_idx, world, wall_tris);
+        } else if (starts_with(uname, "START_")) {
+            GridMarker gm;
+            gm.index = parse_trailing_index(uname, "START_");
+            gm.pos = world.translation();
+            // Blender +Y forward exports to glTF -Z forward. Runway::Place heading faces (sin h, cos h).
+            const float local_fwd[3] = {0.0f, 0.0f, -1.0f};
+            float wf[3];
+            world.dir(local_fwd, wf);
+            gm.heading = std::atan2(wf[0], wf[2]);
+            grid_markers.push_back(gm);
+        } else if (starts_with(uname, "CP_")) {
+            CpMarker cp;
+            cp.index = parse_trailing_index(uname, "CP_");
+            if (mesh_idx >= 0) {
+                std::vector<std::array<Vec3, 3>> tris;
+                extract_mesh_triangles(g, mesh_idx, world, tris);
+                if (!tris.empty()) {
+                    // Find the two furthest-apart vertices in XZ as the gate's ends.
+                    std::vector<Vec3> pts;
+                    for (const auto& t : tris) pts.push_back(t[0]), pts.push_back(t[1]), pts.push_back(t[2]);
+                    float best_d2 = -1.0f;
+                    Vec3 p0 = pts[0], p1 = pts[0];
+                    for (size_t a = 0; a < pts.size(); ++a)
+                        for (size_t b = a + 1; b < pts.size(); ++b) {
+                            const float dx = pts[b].x - pts[a].x, dz = pts[b].z - pts[a].z;
+                            const float d2 = dx * dx + dz * dz;
+                            if (d2 > best_d2) best_d2 = d2, p0 = pts[a], p1 = pts[b];
+                        }
+                    cp.left = p0;
+                    cp.right = p1;
+                    cp.middle = {(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f, (p0.z + p1.z) * 0.5f};
+                    cp.has_ends = true;
+                }
+            }
+            if (!cp.has_ends) {
+                cp.middle = world.translation();
+                const float local_x[3] = {1.0f, 0.0f, 0.0f};
+                float wx[3];
+                world.dir(local_x, wx);
+                const float sx = std::sqrt(wx[0] * wx[0] + wx[2] * wx[2]);
+                if (sx > 1e-4f) {
+                    cp.right_axis = {wx[0] / sx, 0.0f, wx[2] / sx};
+                    cp.half_width = sx > 2.0f ? sx : 30.0f;
+                }
+                cp.left = {cp.middle.x - cp.right_axis.x * cp.half_width, cp.middle.y, cp.middle.z - cp.right_axis.z * cp.half_width};
+                cp.right = {cp.middle.x + cp.right_axis.x * cp.half_width, cp.middle.y, cp.middle.z + cp.right_axis.z * cp.half_width};
+            }
+            cp_markers.push_back(cp);
+        } else if (starts_with(uname, "SKY_")) {
+            if (mesh_idx >= 0) append_visual_node(mesh_idx, 0, node_name, world, out.sky, tex_to_sky, true);
+        } else {
+            if (mesh_idx >= 0) append_visual_node(mesh_idx, next_scenery_node++, node_name, world, out.scenery, tex_to_scenery, false);
+        }
+
+        const Value& children = node["children"];
+        for (size_t i = 0; i < children.size(); ++i) walk(children[i].integer(), world);
+    };
+
+    const int scene_idx = g.doc.has("scene") ? g.doc["scene"].integer() : 0;
+    const Value& scenes = g.doc["scenes"];
+    if (scene_idx >= 0 && size_t(scene_idx) < scenes.size()) {
+        const Value& roots = scenes[size_t(scene_idx)]["nodes"];
+        for (size_t i = 0; i < roots.size(); ++i) walk(roots[i].integer(), Mat4{});
+    } else {
+        for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{});
+    }
+
+    if (out.road.triangles.empty())
+        throw FormatError("glTF course '" + name + "' has no collision road (name road meshes COL_ASPHALT, COL_GRASS, etc.)");
+    if (out.scenery.meshes.empty())
+        throw FormatError("glTF course '" + name + "' has no visual scenery meshes");
+
+    out.scenery.compute_bounds();
+    if (out.sky.meshes.empty()) out.sky = make_procedural_sky(def, name);
+    else out.sky.compute_bounds();
+
+    // Build Runway KD-tree + triangle cell index
+    out.road.version = 4;
+    build_runway_tree(out.road);
+    out.road.index_triangles();
+
+    // Build wall chains and index per triangle for sim::Walls
+    append_wall_chains(wall_tris, out.road.wall_vertices);
+    index_walls_per_triangle(out.road);
+
+    auto road_y = [&](float x, float z, float fallback_y) {
+        float y = fallback_y;
+        return out.road.height_at(x, z, fallback_y + 10.0f, y) || out.road.height_at(x, z, 1e30f, y) ? y : fallback_y;
+    };
+
+    // Sort and orient checkpoints (CP_0..N). GT4 requires up x (right - left) to point along the course.
+    std::sort(cp_markers.begin(), cp_markers.end(), [](const CpMarker& a, const CpMarker& b) { return a.index < b.index; });
+    if (cp_markers.size() < 3)
+        throw FormatError("glTF course '" + name + "' needs at least 3 checkpoints (CP_0, CP_1, CP_2, ...)");
+
+    float total_dist = 0.0f;
+    for (size_t i = 0; i < cp_markers.size(); ++i) {
+        const CpMarker& cur = cp_markers[i];
+        const CpMarker& nxt = cp_markers[(i + 1) % cp_markers.size()];
+        Vec3 left = cur.left, right = cur.right, mid = cur.middle;
+        // Direction along track from cur to nxt
+        const float fx = nxt.middle.x - cur.middle.x, fz = nxt.middle.z - cur.middle.z;
+        // up x (right - left) = (0,1,0) x (rx, 0, rz) = (rz, 0, -rx)
+        const float rx = right.x - left.x, rz = right.z - left.z;
+        if (rz * fx - rx * fz < 0.0f) std::swap(left, right);
+        mid.y = road_y(mid.x, mid.z, mid.y);
+        left.y = right.y = mid.y;
+
+        Runway::Checkpoint cp;
+        cp.left = left;
+        cp.middle = mid;
+        cp.right = right;
+        cp.v = total_dist;
+        out.road.checkpoints.push_back(cp);
+
+        const float dx = nxt.middle.x - cur.middle.x, dy = nxt.middle.y - cur.middle.y, dz = nxt.middle.z - cur.middle.z;
+        total_dist += std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    out.road.length = total_dist;
+    out.road.start_v = 0.0f;
+    out.road.goal_v = 0.0f;
+
+    // Sort start grid places (START_0..5), or synthesize 6 slots along CP_0 -> CP_1 if omitted.
+    std::sort(grid_markers.begin(), grid_markers.end(), [](const GridMarker& a, const GridMarker& b) { return a.index < b.index; });
+    if (!grid_markers.empty()) {
+        for (const GridMarker& gm : grid_markers) {
+            Vec3 p = gm.pos;
+            p.y = road_y(p.x, p.z, p.y);
+            out.road.grid.push_back({p, gm.heading});
+        }
+    } else {
+        const Runway::Checkpoint& c0 = out.road.checkpoints[0];
+        const Runway::Checkpoint& c1 = out.road.checkpoints[1];
+        float fx = c1.middle.x - c0.middle.x, fz = c1.middle.z - c0.middle.z;
+        const float fl = std::sqrt(fx * fx + fz * fz);
+        if (fl > 1e-4f) fx /= fl, fz /= fl;
+        else fx = 0.0f, fz = 1.0f;
+        const float rx = -fz, rz = fx;
+        const float heading = std::atan2(fx, fz);
+        for (int i = 0; i < 6; ++i) {
+            const float back = 6.0f + float(i) * 8.0f;
+            const float side = (i % 2 == 0) ? -2.0f : 2.0f;
+            Vec3 p{c0.middle.x - fx * back + rx * side, c0.middle.y, c0.middle.z - fz * back + rz * side};
+            p.y = road_y(p.x, p.z, p.y);
+            out.road.grid.push_back({p, heading});
+        }
+    }
+
+    out.env0 = make_synthetic_env0(def);
+    out.env = gt3r::race::SunParams::from_env0(out.env0);
+
+    LOG_INFO("glTF course %s: %zu scenery nodes, %zu textures, %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
+             name.c_str(), out.scenery.meshes.size(), out.scenery.textures.size(), out.road.triangles.size(),
+             out.road.wall_vertices.size(), out.road.checkpoints.size(), out.road.grid.size(), out.road.length);
+    return out;
+}
+
+} // namespace gt4r::course

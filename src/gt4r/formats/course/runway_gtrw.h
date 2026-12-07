@@ -16,6 +16,10 @@ constexpr int kSlotRoadGtrw = 28; // GTRW, Gran Turismo 3's slot of the road
 
 inline bool is_gtrw(ByteSpan d) { return d.size() >= 0x60 && gt3r::has_magic(d, "GTRW"); }
 
+// Builds the lookup KD-tree and leaf clusters over `r.triangles` (computing `r.min`/`r.max` if
+// unset, about 32 triangles per leaf). Used by GTRW and glTF custom courses.
+void build_runway_tree(Runway& r);
+
 // The road of a GTRW section as a Runway:
 // - the segments' vertices and triangles in one list (a triangle's material is its `bits`, its
 //   flags its `kind`: 0x01 the pit lane, 0x02 wet, as in Gran Turismo 4's road);

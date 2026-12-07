@@ -85,6 +85,8 @@ struct CourseEntry {
 
 // The database of a disc: its tables, labels and string pools, read as they are asked for.
 class ModCars;
+class ModCourses;
+struct ModCourseDef;
 class ModMakers;
 class ModWheels;
 // A mod car's or maker's picture: the disc's picture standing in (its size; else none), the mod's own file (a host path).
@@ -139,6 +141,9 @@ public:
     // A mod car's or a mod maker's picture the menus ask for by its path (ModCars::picture, ModMakers::picture).
     std::optional<ModPicture> mod_picture(std::string_view path);
     const ModCars& mod_cars();
+    // The mods' courses (mod_courses.h): custom tracks defined in mods/<id>/courses/<label>.ini.
+    const ModCourses& mod_courses();
+    const ModCourseDef* mod_course(std::string_view label);
     // The mods' wheels (mod_wheels.h), worked out with the mods' cars: their rows and labels in WHEEL, their tiles.
     const ModWheels& mod_wheels();
     // The mods' cars the reader lists now that are not in yet (a mod installed since they were worked out), added to every table
@@ -171,6 +176,7 @@ private:
     std::map<std::string, std::optional<Strings>> strings_;
     std::map<int, std::string> makers_, tuners_, countries_;
     std::unique_ptr<ModCars> mods_;
+    std::unique_ptr<ModCourses> courses_;
     std::unique_ptr<ModMakers> makers_of_mods_;
     std::unique_ptr<ModWheels> wheels_;
     void read_mod_makers(bool more);

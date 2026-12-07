@@ -320,11 +320,18 @@ render::Vec3 fit_point(const gt3r::BodyFit& f, render::Vec3 p) {
 scene::Model own_body(const ModCarBody& b, const CarSpec& spec, const std::string& name) {
     gt3r::GlbOptions go;
     go.paint = b.paint;
+    go.separate_steering_wheel = true;
     scene::Model m = gt3r::load_glb(*b.glb, go, name + "/own");
     const float down = 0.5f * (spec.ride_height[0] + spec.ride_height[1]) + b.lower;
     for (scene::Mesh& mesh : m.meshes) {
         mesh.lod = 0;
-        for (scene::Vertex& v : mesh.vertices) v.pos[1] -= down;
+        const bool is_wheel = mesh.name == "steering_wheel" || mesh.name == "steering_wheel_env";
+        if (is_wheel) {
+            // Preserve the steering wheel's local pivot at (0, 0, 0) for rotate_z; shift its rest pose instead.
+            mesh.transform[13] -= down;
+        } else {
+            for (scene::Vertex& v : mesh.vertices) v.pos[1] -= down;
+        }
         for (scene::Primitive& p : mesh.primitives)
             if (p.flags & scene::kEnvironmentMap) {
                 p.env_rows = true;
@@ -483,10 +490,35 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
         return m;
     };
     const ModCarBody* mod = opt.mod_body.get();
+    if (mod) {
+        mod_cockpit_.seat = mod->cockpit_seat;
+        mod_cockpit_.hide_driver_in_vr = mod->hide_driver_in_vr;
+        mod_cockpit_.has_interior = mod->has_interior;
+    }
     std::optional<scene::Model> own;
     if (mod && mod->glb) try {
             own = own_body(*mod, spec, name);
             moving_.reset(); // (the model's moving parts are its body's)
+            // Extract separate steering_wheel / steering_wheel_env meshes so they rotate around their pivot in VR.
+            scene::Model wheel_m;
+            wheel_m.name = name + "/steering_wheel";
+            bool have_rest = false;
+            constexpr std::array<float, 16> kIdentity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            for (auto it = own->meshes.begin(); it != own->meshes.end();) {
+                if (it->name == "steering_wheel" || it->name == "steering_wheel_env") {
+                    if (!have_rest) glb_wheel_rest_ = render::Mat4::from(it->transform), have_rest = true;
+                    it->transform = kIdentity;
+                    wheel_m.meshes.push_back(std::move(*it));
+                    it = own->meshes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!wheel_m.meshes.empty()) {
+                wheel_m.textures = own->textures;
+                wheel_m.compute_bounds();
+                to_gpu(glb_wheel_, std::move(wheel_m));
+            }
         } catch (const std::exception& e) {
             LOG_WARN("Car %s: its body of its own (%s): %s; the model's is drawn", name.c_str(), mod->glb_path.c_str(), e.what());
         }
@@ -881,13 +913,14 @@ void CarVisual::animate(float seconds) {
 }
 
 std::unique_ptr<CarVisual::Motion> CarVisual::make_motion() const {
-    if (!moving_) return nullptr;
+    if (!moving_ && !glb_wheel_) return nullptr;
     auto m = std::make_unique<Motion>();
     restart_motion(*m);
     return m;
 }
 
 void CarVisual::restart_motion(Motion& m) const {
+    m.glb_steering_wheel = 0.0f;
     if (!moving_) return;
     m.state = mdls::ScriptState(moving_->script);
     m.time_ms = 0;
@@ -930,6 +963,7 @@ std::vector<render::Mat4> CarVisual::part_matrices(const mdls::ScriptState& st, 
 }
 
 void CarVisual::step_motion(Motion& m, float seconds, const MotionInput& in) const {
+    m.glb_steering_wheel = in.steering_wheel;
     if (!moving_) return;
     const Moving& mv = *moving_;
     // The model's time in milliseconds, trunc(1000 x the step) a step (0x451110); the game's values; the per-step and draw
@@ -1150,6 +1184,20 @@ void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& 
                     it.far_whole = true;
                     items.push_back(it);
                 }
+        }
+        if (glb_wheel_ && glb_wheel_->valid()) {
+            float wheel_angle = motion ? motion->glb_steering_wheel : 0.0f;
+            if (wheel_angle == 0.0f) {
+                constexpr float kMaxRad = 2.3561945f; // 135 deg each way (270 deg lock-to-lock)
+                if (s.steer != 0.0f) wheel_angle = std::clamp(-s.steer * kMaxRad, -kMaxRad, kMaxRad);
+                else {
+                    const float road_steer = 0.5f * (s.wheels[0].steer + s.wheels[1].steer);
+                    if (road_steer != 0.0f) wheel_angle = std::clamp(-road_steer * 4.5f, -kMaxRad, kMaxRad);
+                }
+            }
+            render::DrawItem wit{glb_wheel_.get(), body * glb_wheel_rest_ * render::rotate_z(wheel_angle), 0};
+            wit.far_whole = true;
+            items.push_back(wit);
         }
     }
     if (!link_parts_.empty()) {

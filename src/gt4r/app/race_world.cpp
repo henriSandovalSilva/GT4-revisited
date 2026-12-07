@@ -23,6 +23,8 @@
 #include "gt4r/sim/ai/pit_tire_change.h"
 #include "gt4r/formats/model/car_model.h"
 #include "gt4r/race/car_spec.h"
+#include "gt4r/formats/course/gltf_course.h"
+#include "gt4r/formats/db/mod_courses.h"
 #include "gt4r/race/course_ahead.h"
 #include "gt4r/race/exhaust_flames.h"
 #include "gt4r/sim/race_rules.h"
@@ -254,16 +256,26 @@ struct RaceWorld::Impl {
 RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setup), computer_player_(setup.computer_player), impl_(std::make_unique<Impl>()) {
     Impl& m = *impl_;
     render::GpuContext& gpu = *app.gpu();
+    const db::ModCourseDef* mod_course = app.db() ? app.db()->mod_course(setup.course) : nullptr;
     // The course the menus had read and built ahead, or still are; else read and built here.
-    const std::unique_ptr<race::CourseJob> ahead = app.course_ahead().take(app.vfs(), setup.course, setup.section);
+    const std::unique_ptr<race::CourseJob> ahead = mod_course ? nullptr : app.course_ahead().take(app.vfs(), setup.course, setup.section);
     std::shared_ptr<const Bytes> course = ahead ? ahead->file() : nullptr;
-    if (!course)
-        if (std::optional<Bytes> file = app.vfs()->read("crs/" + setup.course)) course = std::make_shared<const Bytes>(std::move(*file));
-    if (!course || !course::CourseFile::looks_like_course(*course)) throw FormatError("There is no course file crs/" + setup.course + ".");
+    if (!mod_course) {
+        if (!course)
+            if (std::optional<Bytes> file = app.vfs()->read("crs/" + setup.course)) course = std::make_shared<const Bytes>(std::move(*file));
+        if (!course || !course::CourseFile::looks_like_course(*course)) throw FormatError("There is no course file crs/" + setup.course + ".");
+    }
     if (setup.entries.empty()) throw FormatError("A race needs a car.");
     float reflection_c0 = -1, reflection_c1 = 0;
     {
-        const ByteSpan env = course::CourseFile::parse(*course).section(*course, course::kSlotEnv);
+        Bytes custom_env;
+        ByteSpan env;
+        if (mod_course) {
+            custom_env = course::make_synthetic_env0(*mod_course);
+            env = custom_env;
+        } else {
+            env = course::CourseFile::parse(*course).section(*course, course::kSlotEnv);
+        }
         night_ = env.size() >= 0x14 && (rd32(env, 0x10) & 0x8000) != 0;
         // The cars' reflection passes are weighted by the course's factors (0x397CE0 sets the draw's: C0 = +0x34,
         // C1 = +0x34 x +0x30).
@@ -394,9 +406,12 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
         while (!ahead->ready() && jobs.help()) {}
         course_ = ahead->scene();
     }
-    if (!course_) course_ = std::make_unique<race::CourseScene>(gpu, *course, setup.course, setup.section);
-    // The course's glow filter (Env0 +0x1750); Prologue's program reads none of it.
-    if (!(app.db() && app.db()->prologue())) glow_ = race::GlowFilter::from_env(course_->section(course::kSlotEnv));
+    if (!course_) {
+        if (mod_course) course_ = std::make_unique<race::CourseScene>(gpu, *mod_course, setup.course);
+        else course_ = std::make_unique<race::CourseScene>(gpu, *course, setup.course, setup.section);
+    }
+    // The course's glow filter (Env0 +0x1750); disabled on Prologue and custom tracks (Quest 3 performance).
+    if (!course_->custom() && !(app.db() && app.db()->prologue())) glow_ = race::GlowFilter::from_env(course_->section(course::kSlotEnv));
     if (glow_) LOG_INFO("Course: glow filter a %.2f, radius %.4f of the diagonal, %d x %d points, sum %.3f, gain %.3f", glow_->threshold, glow_->radius, glow_->samples, glow_->samples, glow_->sum, glow_->gain);
     if (course_->road().checkpoints.size() < 3) throw FormatError("This place has no lap to drive.");
     if (const std::optional<Bytes> fire = app.vfs()->read("race/after_fire.mdl")) try {

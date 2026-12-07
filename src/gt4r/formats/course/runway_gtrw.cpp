@@ -63,6 +63,40 @@ struct TreeBuilder {
 
 } // namespace
 
+void build_runway_tree(Runway& r) {
+    r.tree.clear();
+    r.clusters.clear();
+    r.tree_depth = 0;
+    if (r.vertices.empty()) return;
+    r.min = r.max = r.vertices[0].pos;
+    for (const Runway::Vertex& v : r.vertices) {
+        r.min.x = std::min(r.min.x, v.pos.x), r.min.y = std::min(r.min.y, v.pos.y), r.min.z = std::min(r.min.z, v.pos.z);
+        r.max.x = std::max(r.max.x, v.pos.x), r.max.y = std::max(r.max.y, v.pos.y), r.max.z = std::max(r.max.z, v.pos.z);
+    }
+    if (r.triangles.empty()) return;
+    TreeBuilder tb{r, {}, {}, {}, {}};
+    tb.boxes.resize(r.triangles.size());
+    for (auto& c : tb.centre) c.resize(r.triangles.size());
+    std::vector<u16> all(r.triangles.size());
+    for (size_t i = 0; i < r.triangles.size(); ++i) {
+        const Runway::Triangle& t = r.triangles[i];
+        Box b{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+        for (u16 k : t.v) {
+            const float p[3] = {r.vertices[k].pos.x, r.vertices[k].pos.y, r.vertices[k].pos.z};
+            for (int a = 0; a < 3; ++a) b.lo[a] = std::min(b.lo[a], p[a]), b.hi[a] = std::max(b.hi[a], p[a]);
+        }
+        tb.boxes[i] = b;
+        for (int a = 0; a < 3; ++a) tb.centre[a][i] = (b.lo[a] + b.hi[a]) * 0.5f;
+        all[i] = u16(i);
+    }
+    u32 depth = 1;
+    while (depth < 14 && (size_t(32) << depth) < r.triangles.size()) ++depth;
+    r.tree_depth = depth;
+    tb.build(depth, Box{{r.min.x, r.min.y, r.min.z}, {r.max.x, r.max.y, r.max.z}}, std::move(all));
+    r.tree = std::move(tb.nodes);
+    r.clusters = std::move(tb.leaves);
+}
+
 Runway runway_from_gtrw(ByteSpan section) {
     if (!is_gtrw(section)) throw FormatError("not a GTRW road");
     auto shared = std::make_shared<const gt3r::course::Road>(gt3r::course::Road::parse(section));
@@ -98,38 +132,7 @@ Runway runway_from_gtrw(ByteSpan section) {
         }
     }
     if (r.triangles.size() > 0x10000) throw FormatError("GTRW: more triangles than a Runway's clusters name");
-    // The bounds.
-    if (!r.vertices.empty()) {
-        r.min = r.max = r.vertices[0].pos;
-        for (const Runway::Vertex& v : r.vertices) {
-            r.min.x = std::min(r.min.x, v.pos.x), r.min.y = std::min(r.min.y, v.pos.y), r.min.z = std::min(r.min.z, v.pos.z);
-            r.max.x = std::max(r.max.x, v.pos.x), r.max.y = std::max(r.max.y, v.pos.y), r.max.z = std::max(r.max.z, v.pos.z);
-        }
-    }
-    // The lookup tree: about 32 triangles a leaf.
-    if (!r.triangles.empty()) {
-        TreeBuilder tb{r, {}, {}, {}, {}};
-        tb.boxes.resize(r.triangles.size());
-        for (auto& c : tb.centre) c.resize(r.triangles.size());
-        std::vector<u16> all(r.triangles.size());
-        for (size_t i = 0; i < r.triangles.size(); ++i) {
-            const Runway::Triangle& t = r.triangles[i];
-            Box b{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
-            for (u16 k : t.v) {
-                const float p[3] = {r.vertices[k].pos.x, r.vertices[k].pos.y, r.vertices[k].pos.z};
-                for (int a = 0; a < 3; ++a) b.lo[a] = std::min(b.lo[a], p[a]), b.hi[a] = std::max(b.hi[a], p[a]);
-            }
-            tb.boxes[i] = b;
-            for (int a = 0; a < 3; ++a) tb.centre[a][i] = (b.lo[a] + b.hi[a]) * 0.5f;
-            all[i] = u16(i);
-        }
-        u32 depth = 1;
-        while (depth < 14 && (size_t(32) << depth) < r.triangles.size()) ++depth;
-        r.tree_depth = depth;
-        tb.build(depth, Box{{r.min.x, r.min.y, r.min.z}, {r.max.x, r.max.y, r.max.z}}, std::move(all));
-        r.tree = std::move(tb.nodes);
-        r.clusters = std::move(tb.leaves);
-    }
+    build_runway_tree(r);
     // The checkpoints: (x0, z0) to (x1, z1) across the course, the direction against the travel.
     auto height = [&](float x, float z) {
         float y = 0;

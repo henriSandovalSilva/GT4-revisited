@@ -24,6 +24,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -157,6 +158,7 @@ public:
         std::vector<render::Mat4> turns;                       // per turned part: its matrix in the model's frame
         std::vector<float> shown;                              // per blend weight: the one the shapes show
         std::array<std::unique_ptr<render::GpuModel>, 2> band; // those shapes (per brake lamp state), made at the first change
+        float glb_steering_wheel = 0;                          // radians: animated steering_wheel node of a .glb mod body
     };
     // The game's values the script reads (CarModel +0x40, +0x48, +0x74, +0x78): the brake, the engine's speed (RaceCarModel
     // vf22 0x451AB0: int(F +0x738); 0 in a showroom), the driver's two pedals (vf31; 0 when the cockpit gives none). And the
@@ -243,6 +245,14 @@ public:
     const CarSpec& spec() const { return spec_; }
     bool gt3_file() const { return gt3_file_; } // a Gran Turismo 3 car file (Prologue's)
     int lods() const { return lods_; }
+    // Optional [cockpit] settings from a mod car's .ini (mod_cars.h), for VR in-car view.
+    struct ModCockpit {
+        std::optional<std::array<float, 3>> seat;
+        bool hide_driver_in_vr = false;
+        bool has_interior = false;
+        bool any() const { return seat.has_value() || hide_driver_in_vr || has_interior; }
+    };
+    const ModCockpit& mod_cockpit() const { return mod_cockpit_; }
     // The body's box in the model's frame.
     const render::Vec3& bounds_min() const { return min_; }
     const render::Vec3& bounds_max() const { return max_; }
@@ -335,6 +345,9 @@ private:
     void split_band(gt3r::scene::Model& m, const std::vector<gt3r::scene::Model>& ends, Moving::Band& band);
     std::vector<render::Mat4> part_matrices(const mdls::ScriptState& st, const MotionInput& in) const;
     std::unique_ptr<Moving> moving_;
+    std::unique_ptr<render::GpuModel> glb_wheel_;
+    render::Mat4 glb_wheel_rest_{};
+    ModCockpit mod_cockpit_;
     int lamp_level_ = 0;
     std::vector<std::pair<int, float>> lamp_flash_; // per lit-list lamp: its flashing pattern (0 none) and phase
     std::array<float, 2> flash_time_{};             // the two patterns' times

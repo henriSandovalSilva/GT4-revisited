@@ -2751,9 +2751,11 @@ public:
         fx.replay = replaying_ || watched_ || demonstrating() || menu_scene_;
         world_->set_effects(fx, effect_settings_);
         vr::RaceEyes eyes;
-        if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[std::min(focus(), cars.size() - 1)], look_back || setup_.look_back, driver_x(), eyes)) {
+        const race::CarVisual::ModCockpit& cockpit = world_->visual(focus()).mod_cockpit();
+        if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[std::min(focus(), cars.size() - 1)], look_back || setup_.look_back, driver_x(), eyes,
+                                                     cockpit.any() ? &cockpit : nullptr)) {
             world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, focus(), pose.body_hidden && !eyes.own_car ? int(focus()) : -1,
-                                eyes.own_car ? int(focus()) : -1);
+                                eyes.hide_driver ? int(focus()) : -1);
             vr::race_panel(*app_, ui); // (the display and the mirror below go on the panel in front)
         } else {
             world_->render(ui, rect, cars, pose, focus(), pose.body_hidden ? int(focus()) : -1);

@@ -71,12 +71,17 @@ private:
         u64 used = 0;
     };
     const gt3r::render::GpuModel* composite(const gt3r::render::Frustum& fr);
+    bool ensure_blur_targets();
+    void release_blur_targets();
     gt3r::race::WetRoad wet_;
     gt3r::render::GpuContext* ctx_ = nullptr;
     int width_ = 64, height_ = 64, blur_ = 0;
     bool gt4_ = true;
     std::array<u8, 3> color_{128, 128, 128};
     std::unique_ptr<gt3r::render::GpuModel> blur_quad_;
+    SDL_GPUTexture* blur_tex_[2] = {nullptr, nullptr}; // 1x MSAA, no depth: GT4's blur ping-pong targets
+    SDL_GPUTexture* dummy_cube_ = nullptr;             // 1x1 placeholder for u_env when no env cube is bound
+    int blur_tex_w_ = 0, blur_tex_h_ = 0;
     Composite composites_[2]; // per view frustum (VR's two eyes)
     u64 uses_ = 0;
 };

@@ -50,6 +50,15 @@ std::string ModCarBody::key() const {
             k += t;
         }
     }
+    if (cockpit_seat || hide_driver_in_vr || has_interior) {
+        char c[64];
+        std::snprintf(c, sizeof c, "|ck%d%d", int(hide_driver_in_vr), int(has_interior));
+        k += c;
+        if (cockpit_seat) {
+            std::snprintf(c, sizeof c, " %.3f %.3f %.3f", double((*cockpit_seat)[0]), double((*cockpit_seat)[1]), double((*cockpit_seat)[2]));
+            k += c;
+        }
+    }
     return k;
 }
 
@@ -85,7 +94,12 @@ std::optional<ModCarBody> mod_car_body(db::SpecDb& db, const std::string& label,
             out.fit = f;
         }
     }
-    if (!out.glb && !out.fit) return std::nullopt;
+    if (d->cockpit.any()) {
+        out.cockpit_seat = d->cockpit.seat;
+        out.hide_driver_in_vr = d->cockpit.hide_driver_in_vr;
+        out.has_interior = d->cockpit.has_interior;
+    }
+    if (!out.glb && !out.fit && !d->cockpit.any()) return std::nullopt;
     return out;
 }
 

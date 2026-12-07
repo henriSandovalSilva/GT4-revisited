@@ -28,6 +28,10 @@ struct ModCarBody {
     std::optional<std::array<float, 3>> paint;    // its paint materials' color (0..1): the paint chosen of [paints]
     float lower = 0;                              // m: [model] lower_mm
     gt3r::race::ModLamps lamps; // [lamps]: the body of its own's lamp glows (race/car_lamp_list.h)
+    // [cockpit]: optional VR cockpit settings (mod_cars.h).
+    std::optional<std::array<float, 3>> cockpit_seat;
+    bool hide_driver_in_vr = false;
+    bool has_interior = false;
     // What tells two bodies apart (the race keeps one model of each).
     std::string key() const;
 };

@@ -25,6 +25,10 @@
 #include <string>
 #include <vector>
 
+namespace gt4r::db {
+struct ModCourseDef;
+}
+
 namespace gt4r::race {
 
 namespace render = gt3r::render;
@@ -34,7 +38,10 @@ public:
     // Builds the models from a course file's bytes; `section` the race's road section (a license test's, a mission's: its own
     // cones and gates are placed too), -1 none. Throws FormatError.
     CourseScene(render::GpuContext& ctx, ByteSpan course_file, const std::string& name, int section = -1);
+    // Builds a custom glTF course from a ModCourseDef (mods/<id>/courses/<label>.ini + .glb). Throws FormatError.
+    CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_course, const std::string& name);
     ~CourseScene();
+    bool custom() const { return custom_; }
 
     // A race's view, its mirror; a split screen's half and its mirror (their own lists: slots 4 and 7); the race view with
     // the race object's list switch off (race +0xE334 = 0: a photo's exposure 0x334730 and the race's photo finder 0x3C5430;
@@ -132,6 +139,8 @@ private:
                                             gt3r::scene::Model* out = nullptr, AnimatedSet* animated = nullptr, bool cluts = false);
 
     Bytes data_;
+    Bytes custom_env0_;
+    bool custom_ = false;
     course::CourseFile file_;
     course::Runway road_;
     gt3r::race::SunParams env_;

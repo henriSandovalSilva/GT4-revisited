@@ -336,6 +336,18 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 const unsigned long rgb = hex.size() == 6 ? std::strtoul(hex.c_str(), &end, 16) : 0;
                 if (hex.size() != 6 || !end || *end) return fail("[paints] " + key_raw + ": #RRGGBB, not '" + v + "'");
                 d.paints.push_back({key_raw, {u8(rgb >> 16), u8(rgb >> 8), u8(rgb)}});
+            } else if (sn == "cockpit") {
+                if (key == "seat") {
+                    const std::vector<std::string> w = words(v);
+                    if (w.size() != 3) return fail("[cockpit] seat: three numbers x, y, z (metres)");
+                    const auto x = number(w[0]), y = number(w[1]), z = number(w[2]);
+                    if (!x || !y || !z) return fail("[cockpit] seat: bad coordinates '" + v + "'");
+                    d.cockpit.seat = std::array<float, 3>{float(*x), float(*y), float(*z)};
+                } else if (key == "hide_driver_in_vr") {
+                    d.cockpit.hide_driver_in_vr = yes(v);
+                } else if (key == "has_interior") {
+                    d.cockpit.has_interior = yes(v);
+                } else known = false;
             } else if (sn == "dealer") {
                 if (key == "for_sale") d.for_sale = yes(v);
                 else if (key == "description") d.description = v;

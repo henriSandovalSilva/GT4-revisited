@@ -430,6 +430,14 @@ std::string App::set_save_dir(const std::string& path, bool* has_its_own) {
 // The enabled mods' pictures stand in for the game's textures from what loads next on.
 void App::use_texture_packs() {
     course_ahead_.forget(); // (built with the pictures before)
+    if (const auto mb = config_.get("video", "texture_cache_mb")) {
+        const long v = std::strtol(mb->c_str(), nullptr, 10);
+        if (v >= 16 && v <= 4096) gt3r::texture_pack::set_cache_mb(u32(v));
+    }
+    if (const auto side = config_.get("video", "texture_max_side")) {
+        const long v = std::strtol(side->c_str(), nullptr, 10);
+        if (v >= 256 && v <= 8192) gt3r::texture_pack::set_max_side(u32(v));
+    }
     gt3r::texture_pack::set_pack(vfs_ && video_.texture_packs ? vfs_->textures() : nullptr);
     // (Stretch images to 16:9's automatic: whether these mods have pictures squeezed for a 16:9 TV)
     mods_squeezed_ = false;

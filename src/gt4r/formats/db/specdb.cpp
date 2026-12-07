@@ -1,6 +1,7 @@
 #include "gt4r/formats/db/specdb.h"
 
 #include "gt4r/formats/db/mod_cars.h"
+#include "gt4r/formats/db/mod_courses.h"
 #include "gt4r/formats/db/mod_makers.h"
 #include "gt4r/formats/db/mod_wheels.h"
 #include "gt4r/formats/db/specdb_prologue.h"
@@ -297,6 +298,24 @@ void SpecDb::prepare_mods() {
         if (l) mods_->extend(name, *l), wheels_->extend(name, *l);
     for (auto& [name, s] : strings_)
         if (s) mods_->extend(name, *s);
+    // The mods' courses: built after mod cars' string pool additions so pool indices stay consistent.
+    ModCourses c;
+    if (!prologue_)
+        if (const std::optional<Bytes> list = read_("mods/.cars"); list && !list->empty()) try {
+                c = ModCourses::build(*this, std::string_view(reinterpret_cast<const char*>(list->data()), list->size()));
+                for (const ModCourseStatus& s : c.statuses())
+                    if (!s.loaded()) LOG_WARN("Mod course %s (%s): %s", s.label.c_str(), s.mod.c_str(), s.error.c_str());
+            } catch (const std::exception& e) {
+                LOG_WARN("Mod courses: %s", e.what());
+                c = ModCourses();
+            }
+    courses_ = std::make_unique<ModCourses>(std::move(c));
+    for (auto& [name, t] : tables_)
+        if (t) courses_->extend(name, *t);
+    for (auto& [name, l] : labels_)
+        if (l) courses_->extend(name, *l);
+    for (auto& [name, s] : strings_)
+        if (s) courses_->extend(name, *s);
     mods_state_ = 2;
 }
 
@@ -308,6 +327,15 @@ const ModWheels& SpecDb::mod_wheels() {
 const ModCars& SpecDb::mod_cars() {
     prepare_mods();
     return *mods_;
+}
+
+const ModCourses& SpecDb::mod_courses() {
+    prepare_mods();
+    return *courses_;
+}
+
+const ModCourseDef* SpecDb::mod_course(std::string_view label) {
+    return mod_courses().find(label);
 }
 
 std::vector<std::string> SpecDb::add_mod_cars() {
@@ -400,6 +428,7 @@ const Table* SpecDb::table(const std::string& name) {
         if (t && prologue_) t = prologue::to_gt4(name, *t, *this);
         if (t && mods_) mods_->extend(name, *t);
         if (t && wheels_) wheels_->extend(name, *t);
+        if (t && courses_) courses_->extend(name, *t);
         it = tables_.emplace(name, std::move(t)).first;
     }
     return it->second ? &*it->second : nullptr;
@@ -414,6 +443,7 @@ const Labels* SpecDb::labels(const std::string& name) {
         if (l && prologue_) l = prologue::to_gt4(std::move(*l));
         if (l && mods_) mods_->extend(name, *l);
         if (l && wheels_) wheels_->extend(name, *l);
+        if (l && courses_) courses_->extend(name, *l);
         it = labels_.emplace(name, std::move(l)).first;
     }
     return it->second ? &*it->second : nullptr;
@@ -426,6 +456,7 @@ const Strings* SpecDb::strings(const std::string& name) {
         std::optional<Strings> s;
         if (const std::optional<Bytes> file = read_(folder_ + name + ".sdb")) s = Strings::parse(*file);
         if (s && mods_) mods_->extend(name, *s);
+        if (s && courses_) courses_->extend(name, *s);
         it = strings_.emplace(name, std::move(s)).first;
     }
     return it->second ? &*it->second : nullptr;

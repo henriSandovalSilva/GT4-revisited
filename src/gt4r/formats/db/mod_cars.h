@@ -82,6 +82,15 @@ struct ModCarDef {
     // The body of its own for the menus (`menu`) or a race at a time of day (0 day, 1 evening, 2 night): its host path, "" none.
     std::string model_path(bool menu, int time_of_day) const;
 
+    // [cockpit]: optional VR cockpit settings for custom mod cars with 3D interiors.
+    struct Cockpit {
+        std::optional<std::array<float, 3>> seat; // x, y, z metres in car frame from camera point (right, up, back)
+        bool hide_driver_in_vr = false;
+        bool has_interior = false; // auto-enable car_body around the VR in-car view
+        bool any() const { return seat.has_value() || hide_driver_in_vr || has_interior; }
+    };
+    Cockpit cockpit;
+
     // [dealer]
     std::string description, picture, thumb, logo;
 

@@ -31,6 +31,7 @@
 #include "gt4r/app/page.h"
 
 #include "base/log.h"
+#include "gt4r/formats/db/mod_courses.h"
 #include "gt4r/formats/db/race_events.h"
 #include "gt4r/formats/db/race_labels.h"
 #include "gt4r/menu/game.h"
@@ -315,13 +316,16 @@ private:
                 if (std::optional<db::RaceEvent> e = rows.event(l)) return e;
             return std::nullopt;
         };
+        const auto has_course = [&](const std::string& label) {
+            return app.vfs()->exists("crs/" + label) || (app.db() && app.db()->mod_course(label) != nullptr);
+        };
         const auto add = [&](Category& cat, QuickEvent q) {
             if (const std::optional<db::RaceEvent> e = row(q.race)) {
                 q.course = e->course, q.laps = e->laps, q.grid = e->grid;
                 if (q.course_name.empty() || !latin_text(q.course_name)) q.course_name = course_name(e->course);
             }
             if (!latin_text(q.name)) q.name = cat.title + " " + std::to_string(cat.events.size() + 1) + ": " + q.course_name;
-            if (q.course.empty() || !app.vfs()->exists("crs/" + q.course)) return; // (an event without a course of the disc's)
+            if (q.course.empty() || !has_course(q.course)) return; // (an event without a course of the disc's)
             cat.events.push_back(events_.size());
             events_.push_back(std::move(q));
         };
@@ -368,12 +372,23 @@ private:
             Category cat{"Single Race", "Arcade", {}};
             std::set<std::string> seen;
             for (const menu::SaveEditor::Course& c : editor.courses()) {
-                if (!seen.insert(c.label).second || !app.vfs()->exists("crs/" + c.label)) continue;
+                if (!seen.insert(c.label).second || !has_course(c.label)) continue;
                 QuickEvent q;
                 q.kind = Kind::Arcade, q.id = "arcade:" + c.label, q.course = c.label, q.name = q.course_name = course_name(c.label);
                 cat.events.push_back(events_.size());
                 events_.push_back(std::move(q));
             }
+            // Custom tracks from mods/<id>/courses/*.ini
+            if (app.db())
+                for (const std::string& label : app.db()->mod_courses().labels()) {
+                    if (!seen.insert(label).second) continue;
+                    const db::ModCourseDef* mc = app.db()->mod_course(label);
+                    QuickEvent q;
+                    q.kind = Kind::Arcade, q.id = "arcade:" + label, q.course = label;
+                    q.name = q.course_name = mc && !mc->name.empty() ? mc->name : label;
+                    cat.events.push_back(events_.size());
+                    events_.push_back(std::move(q));
+                }
             if (!cat.events.empty()) categories_.push_back(std::move(cat));
         }
         LOG_INFO("Quick race: %zu events in %zu lists", events_.size(), categories_.size());

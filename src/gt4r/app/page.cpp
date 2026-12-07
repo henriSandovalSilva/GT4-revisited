@@ -17,6 +17,7 @@ using Pointer = gt3r::PointerInput::Action;
 void page_header(App& app, gt3r::Ui& ui, std::string_view title, std::string_view hint, std::string_view back) {
     const UiRect& S = ui.safe();
     ui.fill(0, 0, ui.width(), 20, gt3r::colors::kPanel);
+    ui.fill(0, 20, ui.width(), 1, gt3r::Color{62, 68, 92, 165});
     const UiRect b{S.x + 4, 2, std::max(app.touch_ui() ? 72.0f : 64.0f, ui.tab_width(back)), 16};
     float mx = 0, my = 0;
     ui.button(b, back, app.mouse_at(mx, my) && b.contains(mx, my), false);
@@ -263,22 +264,42 @@ void PageRows::render(Ui& ui, const UiRect& area, bool focused) {
         const PageRow& r = rows[size_t(i)];
         const float y = area.y + float(i - scroll.first) * kRow;
         if (r.kind == PageRow::Kind::Heading) {
-            ui.text(area.x + 2, y + 4, r.label, colors::kAccent);
+            ui.text(area.x + 2, y + 5, r.label, colors::kAccent);
+            const float line_x = area.x + 10 + Ui::text_width(r.label);
+            const float line_w = (area.right() - 8) - line_x;
+            if (line_w > 16.0f) ui.fill(line_x, y + 9, line_w, 1, Color{68, 76, 104, 150});
             continue;
         }
         const bool on = focused && i == selected;
         const UiRect box{area.x, y, area.w - 6, kRow - 2};
-        if (r.kind != PageRow::Kind::Info) ui.fill_round(box.x, box.y, box.w, box.h, 3, on ? colors::kHighlight : colors::kPanel);
-        const Color c = on || (r.kind == PageRow::Kind::Info && !r.value.empty()) ? colors::kText : colors::kDim;
+        if (r.kind != PageRow::Kind::Info) {
+            const Color bg = on ? Color{44, 52, 76} : r.enabled ? Color{24, 26, 34} : Color{19, 21, 28};
+            ui.fill_round(box.x, box.y, box.w, box.h, 4, bg);
+            if (on) {
+                ui.frame_round(box.x, box.y, box.w, box.h, 4, 1, Color{255, 196, 40, 175});
+                ui.fill_round(box.x + 1, box.y + 2, 2.5f, box.h - 4, 1, colors::kAccent);
+            } else if (r.enabled) {
+                ui.frame_round(box.x, box.y, box.w, box.h, 4, 1, Color{44, 49, 66, 130});
+            }
+        }
+        const Color label_col = on ? Color{246, 247, 252}
+                              : r.kind == PageRow::Kind::Info ? colors::kDim
+                              : r.enabled ? colors::kText
+                                          : Color{108, 112, 128};
+        const Color value_col = r.bad ? colors::kBad
+                              : on ? Color{248, 249, 255}
+                              : r.kind == PageRow::Kind::Info ? colors::kText
+                              : r.enabled ? Color{188, 194, 210}
+                                          : Color{108, 112, 128};
         Place p{box, {}, {}, {}, i};
         float right = box.right() - 8;
         if (r.kind == PageRow::Kind::Choice && r.enabled && on) {
             ui.text_right(right, y + 3, ">", colors::kAccent);
-            p.forward = {right - 12, y, box.right() - right + 12, box.h};
-            right -= 10;
+            p.forward = {right - 14, y, box.right() - right + 14, box.h};
+            right -= 11;
         }
         const float label_w = Ui::text_width(r.label);
-        float room = std::max(40.0f, right - box.x - 10 - label_w - 24);
+        float room = std::max(40.0f, right - box.x - 12 - label_w - 24);
         if (r.kind == PageRow::Kind::Slider) {
             const float w = 120;
             p.track = {right - w, y, w, box.h};
@@ -286,25 +307,34 @@ void PageRows::render(Ui& ui, const UiRect& area, bool focused) {
             right -= w + 12, room = std::max(40.0f, room - w - 12);
         }
         const std::string value = Ui::elide(r.value, room);
-        ui.text_right(right, y + 3, value, r.bad ? colors::kBad : r.enabled ? c : colors::kDim);
+        ui.text_right(right, y + 3, value, value_col);
         float left = right - Ui::text_width(value);
         if (r.kind == PageRow::Kind::Choice && r.enabled && on) {
             ui.text_right(left - 5, y + 3, "<", colors::kAccent);
-            p.back = {left - 18, y, 18, box.h};
+            p.back = {left - 20, y, 20, box.h};
             left -= 16;
         }
-        ui.text(box.x + 10, y + 3, r.label, r.enabled ? c : colors::kDim);
-        if (!r.tag.empty()) ui.tag(std::max(box.x + 20 + label_w, left - 14 - Ui::text_width(r.tag) - 6), y + 3, r.tag, colors::kAccent);
+        ui.text(box.x + 10, y + 3, r.label, label_col);
+        if (!r.tag.empty()) {
+            const float tw = std::ceil(Ui::text_width(r.tag)) + 8;
+            const float tx = std::max(box.x + 18 + label_w, left - 10 - tw);
+            if (tx + tw <= left - 4) {
+                ui.fill_round(tx, y + 2, tw, box.h - 4, 3, Color{255, 196, 40, 26});
+                ui.frame_round(tx, y + 2, tw, box.h - 4, 3, 1, Color{255, 196, 40, 95});
+                ui.text(tx + 4, y + 3, r.tag, Color{240, 198, 92});
+            }
+        }
         places_.push_back(p);
     }
     ui.scrollbar(area, float(count) * kRow, float(scroll.first) * kRow);
 }
 
-std::string PageRows::hint() const {
+std::string PageRows::hint(bool pt) const {
     if (selected < 0 || selected >= int(rows.size())) return {};
     const PageRow& r = rows[size_t(selected)];
     std::string out;
-    if (r.change) out = r.slide ? "{Left/Right}: adjust" : "{Left/Right}: change";
+    if (r.change) out = r.slide ? (pt ? "{Left/Right}: ajustar" : "{Left/Right}: adjust")
+                                : (pt ? "{Left/Right}: alterar" : "{Left/Right}: change");
     if (r.press && !r.press_hint.empty()) out += (out.empty() ? "" : "  ") + ("{Cross}: " + r.press_hint);
     if (r.other && !r.other_hint.empty()) out += (out.empty() ? "" : "  ") + ("{Square}: " + r.other_hint);
     return out;
