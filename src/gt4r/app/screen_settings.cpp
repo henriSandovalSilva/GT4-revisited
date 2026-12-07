@@ -402,6 +402,33 @@ private:
         rows_.choice(tr(pt, "Áudio traseiro", "Sounds behind you"),
                      {tr(pt, "Estéreo simples", "Plain stereo"), tr(pt, "Original do console (surround)", "Console surround cue")}, s.rear_cue,
                      [set](size_t i) { set([&](auto& n) { n.rear_cue = i == 1; }); });
+        {
+            const std::string dsp_cfg = app.config().get("audio", "engine_dsp").value_or("on");
+            const bool engine_dsp = dsp_cfg != "off" && dsp_cfg != "0" && dsp_cfg != "false";
+            rows_.choice(tr(pt, "Ronco encorpado (DSP)", "Enhanced engine DSP"),
+                         {tr(pt, "Desligado", "Off"), tr(pt, "Ligado", "On")}, engine_dsp,
+                         [a](size_t i) {
+                             const bool on = i == 1;
+                             a->config().set("audio", "engine_dsp", on ? "on" : "off");
+                             a->save_config();
+                             a->audio().voices().set_engine_dsp(on);
+                         });
+            const std::optional<std::string> hrtf_cfg = app.config().get("audio", "hrtf");
+#if GT3R_XR
+            const bool hrtf_default = app.xr() != nullptr;
+#else
+            const bool hrtf_default = false;
+#endif
+            const bool hrtf_on = hrtf_cfg ? (*hrtf_cfg != "off" && *hrtf_cfg != "0" && *hrtf_cfg != "false") : hrtf_default;
+            rows_.choice(tr(pt, "Áudio espacial 3D (HRTF)", "3D spatial audio (HRTF)"),
+                         {tr(pt, "Desligado", "Off"), tr(pt, "Ligado", "On")}, hrtf_on,
+                         [a](size_t i) {
+                             const bool on = i == 1;
+                             a->config().set("audio", "hrtf", on ? "on" : "off");
+                             a->save_config();
+                             a->audio().voices().set_hrtf(on);
+                         });
+        }
         your_music(app);
     }
 

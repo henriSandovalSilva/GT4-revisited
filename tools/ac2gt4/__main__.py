@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import hashlib
 import json
 import math
 import sys
@@ -131,20 +132,52 @@ def _load_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Kn5File:
 
     merged_textures: List[Kn5Texture] = []
     seen_tex: Dict[str, int] = {}
+    seen_tex_by_hash: Dict[Tuple[str, bytes], str] = {}
     merged_materials: List[Kn5Material] = []
     root_children: List[Kn5Node] = []
     version = 5
 
-    for kn5_path, pos, rot in entries:
+    for kn5_idx, (kn5_path, pos, rot) in enumerate(entries):
         sub = parse_kn5(kn5_path)
         version = max(version, sub.version)
+        local_rename: Dict[str, str] = {}
         for tex in sub.textures:
             key = tex.name.lower()
             if key not in seen_tex:
                 seen_tex[key] = len(merged_textures)
                 merged_textures.append(tex)
-            elif not merged_textures[seen_tex[key]].data and tex.data:
-                merged_textures[seen_tex[key]] = tex
+                if tex.data:
+                    seen_tex_by_hash[(key, hashlib.sha256(tex.data).digest())] = tex.name
+            else:
+                existing = merged_textures[seen_tex[key]]
+                if not tex.data:
+                    continue
+                if not existing.data:
+                    merged_textures[seen_tex[key]] = tex
+                    seen_tex_by_hash[(key, hashlib.sha256(tex.data).digest())] = tex.name
+                elif existing.data != tex.data:
+                    digest = hashlib.sha256(tex.data).digest()
+                    reused = seen_tex_by_hash.get((key, digest))
+                    if reused is not None:
+                        if reused.lower() != key:
+                            local_rename[key] = reused
+                    else:
+                        disambig = f"kn5_{kn5_idx}_{tex.name}"
+                        suffix = 1
+                        while disambig.lower() in seen_tex:
+                            disambig = f"kn5_{kn5_idx}_{suffix}_{tex.name}"
+                            suffix += 1
+                        seen_tex[disambig.lower()] = len(merged_textures)
+                        seen_tex_by_hash[(key, digest)] = disambig
+                        merged_textures.append(Kn5Texture(name=disambig, active=tex.active, data=tex.data))
+                        local_rename[key] = disambig
+
+        if local_rename:
+            for mat in sub.materials:
+                for mapping in mat.textures:
+                    renamed = local_rename.get(mapping.texture.lower())
+                    if renamed is not None:
+                        mapping.texture = renamed
 
         mat_offset = len(merged_materials)
         merged_materials.extend(sub.materials)

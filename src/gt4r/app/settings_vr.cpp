@@ -64,6 +64,13 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice(tr(pt, "Horizonte na cabine", "In-car horizon"),
                   {tr(pt, "Gira com o carro", "Turns with the car"), tr(pt, "Horizonte nivelado", "Level horizon")}, s.level_horizon,
                   [set](size_t i) { set([&](Settings& n) { n.level_horizon = i == 1; }); });
+        static constexpr float kGForce[] = {0.0f, 0.5f, 1.0f};
+        size_t gfi = 1;
+        for (size_t i = 0; i < 3; ++i)
+            if (std::fabs(kGForce[i] - s.gforce_camera) < std::fabs(kGForce[gfi] - s.gforce_camera)) gfi = i;
+        vr.choice(tr(pt, "Força-G na câmera VR", "VR camera G-force"),
+                  {tr(pt, "Desligada", "Off"), tr(pt, "Sutil", "Subtle"), tr(pt, "Forte", "Strong")}, gfi,
+                  [set](size_t i) { set([&](Settings& n) { n.gforce_camera = kGForce[i]; }); });
         vr.choice(tr(pt, "Interior do carro", "In-car body"),
                   {tr(pt, "Oculto", "Hidden"), tr(pt, "Carroceria ao redor", "Car body around you")}, s.show_car,
                   [set](size_t i) { set([&](Settings& n) { n.show_car = i == 1; }); });
@@ -151,6 +158,9 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice(tr(pt, "Tela 2D curva (cinema)", "Curved 2D screen"),
                   {tr(pt, "Plana", "Flat"), tr(pt, "Curva", "Curved")}, s.curved_screen ? 1 : 0,
                   [set](size_t i) { set([&](Settings& n) { n.curved_screen = i == 1; }); });
+        vr.choice(tr(pt, "Sala 3D no modo 2D (Loft)", "2D Loft room"),
+                  {tr(pt, "Desligada", "Off"), tr(pt, "Ligada", "On")}, s.loft_room ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.loft_room = i == 1; }); });
         vr.choice(tr(pt, "Cor cinematográfica (AgX)", "Filmic tone (AgX)"),
                   {tr(pt, "Desligada", "Off"), tr(pt, "Ligada", "On")}, s.filmic_tone ? 1 : 0,
                   [set](size_t i) { set([&](Settings& n) { n.filmic_tone = i == 1; }); });

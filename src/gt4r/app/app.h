@@ -10,6 +10,9 @@
 #include "base/config.h"
 #include "gt4r/app/performance_hint.h"
 #include "gt4r/app/pipeline_warm.h"
+#if GT3R_XR
+#include "gt4r/app/vr_loft.h"
+#endif
 #include "gt4r/video/video_recorder.h"
 #include "gt4r/audio/app_sound.h"
 #include "gt4r/audio/your_music.h"
@@ -316,6 +319,7 @@ private:
     void mirror_pointer(SDL_Event& e);                      // the desktop window's mouse, on the canvas it shows
     void save_eyes(const std::string& path);                // a stereo frame's eyes beside a picture
     std::unique_ptr<gt3r::xr::Session> xr_;
+    VrLoft vr_loft_;
     s64 xr_last_display_ = 0;
     double xr_dt_ = 0; // this frame's step by the headset's display times (0: not known)
     bool xr_pointer_on_ = false, xr_pointer_down_ = false;

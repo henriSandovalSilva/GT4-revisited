@@ -47,6 +47,9 @@ public:
         u32 priority = 0;        // the level's size x 2^31, at most 0x7FFFFFFE
         bool dry = false;        // no reverb send
         u16 adsr1 = kAdsr1;      // the program's envelope for a new voice
+        bool engine = false;     // route through Engine DSP / tunnel reverb boost
+        bool spatial = false;    // pass listener-space 3D direction to VoiceMixer HRTF
+        float dir_x = 0.0f, dir_y = 0.0f, dir_z = 1.0f;
     };
     struct Slot {
         int want = -1, layer = -1; // the layer chosen this step, the layer the voice plays

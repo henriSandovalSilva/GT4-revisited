@@ -52,6 +52,7 @@ CarFeel car_feel(const sim::Session& s, size_t car) {
     f.pad_output = c.control != 1 && c.control != 2 && c.driver_kind == 0;
     f.gear = int(c.gear);
     f.speed = std::fabs(c.speed.host());
+    f.rpm = s.cars()[car].engine_rpm;
     f.throttle = c.throttle_pedal.host(), f.brake = c.brake_pedal.host();
     f.rumble = gt4 || s.prologue_rules() ? g.feel.pad[1] : u8(std::clamp(int(c.rumble), 0, 255));
     f.small = gt4 || s.prologue_rules() ? g.feel.pad[0] : 0;
@@ -174,6 +175,7 @@ void RaceFeedback::frame(gt3r::InputManager& input, int player, const FeedbackOp
     if (options.vibration || options.wheel) input.set_force_feedback(player, force(options));
     else input.stop_force_feedback(player);
     vr_haptics_ = {};
+    vr_haptic_telemetry_ = {};
     if (options.vibration) {
         auto pick = [](float& amp, float& hz, float cand_amp, float cand_hz) {
             if (cand_amp > amp) amp = cand_amp, hz = cand_hz;
@@ -181,6 +183,16 @@ void RaceFeedback::frame(gt3r::InputManager& input, int player, const FeedbackOp
         const float speed_k = std::clamp(feel_.speed / 12.0f, 0.0f, 1.0f);
         const bool left_kerb = (feel_.wheels[0].grounded && feel_.wheels[0].kerb) || (feel_.wheels[2].grounded && feel_.wheels[2].kerb);
         const bool right_kerb = (feel_.wheels[1].grounded && feel_.wheels[1].kerb) || (feel_.wheels[3].grounded && feel_.wheels[3].kerb);
+        vr_haptic_telemetry_.speed_ms = feel_.speed;
+        vr_haptic_telemetry_.rpm = feel_.rpm;
+        vr_haptic_telemetry_.throttle = feel_.throttle;
+        vr_haptic_telemetry_.abs_level = feel_.abs_level;
+        vr_haptic_telemetry_.traction = feel_.traction;
+        vr_haptic_telemetry_.left_kerb = left_kerb;
+        vr_haptic_telemetry_.right_kerb = right_kerb;
+        vr_haptic_telemetry_.shift_pulse = shift_timer_ > 0.0f;
+        vr_haptic_telemetry_.impact = impact_timer_ > 0.0f ? std::clamp(impact_amp_, 0.0f, 1.0f) : 0.0f;
+        vr_haptic_telemetry_.active = true;
         if (left_kerb) pick(vr_haptics_.left_amp, vr_haptics_.left_hz, 0.45f * speed_k, 65.0f);
         if (right_kerb) pick(vr_haptics_.right_amp, vr_haptics_.right_hz, 0.45f * speed_k, 65.0f);
         if (feel_.abs_level > 0.1f) {
@@ -210,6 +222,7 @@ void RaceFeedback::frame(gt3r::InputManager& input, int player, const FeedbackOp
 void RaceFeedback::stop(gt3r::InputManager& input, int player) {
     age_ = 1e9, jolt_ = 0;
     vr_haptics_ = {};
+    vr_haptic_telemetry_ = {};
     prev_gear_ = -1;
     shift_timer_ = 0, impact_amp_ = 0, impact_timer_ = 0, abs_phase_ = 0;
     model_.reset();

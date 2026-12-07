@@ -93,6 +93,24 @@ struct ModCarDef {
     };
     Cockpit cockpit;
 
+    // [sound]: optional custom WAV/OGG engine, exhaust and backfire layers (relative to the mod folder).
+    struct SoundLayer {
+        u16 base_rpm = 3000;
+        s16 lo_rpm = 0;
+        s16 hi_rpm = 9000;
+        float volume = 1.0f; // 0..1 (scaled to 0..0x3FFF)
+        std::string file;    // relative to the mod folder
+    };
+    struct Sound {
+        std::vector<SoundLayer> engine_layers;
+        std::vector<SoundLayer> exhaust_layers;
+        std::string backfire; // optional WAV/OGG relative to the mod folder
+        bool any() const { return !engine_layers.empty() || !exhaust_layers.empty() || !backfire.empty(); }
+    };
+    Sound sound;
+    // Resolves a relative sound file path inside the mod folder; empty if invalid/traversal.
+    std::string sound_path(const std::string& rel) const;
+
     // [dealer]
     std::string description, picture, thumb, logo;
 

@@ -180,7 +180,7 @@ public:
     const Report& report() const { return report_; }
 
 private:
-    bool add_car(const std::string& label, const CarSoundFiles& files);
+    bool add_car(const std::string& label, const CarSoundFiles& files, const db::ModCarDef* mod = nullptr);
     struct Held {
         std::shared_ptr<const sound::InstBank> bank;
         int program = -1;
@@ -234,6 +234,8 @@ private:
     std::vector<std::vector<CarSoundState>> recorded_;
     size_t replay_step_ = 0;
     s16 reverb_before_ = 0;
+    int reverb_mode_before_ = gt3r::SpuReverb::Off;
+    bool in_tunnel_reverb_ = false;
     Report report_;
 };
 

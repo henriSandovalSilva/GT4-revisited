@@ -1,7 +1,10 @@
 #include "gt4r/audio/car_sound.h"
 
+#include "audio/music_file.h"
 #include "base/log.h"
+#include "gt4r/formats/db/mod_cars.h"
 #include "gt4r/formats/db/specdb.h"
+#include "gt4r/formats/sound/inst_bank.h"
 #include "gt4r/sim/equipment.h"
 #include "vfs/vfs.h"
 
@@ -299,6 +302,98 @@ bool CarSound::load(int sound_id, int variant) {
     return loaded();
 }
 
+namespace {
+
+std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_path, u32& out_rate) {
+    if (host_path.empty()) return nullptr;
+    std::unique_ptr<gt3r::MusicStream> stream = gt3r::open_music_file(host_path, false);
+    if (!stream) {
+        LOG_WARN("Mod sound: could not decode %s", host_path.c_str());
+        return nullptr;
+    }
+    const u32 ch = stream->channels();
+    const u32 rate = stream->sample_rate();
+    if (ch == 0 || rate == 0) return nullptr;
+    out_rate = rate;
+    constexpr size_t kMaxFrames = 48000 * 15; // cap at 15 s to guard memory
+    constexpr size_t kChunk = 4096;
+    std::vector<s16> tmp(kChunk * ch);
+    auto pcm = std::make_shared<std::vector<s16>>();
+    if (const u64 total = stream->total_frames(); total > 0 && total <= kMaxFrames) pcm->reserve(size_t(total));
+    while (pcm->size() < kMaxFrames) {
+        const size_t want = std::min(kChunk, kMaxFrames - pcm->size());
+        const size_t got = stream->read(tmp.data(), want);
+        if (got == 0) break;
+        if (ch == 1) {
+            pcm->insert(pcm->end(), tmp.data(), tmp.data() + got);
+        } else {
+            for (size_t i = 0; i < got; ++i) {
+                s32 sum = 0;
+                for (u32 c = 0; c < ch; ++c) sum += tmp[i * ch + c];
+                pcm->push_back(s16(sum / s32(ch)));
+            }
+        }
+    }
+    return pcm->empty() ? nullptr : pcm;
+}
+
+std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDef& mod, const std::vector<db::ModCarDef::SoundLayer>& defs) {
+    if (defs.empty()) return nullptr;
+    auto bank = std::make_shared<gt3r::sound::EngineBank>();
+    for (const db::ModCarDef::SoundLayer& d : defs) {
+        const std::string path = mod.sound_path(d.file);
+        u32 rate = 48000;
+        const auto pcm = load_pcm_mono(path, rate);
+        if (!pcm) continue;
+        gt3r::sound::EngineLayer l;
+        l.base_rpm = d.base_rpm ? d.base_rpm : 3000;
+        l.lo_rpm = d.lo_rpm;
+        l.hi_rpm = d.hi_rpm;
+        l.volume = s16(std::clamp(std::lround(double(d.volume) * 0x3FFF), 0L, 0x3FFFL));
+        l.pitch = u32(std::max<long>(1L, std::lround(4096.0 * double(rate) / 48000.0)));
+        l.pcm = pcm;
+        bank->layers.push_back(std::move(l));
+    }
+    if (bank->layers.empty()) return nullptr;
+    std::sort(bank->layers.begin(), bank->layers.end(), [](const auto& a, const auto& b) {
+        return a.lo_rpm != b.lo_rpm ? a.lo_rpm < b.lo_rpm : a.base_rpm < b.base_rpm;
+    });
+    return bank;
+}
+
+} // namespace
+
+bool CarSound::load_mod_sound(const db::ModCarDef& mod) {
+    if (!mod.sound.any()) return false;
+    bool any_loaded = false;
+    const auto load_custom = [&](const std::string& cache_key, const std::vector<db::ModCarDef::SoundLayer>& defs, LayerPlayer& target) {
+        if (defs.empty()) return;
+        std::shared_ptr<const gt3r::sound::EngineBank> b;
+        if (banks_) {
+            if (const auto it = banks_->find(cache_key); it != banks_->end()) b = it->second;
+        }
+        if (!b) {
+            b = build_mod_bank(mod, defs);
+            if (banks_ && b) (*banks_)[cache_key] = b;
+        }
+        if (b) {
+            target.set_bank(std::move(b));
+            any_loaded = true;
+        }
+    };
+    load_custom("mod:" + mod.label + ":engine", mod.sound.engine_layers, engine_);
+    load_custom("mod:" + mod.label + ":exhaust", mod.sound.exhaust_layers, exhaust_);
+    if (!mod.sound.backfire.empty()) {
+        u32 rate = 48000;
+        if (auto pcm = load_pcm_mono(mod.sound_path(mod.sound.backfire), rate)) {
+            custom_backfire_pcm_ = std::move(pcm);
+            custom_backfire_rate_ = rate;
+            any_loaded = true;
+        }
+    }
+    return any_loaded;
+}
+
 const char* CarSound::wheel_note_name(int note) {
     static const char* const kNames[kWheelNotes] = {"on_skill", "on_road", "rain_noiz", "off_roadnoiz", "off_skill",
                                                     "pebble",   "sand",    "rumble",    "rumble2",      "rumble3"};
@@ -360,6 +455,27 @@ void CarSound::play_once(const Effect& e, float strength, float gain, const Plac
     if (effects_->note_on(e.bank, e.program, p)) ++report_.notes;
 }
 
+void CarSound::play_pcm_once(const std::shared_ptr<const std::vector<s16>>& pcm, u32 sample_rate, float strength, float gain, const Placement& at,
+                             float dir_x, float dir_y, float dir_z) {
+    if (!pcm || pcm->empty() || strength < kNoteThreshold) return;
+    const float level = std::clamp(strength * gain, 0.0f, 1.0f);
+    if (level <= 0.0f) return;
+    gt3r::VoiceParams p;
+    p.pcm = pcm;
+    p.pcm_loop = false;
+    p.start = 0;
+    const u16 spu = u16(std::clamp<long>(std::lround(4096.0 * double(sample_rate) / 48000.0), 1L, 0x3FFFL));
+    p.pitch = sound::game_pitch_for_spu(spu);
+    p.vol_l = s16(std::clamp<int>(int(at.left * level * 16383.0f), -0x3FFF, 0x3FFF));
+    p.vol_r = s16(std::clamp<int>(int(at.right * level * 16383.0f), -0x3FFF, 0x3FFF));
+    p.reverb = true;
+    p.engine = true;
+    p.spatial = true;
+    p.dir_x = dir_x, p.dir_y = dir_y, p.dir_z = dir_z;
+    p.priority = u8(255 - std::min<u32>(u32(level_priority(level)) >> 23, 255));
+    if (mixer_.key_on(p).valid()) ++report_.notes;
+}
+
 void CarSound::update(const CarSoundState& car, const SoundListener& listener, bool target) {
     if (!resolved_) resolve();
     const RaceMix& mix = *mix_;
@@ -384,15 +500,15 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
 
     // The three places: the engine's, the body's and the exhaust's. From the car's own in-car
     // view they are around the driver's head; from anywhere else all three are the car's.
-    float px[3], pz[3];
+    float px[3], py[3], pz[3];
     if (view == SoundView::InCarTarget) {
         const float engine = t.prologue ? 0.0f : car.engine_place == 2 ? kHere : car.engine_place == 3 ? -kAhead : kAhead;
         const float ahead[3] = {engine, t.prologue ? 0.0f : kHere, t.prologue ? 0.0f : -kAhead};
         const float c = std::cos(listener.look), s = std::sin(listener.look);
-        for (int i = 0; i < 3; ++i) px[i] = -ahead[i] * s, pz[i] = ahead[i] * c;
+        for (int i = 0; i < 3; ++i) px[i] = -ahead[i] * s, py[i] = 0.0f, pz[i] = ahead[i] * c;
     } else {
-        const float x = dot(rel, listener.right), z = dot(rel, listener.forward);
-        for (int i = 0; i < 3; ++i) px[i] = x, pz[i] = z;
+        const float x = dot(rel, listener.right), y = dot(rel, listener.up), z = dot(rel, listener.forward);
+        for (int i = 0; i < 3; ++i) px[i] = x, py[i] = y, pz[i] = z;
     }
     const OutputMode mode = mix.mode;
     Placement at_engine = place_sound(t.mic(mode, 0), px[0], pz[0], t.prologue);
@@ -405,8 +521,9 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
     const float g_engine = held(at_engine), g_body = held(at_body), g_exhaust = held(at_exhaust);
     report_.engine = at_engine, report_.body = at_body, report_.exhaust = at_exhaust;
     // The surround cue (the panner's two flags, 0x39A7B0): a sound behind the camera has one side
-    // inverted. The program does it in every output mode; here when the mixer's option is on.
-    const bool cue = mixer_.surround_cue();
+    // inverted. Replaced by parametric binaural HRTF when mixer_.hrtf() is active.
+    const bool hrtf = mixer_.hrtf();
+    const bool cue = mixer_.surround_cue() && !hrtf;
     const auto behind = [&](gt3r::SurroundCue& c, Placement& p) {
         if (!cue) return;
         c.update(p.x, p.z);
@@ -437,6 +554,12 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
     }
     report_.engine_level = engine_level_, report_.exhaust_level = exhaust_level_;
 
+    // Modulate the mixer's engine DSP saturation from the player/target car's throttle & exhaust load.
+    if (target) {
+        const float drive = car.live ? std::clamp(car.throttle * 0.7f + float(exhaust_level_) / 127.0f * 0.3f, 0.0f, 1.0f) : 0.0f;
+        mixer_.set_engine_drive(drive);
+    }
+
     // The three layer players.
     const float speed = car.live ? car.speed : 0.0f;
     const float wind = car.live ? std::min(k.wind_gain * car.drag * speed * speed * (1.0f - car.slipstream), k.wind_max) : 0.0f;
@@ -445,9 +568,9 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
     report_.exhaust_gain = g_exhaust * gain(SoundChannel::Exhaust) * float(exhaust_level_) / 64.0f;
     report_.wind_gain = g_engine * gain(SoundChannel::Wind) * wind;
     report_.wind_rpm = wind_rpm;
-    feed(engine_, car.rpm, report_.engine_gain, at_engine, doppler);
-    feed(exhaust_, car.rpm, report_.exhaust_gain, at_exhaust, doppler);
-    feed(wind_, wind_rpm, report_.wind_gain, at_engine, doppler);
+    feed(engine_, car.rpm, report_.engine_gain, at_engine, doppler, true, true, px[0], py[0], pz[0]);
+    feed(exhaust_, car.rpm, report_.exhaust_gain, at_exhaust, doppler, true, true, px[2], py[2], pz[2]);
+    feed(wind_, wind_rpm, report_.wind_gain, at_engine, doppler, false, true, px[0], py[0], pz[0]);
     const bool mono = mode == OutputMode::Mono;
     engine_.step(&mixer_, mono, effects_), exhaust_.step(&mixer_, mono, effects_), wind_.step(&mixer_, mono, effects_);
     if (!effects_) return;
@@ -553,16 +676,34 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
         }
         play_once(landing_fx_, landing * gain(SoundChannel::OnBound) * kLandingGain, g_body, at_body);
     }
-    // An afterfire: given, or as the car's flames start (the flame object's latch, stepped by the program's rule).
-    flames_.step(car.shift_flame ? car.afterfire_chance : 0.0f);
-    const bool flame = flames_.take_started() || car.afterfire;
+    // An afterfire: given, the program's shift rule, or fast high-RPM lift-off / downshift overrun.
+    float flame_strength = car.shift_flame ? car.afterfire_chance : 0.0f;
+    const bool lift_off = prev_throttle_ > 0.65f && car.throttle < 0.15f && car.rpm > 4500.0f;
+    const bool downshift = prev_clutch_ == 3 && car.clutch == 1 && car.rpm > prev_rpm_ + 450.0f && car.rpm > 4200.0f;
+    if (backfire_cooldown_ > 0) --backfire_cooldown_;
+    bool overrun_pop = false;
+    if ((lift_off || downshift) && backfire_cooldown_ == 0) {
+        overrun_pop = true;
+        backfire_cooldown_ = 18; // ~0.3 s cooldown
+        flame_strength = std::max(flame_strength, 1.0f);
+    }
+    prev_throttle_ = car.throttle;
+    prev_rpm_ = car.rpm;
+    prev_clutch_ = car.clutch;
+    flames_.step(flame_strength);
+    const bool flame = flames_.take_started() || car.afterfire || overrun_pop;
     if (flame) {
-        random_ = random_ * 1103515245u + 12345u;
-        play_once(backfire_fx_[(random_ >> 16) & 1], kBackfire, g_exhaust, at_exhaust);
+        if (custom_backfire_pcm_ && !custom_backfire_pcm_->empty()) {
+            play_pcm_once(custom_backfire_pcm_, custom_backfire_rate_, kBackfire, g_exhaust, at_exhaust, px[2], py[2], pz[2]);
+        } else {
+            random_ = random_ * 1103515245u + 12345u;
+            play_once(backfire_fx_[(random_ >> 16) & 1], kBackfire, g_exhaust, at_exhaust);
+        }
     }
 }
 
-void CarSound::feed(LayerPlayer& player, float rpm, float level, const Placement& at, float doppler) {
+void CarSound::feed(LayerPlayer& player, float rpm, float level, const Placement& at, float doppler,
+                    bool engine, bool spatial, float dir_x, float dir_y, float dir_z) {
     if (!player.loaded()) return;
     LayerPlayer::Input& in = player.input();
     const auto side = [](float v) {
@@ -574,6 +715,9 @@ void CarSound::feed(LayerPlayer& player, float rpm, float level, const Placement
     in.doppler = std::clamp(int(doppler * 4096.0f), 0, 0x3FFF);
     in.rpm = int(s16(int(rpm)));
     in.adsr1 = mix_->tables.layer_adsr1;
+    in.engine = engine;
+    in.spatial = spatial;
+    in.dir_x = dir_x, in.dir_y = dir_y, in.dir_z = dir_z;
 }
 
 void CarSound::stop_loops() {
@@ -592,6 +736,10 @@ void CarSound::stop() {
     exhaust_.stop(mixer_);
     wind_.stop(mixer_);
     stop_loops();
+    prev_throttle_ = 0.0f;
+    prev_rpm_ = 0.0f;
+    prev_clutch_ = 1;
+    backfire_cooldown_ = 0;
 }
 
 } // namespace gt4r::audio

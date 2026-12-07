@@ -819,6 +819,12 @@ SDL_AppResult App::iterate() {
         save_screenshot(path);
     }
     if (gamma_frame_) gamma_pass_->end(video_.gamma); // (after the pictures: they keep the game's own colors)
+#if GT3R_XR
+    if (xr_ && gpu_ && !xr_->stereo_submitted() && xr_->settings().loft_room && xr_->eyes_valid()) {
+        if (vr_loft_.render(*gpu_, *xr_, mods_dir())) xr_->submit_loft();
+        SDL_SetRenderTarget(renderer_, xr_->canvas());
+    }
+#endif
     const Uint64 before_present = SDL_GetTicksNS();
     if (!run_.windowless) SDL_RenderPresent(renderer_);
     else {
@@ -1002,6 +1008,7 @@ void App::shutdown() {
     input_.reset();
     if (dialog_mutex_) SDL_DestroyMutex(dialog_mutex_);
 #if GT3R_XR
+    vr_loft_.reset(); // (its GPU model and View3D before xr_ and gpu_ go)
     xr_.reset(); // (its canvases and swapchains before the renderer and the device)
 #endif
     gt4_pipelines_.stop();

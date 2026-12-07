@@ -35,6 +35,7 @@
 
 namespace gt4r::db {
 class SpecDb;
+struct ModCarDef;
 }
 namespace gt4r::sim {
 struct Equipment;
@@ -188,6 +189,8 @@ public:
     bool load(const sim::Equipment& equipment); // the car as it is equipped
     bool load(int sound_id, int variant);
     bool load(const CarSoundFiles& files);
+    // Optional custom WAV/OGG layers and backfire from a mod car's [sound] section (fallback to ENGN stays intact).
+    bool load_mod_sound(const db::ModCarDef& mod);
     // Banks already read, taken from here and added to it (a race's cars').
     void share_banks(std::shared_ptr<EngineBanks> banks) { banks_ = std::move(banks); }
     bool loaded() const { return engine_.loaded() || exhaust_.loaded(); }
@@ -217,7 +220,13 @@ public:
     // The afterfire's flames this car's steps have started (what the race draws at its exhausts).
     const race::ExhaustFlames& flames() const { return flames_; }
     // Back to the flame object's start (a replay of the run steps it again from the recorded inputs).
-    void restart_flames() { flames_.reset(); }
+    void restart_flames() {
+        flames_.reset();
+        prev_throttle_ = 0.0f;
+        prev_rpm_ = 0.0f;
+        prev_clutch_ = 1;
+        backfire_cooldown_ = 0;
+    }
     // The three layer players: the engine's, the exhaust's, the wind's.
     const LayerPlayer& engine() const { return engine_; }
     const LayerPlayer& exhaust() const { return exhaust_; }
@@ -243,10 +252,13 @@ private:
     // A level that rises at once and falls by a twentieth a step.
     static float ease(Loop& loop, float level);
     void play_once(const Effect& e, float strength, float gain, const Placement& at);
+    void play_pcm_once(const std::shared_ptr<const std::vector<s16>>& pcm, u32 sample_rate, float strength, float gain, const Placement& at,
+                       float dir_x, float dir_y, float dir_z);
     void stop_loops();
     // What the race writes to a layer player each step (0x392640): the revs, the two sides of
     // `level` at `at`, the Doppler factor, the priority.
-    void feed(LayerPlayer& player, float rpm, float level, const Placement& at, float doppler);
+    void feed(LayerPlayer& player, float rpm, float level, const Placement& at, float doppler,
+              bool engine = false, bool spatial = false, float dir_x = 0.0f, float dir_y = 0.0f, float dir_z = 1.0f);
 
     gt3r::Vfs& vfs_;
     gt3r::VoiceMixer& mixer_;
@@ -262,6 +274,12 @@ private:
     u32 random_ = 0x2545F491;
     int heart_count_ = 0;
     float heart_phase_ = 0; // the heartbeat's phase (car + 0x788 for a car of category 3)
+    float prev_throttle_ = 0.0f;
+    float prev_rpm_ = 0.0f;
+    int prev_clutch_ = 1;
+    int backfire_cooldown_ = 0;
+    std::shared_ptr<const std::vector<s16>> custom_backfire_pcm_;
+    u32 custom_backfire_rate_ = 48000;
 
     Effect turbine_fx_, whine_fx_, cabin_fx_, nitrous_fx_, blow_off_fx_, landing_fx_, backfire_fx_[2], clash_fx_[3], heartbeat_fx_;
     std::array<Effect, kWheelNotes> wheel_fx_{};

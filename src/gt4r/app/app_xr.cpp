@@ -71,6 +71,10 @@ void App::xr_input(double dt) {
     const Screen* top = screens_.empty() ? nullptr : screens_.back().get();
     const bool pointer = updates().modal() || (top && top->touch_layout() != gt3r::TouchLayout::Driving);
     xr_->update_input(dt, pointer);
+    if (xr_->take_settings_dirty()) {
+        xr_->settings().save(config_);
+        save_config();
+    }
     SDL_UpdateJoysticks(); // (the virtual pad's new state, this frame)
     xr_pointer();
     for (int p = 0; p < gt3r::InputManager::kMaxPlayers; ++p)

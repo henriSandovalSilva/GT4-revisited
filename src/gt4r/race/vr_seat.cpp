@@ -23,7 +23,11 @@ render::Mat4 vr_seat_place(const ViewPose& flat, VrSeat seat, const CarState& ca
         for (int c = 0; c < 3; ++c) turn.at(0, c) = axes[c].x, turn.at(1, c) = axes[c].y, turn.at(2, c) = axes[c].z;
     }
     render::Mat4 place = render::translate(flat.eye) * turn;
-    if (seat == VrSeat::InCar) place = place * render::translate(options.seat);
+    if (seat == VrSeat::InCar) {
+        place = place * render::translate(options.seat + options.gforce_shift);
+        if (options.gforce_pitch != 0.0f) place = place * render::rotate_x(options.gforce_pitch);
+        if (options.gforce_roll != 0.0f) place = place * render::rotate_z(options.gforce_roll);
+    }
     if (look_back) place = place * render::rotate_y(kPi);
     return place;
 }

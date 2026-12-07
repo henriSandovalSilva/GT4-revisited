@@ -154,19 +154,30 @@ void LayerPlayer::step(gt3r::VoiceMixer* mixer, bool mono, SoundDriver* driver) 
         voice_levels(s.left, s.right, mono, l, r);
         const u16 pitch = sound::game_pitch_for_spu(u16(spu));
         if (fresh) {
+            const EngineLayer& layer = layers[size_t(s.want)];
             gt3r::VoiceParams p;
-            p.data = bank_->adpcm;
-            p.start = layers[size_t(s.want)].offset;
+            if (layer.pcm && !layer.pcm->empty()) {
+                p.pcm = layer.pcm;
+                p.pcm_loop = true;
+                p.start = 0;
+            } else {
+                p.data = bank_->adpcm;
+                p.start = layer.offset;
+            }
             p.pitch = pitch;
             p.vol_l = l, p.vol_r = r;
             p.adsr1 = input_.adsr1, p.adsr2 = kAdsr2;
             p.reverb = !input_.dry;
+            p.engine = input_.engine;
+            p.spatial = input_.spatial;
+            p.dir_x = input_.dir_x, p.dir_y = input_.dir_y, p.dir_z = input_.dir_z;
             p.priority = mixer_priority(input_.priority);
             s.voice = driver ? driver->key_layer(p, s32(std::min<u32>(input_.priority, 0x7FFFFFFF))) : mixer->key_on(p);
             s.sounding = s.voice.valid();
         } else {
             mixer->set_pitch(s.voice, pitch);
             mixer->set_volume(s.voice, l, r);
+            if (input_.spatial) mixer->set_spatial(s.voice, input_.dir_x, input_.dir_y, input_.dir_z);
             if (driver)
                 driver->set_layer_priority(s.voice, s32(std::min<u32>(input_.priority, 0x7FFFFFFF)));
             else

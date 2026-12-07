@@ -3,6 +3,8 @@
 #include "base/log.h"
 #include "gt4r/audio/sim_sound_state.h"
 #include "gt4r/formats/course/runway.h"
+#include "gt4r/formats/db/mod_cars.h"
+#include "gt4r/formats/db/specdb.h"
 #include "gt4r/formats/sound/sound_index.h"
 #include "gt4r/sim/ground.h"
 #include "gt4r/sim/session.h"
@@ -86,6 +88,7 @@ RaceSound::RaceSound(gt3r::Vfs& vfs, gt3r::VoiceMixer& mixer, SoundDriver& drive
     : vfs_(vfs), mixer_(mixer), driver_(driver), library_(std::move(library)), music_(std::move(music)), mix_(std::make_shared<RaceMix>()) {
     mix_->tables = tables;
     reverb_before_ = mixer_.reverb_depth();
+    reverb_mode_before_ = mixer_.reverb_mode();
     fade(1.0f, kFadeIn);
     set_options(options_);
     if (library_)
@@ -99,7 +102,9 @@ RaceSound::RaceSound(gt3r::Vfs& vfs, gt3r::VoiceMixer& mixer, SoundDriver& drive
 
 RaceSound::~RaceSound() {
     stop();
-    mixer_.set_reverb_depth(reverb_before_, reverb_before_);
+    mixer_.set_engine_reverb_boost(1.0f);
+    if (in_tunnel_reverb_) mixer_.set_reverb(reverb_mode_before_, reverb_before_, reverb_before_);
+    else mixer_.set_reverb_depth(reverb_before_, reverb_before_);
 }
 
 namespace {
@@ -115,13 +120,17 @@ template <class From> CarSoundFiles files_of(From& from, const std::string& labe
 
 bool RaceSound::add_car(const std::string& label, const sim::Equipment* equipment) { return add_car(label, files_of(vfs_, label, equipment)); }
 
-bool RaceSound::add_car(db::SpecDb& db, const std::string& label, const sim::Equipment* equipment) { return add_car(label, files_of(db, label, equipment)); }
+bool RaceSound::add_car(db::SpecDb& db, const std::string& label, const sim::Equipment* equipment) {
+    const db::ModCarDef* mod = db.mod_cars().def(label);
+    return add_car(label, files_of(db, label, equipment), mod);
+}
 
-bool RaceSound::add_car(const std::string& label, const CarSoundFiles& files) {
+bool RaceSound::add_car(const std::string& label, const CarSoundFiles& files, const db::ModCarDef* mod) {
     auto s = std::make_unique<CarSound>(vfs_, mixer_, &driver_, library_);
     s->set_mix(mix_);
     s->share_banks(banks_);
-    const bool ok = s->load(files);
+    bool ok = s->load(files);
+    if (mod && mod->sound.any()) ok = s->load_mod_sound(*mod) || ok;
     if (!ok) LOG_WARN("Race sound: no engine sound for %s", label.c_str());
     cars_.push_back(std::move(s));
     contact_.push_back(0), contact_kind_.push_back(0);
@@ -485,8 +494,23 @@ void RaceSound::update(std::span<const CarSoundState> states, const SoundListene
     send(heri_, helicopter_ ? 1.0f : 0.0f, helicopter_ ? 1.0f : 0.0f, 1);
     send(refueling_, refueling_on_ ? master : 0.0f, refueling_on_ ? master : 0.0f, 1);
     report_.tunnel1 = t1, report_.tunnel2 = t2, report_.reverb = course_.reverb();
-    const s16 depth = s16(course_.reverb() * 32767.0f);
-    mixer_.set_reverb_depth(depth, depth);
+    const float rev = course_.reverb();
+    const s16 depth = s16(std::clamp(rev > 0.2f ? rev * 1.35f : rev, 0.0f, 1.0f) * 32767.0f);
+    if (rev > 0.2f) {
+        if (!in_tunnel_reverb_) {
+            in_tunnel_reverb_ = true;
+            mixer_.set_reverb(gt3r::SpuReverb::Pipe, depth, depth);
+        } else {
+            mixer_.set_reverb_depth(depth, depth);
+        }
+        mixer_.set_engine_reverb_boost(1.0f + 1.5f * std::min(rev, 1.0f));
+    } else if (in_tunnel_reverb_ && rev <= 0.05f) {
+        in_tunnel_reverb_ = false;
+        mixer_.set_reverb(reverb_mode_before_, depth, depth);
+        mixer_.set_engine_reverb_boost(1.0f);
+    } else {
+        mixer_.set_reverb_depth(depth, depth);
+    }
 
     // The racing music: the playlist's next piece when one ends.
     if (racing_ && !music_held_ && music_.playing && !music_.playing()) play_racing();

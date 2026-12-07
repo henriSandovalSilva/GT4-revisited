@@ -153,6 +153,12 @@ std::string ModCarDef::wheel_path() const {
     return is_file ? folder() + wheel : std::string();
 }
 
+std::string ModCarDef::sound_path(const std::string& rel) const {
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\' || rel.find("..") != std::string::npos) return {};
+    if (rel.size() >= 2 && rel[1] == ':') return {}; // reject Windows drive paths
+    return folder() + rel;
+}
+
 std::optional<ModCarDef::TireSize> parse_tire_size(std::string_view s) {
     // "255/35R21", "255/35 R21", "255/35ZR21", "205/60R15.5"
     std::string t;
@@ -368,8 +374,40 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
                 if (key == "races")
                     for (const std::string& w : words(v)) d.opponent_races.push_back(to_lower(w));
                 else known = false;
-            } else if (sn == "reference" || sn == "arcade" || sn == "sound") {
-                // ([reference]: figures for the checking tool; [arcade], [sound]: the other game's)
+            } else if (sn == "sound") {
+                const auto parse_layer = [&](std::vector<ModCarDef::SoundLayer>& dst) {
+                    // Format: base_rpm, lo_rpm, hi_rpm, volume, file
+                    std::vector<std::string_view> parts;
+                    size_t pos = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const size_t comma = v.find(',', pos);
+                        if (comma == std::string::npos) {
+                            warn("[sound] " + key_raw + ": expected 'base,lo,hi,vol,file', got '" + v + "'");
+                            return;
+                        }
+                        parts.push_back(trim(std::string_view(v).substr(pos, comma - pos)));
+                        pos = comma + 1;
+                    }
+                    const std::string file(trim(std::string_view(v).substr(pos)));
+                    const auto base = number(parts[0]), lo = number(parts[1]), hi = number(parts[2]), vol = number(parts[3]);
+                    if (!base || !lo || !hi || !vol || *base <= 0 || *lo > *hi || *vol < 0 || file.empty()) {
+                        warn("[sound] " + key_raw + ": bad layer '" + v + "'");
+                        return;
+                    }
+                    ModCarDef::SoundLayer layer;
+                    layer.base_rpm = u16(clamp16(*base));
+                    layer.lo_rpm = s16(std::clamp(std::lround(*lo), 0L, 32767L));
+                    layer.hi_rpm = s16(std::clamp(std::lround(*hi), 0L, 32767L));
+                    layer.volume = float(std::clamp(*vol, 0.0, 2.0));
+                    layer.file = file;
+                    dst.push_back(std::move(layer));
+                };
+                if (key.rfind("engine_layer", 0) == 0) parse_layer(d.sound.engine_layers);
+                else if (key.rfind("exhaust_layer", 0) == 0) parse_layer(d.sound.exhaust_layers);
+                else if (key == "backfire") d.sound.backfire = v;
+                // (other keys in [sound] may belong to GT3 mods: ignored without warning)
+            } else if (sn == "reference" || sn == "arcade") {
+                // ([reference]: figures for the checking tool; [arcade]: the other game's)
             } else {
                 known = false;
             }

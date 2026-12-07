@@ -21,6 +21,7 @@ namespace gt4r::input {
 struct CarFeel {
     bool pad_output = false;   // the pad drives it (control source 0, driver kind 0): else nothing is sent
     float speed = 0;           // m/s
+    float rpm = 0;             // engine RPM
     float throttle = 0, brake = 0; // the pedals as the input phase left them, 0 .. 1
     u8 rumble = 0;             // the pad block's +0x01: the large motor (the vibration's level 0 .. 127)
     u8 small = 0;              // the pad block's +0x00: the small motor (bit 0 on; Gran Turismo 4's vibration leaves it 0)
@@ -48,6 +49,20 @@ struct VrHaptics {
     float right_amp = 0, right_hz = 0;
 };
 
+// Rich vehicle telemetry for TruTouch PCM haptics (XR_FB_haptic_pcm).
+struct VrHapticTelemetry {
+    float speed_ms = 0;
+    float rpm = 0;
+    float throttle = 0;
+    float abs_level = 0;
+    float traction = 0;
+    bool left_kerb = false;
+    bool right_kerb = false;
+    bool shift_pulse = false;
+    float impact = 0;
+    bool active = false;
+};
+
 // What the player chose.
 struct FeedbackOptions {
     bool vibration = true; // the game's option (the DualShock 2's "ON")
@@ -72,12 +87,14 @@ public:
     gt3r::PadRumble rumble(bool original, bool dualsense) const;
     gt3r::ForceFeedbackState force(const FeedbackOptions& options) const;
     VrHaptics vr_haptics() const { return vr_haptics_; }
+    VrHapticTelemetry vr_haptic_telemetry() const { return vr_haptic_telemetry_; }
     bool feeling() const { return age_ <= kHold; }
 
 private:
     gt3r::race::RumbleModel model_;
     CarFeel feel_;
     VrHaptics vr_haptics_;
+    VrHapticTelemetry vr_haptic_telemetry_;
     int prev_gear_ = -1;
     float shift_timer_ = 0;
     float impact_amp_ = 0;

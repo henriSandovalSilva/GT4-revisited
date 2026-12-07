@@ -569,12 +569,10 @@ def convert_track_kn5_to_glb(
     time_singles: Dict[int, Tuple[float, ...]] = {}
 
     def walk_track(node: Kn5Node, parent_world: Tuple[float, ...]) -> None:
-        if not node.active:
-            return
         world = _mat4_mul(parent_world, node.matrix) if node.node_class == 1 else parent_world
         raw_name = node.name.strip()
 
-        # Check AC_START_N
+        # Check AC_START_N (AC track dummy markers often have active=False)
         m_start = _AC_START_RE.match(raw_name)
         if m_start:
             idx = int(m_start.group(1))
@@ -597,6 +595,9 @@ def convert_track_kn5_to_glb(
         if m_ts:
             idx = int(m_ts.group(1))
             time_singles[idx] = world
+            return
+
+        if not node.active:
             return
 
         if node.node_class in (2, 3) and node.positions and len(node.indices) >= 3:

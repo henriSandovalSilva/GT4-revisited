@@ -15,8 +15,11 @@ enum class VrSeat {
 };
 
 struct VrSeatOptions {
-    bool level_horizon = false; // the car's heading alone, not its pitch and roll (the in-car and on-car views)
-    gt3r::render::Vec3 seat;    // the in-car view's seat from the car's camera point, in the car's frame (x right, y up, z back)
+    bool level_horizon = false;       // the car's heading alone, not its pitch and roll (the in-car and on-car views)
+    gt3r::render::Vec3 seat;          // the in-car view's seat from the car's camera point, in the car's frame (x right, y up, z back)
+    float gforce_pitch = 0.0f;        // subtle G-force pitch in VrSeat::InCar (radians, +/- 2.5 deg)
+    float gforce_roll = 0.0f;         // subtle G-force roll in VrSeat::InCar (radians, +/- 3.0 deg)
+    gt3r::render::Vec3 gforce_shift;  // subtle G-force head shift in VrSeat::InCar (metres, car frame)
 };
 
 // The seated space -> the course, from the race's flat view `flat` (its eye; a chase view's heading from its view), the car the

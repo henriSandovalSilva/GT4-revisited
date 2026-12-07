@@ -209,7 +209,6 @@ struct RaceWorld::Impl {
     std::vector<gt3r::race::CarLampGlows::Car> glow_cars;
     std::vector<std::pair<const gt3r::race::Occluder*, gt3r::render::Mat4>> glow_bodies; // the drawn cars' bodies, world to body
     render::PreparedScene prepared, env_prepared; // view-invariant per-mesh caches (shared across VR eyes / cube faces)
-    float sun_vis = 1.0f;
     gt3r::race::TyreSmoke smoke;
     race::RoadReflection wet; // the road reflection (GT4's blur and composite over the shared engine's picture)
     std::vector<race::CarLight> lights; // the cars', this frame
@@ -1819,8 +1818,6 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
     const float aspect = float(eyes[0].w) / float(eyes[0].h);
     Scene scene = collect(cars, head, focus, hidden, -1, aspect, float(Ui::kHeight), hidden_driver, vr_cockpit);
     scene.options.reflection_view = reflection_view;
-    // Conservative small-feature culling in VR: skip tiny distant decorative scenery submeshes (< 1.5 px).
-    scene.options.min_feature_px = 1.5f;
     // The sky round each eye, not round the head between them: a dome tens of metres across centred between the eyes stands at
     // that distance in stereo, nearer than the scenery drawn over it; round the eye it has no parallax, as far as it should be.
     // (The items drawn round the camera are placed at its eye: course_scene.cpp, the sun's disc.)
@@ -1878,12 +1875,6 @@ RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const 
     // The view's axes in course space (the rows of the view matrix's turn).
     const RVec cam_right{pose.view.at(0, 0), pose.view.at(0, 1), pose.view.at(0, 2)}, cam_up{pose.view.at(1, 0), pose.view.at(1, 1), pose.view.at(1, 2)};
     course_->add_items(m.items, pose.eye, lists, &v.fade);
-    // Mark course scenery submeshes (never sky domes, backdrops, cars or overlays) eligible for
-    // conservative VR small-feature culling when DrawOptions::min_feature_px > 0.
-    for (render::DrawItem& it : m.items)
-        if (!it.background && !it.depth_reset && !it.no_fog && it.draw_distance != 0.0f &&
-            it.modelview_scale == 1.0f && it.depth_scale == 1.0f)
-            it.small_cull = true;
     if (m.sun_disc.active()) {
         // The sun's disc right after the sky (the first item), before the backdrop. GT4 draws it as the shared engine's routine does
         // (fn_00398650 -> 0x4986D8: the sun's RGB x gain / 2, added at As / 128) into the frame that is then multiplied by the
@@ -2027,8 +2018,7 @@ RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const 
         }
     }
     // View-invariant per-frame preparation shared across both VR eyes (and guard-band + encode):
-    // sun visibility raycasts, car body occlusion inverses, car lamp descriptors, and mesh cache slots.
-    m.sun_vis = sun_visibility(*course_, m.sun.params(), pose.eye, pose.fovy());
+    // car body occlusion inverses, car lamp descriptors, and mesh cache slots.
     m.glow_bodies.clear();
     if (!split) {
         for (size_t i = 0; i < n; ++i)
@@ -2085,11 +2075,11 @@ void RaceWorld::draw_view(Ui& ui, render::View3D& view3d, const SDL_FRect& rect,
         }
     }
     render::DrawOptions o = scene.options;
-    // After the scene: the sun's glare by how much of it the scenery leaves in sight, and the
-    // lamps' glows. (m.sun_vis, m.glow_bodies and m.glow_cars were prepared once in collect().)
+    // After the scene: the sun's glare by how much of it the scenery leaves in sight (per-eye),
+    // and the lamps' glows. (m.glow_bodies and m.glow_cars were prepared once in collect().)
     m.overlay.clear();
     m.overlay.rect = rect;
-    m.sun.add(m.overlay, rect, pose.view, frustum, m.sun_vis);
+    m.sun.add(m.overlay, rect, pose.view, frustum, sun_visibility(*course_, m.sun.params(), pose.eye, pose.fovy()));
     const gt3r::race::Occluder& occluder = course_->occluder();
     const auto blocked = [&](const RVec& a, const RVec& b) {
         if (split) return false;

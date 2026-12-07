@@ -1632,9 +1632,10 @@ public:
         }
     }
 
-    // The step's smoke and sound, heard from the camera.
+    // The step's smoke and sound, heard from the camera (or VR tracked head in stereo).
     void hear(std::span<const race::CarState> cars, bool live) {
-        const race::ViewPose pose = current_pose(cars, false);
+        const race::ViewPose flat_pose = current_pose(cars, false);
+        const race::ViewPose& pose = (vr_stereo_active_ && vr_head_pose_) ? *vr_head_pose_ : flat_pose;
         const auto& m = pose.view.m;
         audio::SoundListener l;
         l.position = {pose.eye.x, pose.eye.y, pose.eye.z};
@@ -1642,8 +1643,22 @@ public:
         const size_t heard = focus(); // the car the camera follows: a replay's, B-spec's chosen car, else the player's
         l.velocity = cars[heard].velocity;
         const bool own = !start_camera_.active() && !replaying_ && mount_ != kTvView;
-        l.kind = pose.heard_in_car ? audio::SoundListener::Kind::InCar : own && race::DriveCamera::chase(mount_) ? audio::SoundListener::Kind::Chase
-                                                                                                                 : audio::SoundListener::Kind::Other;
+        l.kind = flat_pose.heard_in_car ? audio::SoundListener::Kind::InCar : own && race::DriveCamera::chase(mount_) ? audio::SoundListener::Kind::Chase
+                                                                                                                      : audio::SoundListener::Kind::Other;
+        if (vr_stereo_active_ && vr_head_pose_ && l.kind == audio::SoundListener::Kind::InCar) {
+            const race::Vec3& cf = cars[heard].forward;
+            const race::Vec3& cr = cars[heard].right;
+            l.look = std::atan2(l.forward.x * cr.x + l.forward.y * cr.y + l.forward.z * cr.z,
+                                l.forward.x * cf.x + l.forward.y * cf.y + l.forward.z * cf.z);
+        }
+        if (app_ && app_->sound()) {
+            gt3r::VoiceMixer& mixer = app_->audio().voices();
+            const std::string dsp = app_->config().get("audio", "engine_dsp").value_or("on");
+            mixer.set_engine_dsp(dsp != "off" && dsp != "0" && dsp != "false");
+            const std::optional<std::string> hrtf_cfg = app_->config().get("audio", "hrtf");
+            const bool hrtf_on = hrtf_cfg ? (*hrtf_cfg != "off" && *hrtf_cfg != "0" && *hrtf_cfg != "false") : vr_stereo_active_;
+            mixer.set_hrtf(hrtf_on);
+        }
         const sim::Session* rerun = replaying_ && rerun_ ? world_->session() : nullptr; // (the race run again: its hits, wheels, torques)
         world_->present(cars, &l, int(heard), live, rerun ? rerun : replaying_ && behind_ ? &behind_->session() : nullptr);
     }
@@ -2780,10 +2795,14 @@ public:
                 }
             }
 #endif
+            vr_head_pose_ = eyes.head;
+            vr_stereo_active_ = true;
             world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, f, pose.body_hidden && !eyes.own_car ? int(f) : -1,
                                 eyes.hide_driver ? int(f) : -1, &vr_cockpit);
             vr::race_panel(*app_, ui); // (the display and the mirror below go on the panel in front)
         } else {
+            vr_head_pose_.reset();
+            vr_stereo_active_ = false;
             world_->render(ui, rect, cars, pose, focus(), pose.body_hidden ? int(focus()) : -1);
         }
         // A license test's end: the picture fades out and in round its staff coming out (race +0xCF54).
@@ -3569,6 +3588,8 @@ public:
 
 private:
     App* app_ = nullptr;
+    std::optional<race::ViewPose> vr_head_pose_;
+    bool vr_stereo_active_ = false;
     Setup setup_;
     std::unique_ptr<RaceWorld> world_;
     std::vector<race::CarInput> inputs_;
@@ -4368,6 +4389,19 @@ public:
             if (gt3r::xr::Session* xr = app.xr()) {
                 const input::VrHaptics h = feedback_.vr_haptics();
                 xr->set_vr_haptics(h.left_amp, h.left_hz, h.right_amp, h.right_hz);
+                const input::VrHapticTelemetry t = feedback_.vr_haptic_telemetry();
+                gt3r::xr::HapticTelemetry xt;
+                xt.speed_ms = t.speed_ms;
+                xt.rpm = t.rpm;
+                xt.throttle = t.throttle;
+                xt.abs_level = t.abs_level;
+                xt.traction = t.traction;
+                xt.left_kerb = t.left_kerb;
+                xt.right_kerb = t.right_kerb;
+                xt.shift_pulse = t.shift_pulse;
+                xt.impact = t.impact;
+                xt.active = t.active;
+                xr->set_vr_haptic_telemetry(xt);
             }
 #endif
         } else {
@@ -4399,7 +4433,10 @@ public:
     void stop_feedback(App& app) {
         feedback_.stop(app.input(), 0);
 #if GT3R_XR
-        if (gt3r::xr::Session* xr = app.xr()) xr->set_vr_haptics(0.0f, 0.0f, 0.0f, 0.0f);
+        if (gt3r::xr::Session* xr = app.xr()) {
+            xr->set_vr_haptics(0.0f, 0.0f, 0.0f, 0.0f);
+            xr->set_vr_haptic_telemetry({});
+        }
 #endif
     }
 

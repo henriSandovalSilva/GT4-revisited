@@ -27,51 +27,8 @@ using gt3r::json::Value;
 namespace scene = gt3r::scene;
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr float kScenerySectorSize = 120.0f;
+constexpr float kScenerySectorSize = 40.0f;
 constexpr u32 kMaxCourseTextureDim = 4096;
-#ifdef __ANDROID__
-constexpr u32 kSceneryTextureMaxDim = 1024;
-constexpr u32 kSkyTextureMaxDim = 2048;
-#else
-constexpr u32 kSceneryTextureMaxDim = kMaxCourseTextureDim;
-constexpr u32 kSkyTextureMaxDim = kMaxCourseTextureDim;
-#endif
-
-// Repeatedly halves an RGBA8 image with a 2x2 box filter until both dimensions fit in max_dim.
-bool downscale_to_max_dim(gt3r::PngImage& img, u32 max_dim) {
-    bool scaled = false;
-    while (img.width > max_dim || img.height > max_dim) {
-        const u32 w = img.width;
-        const u32 h = img.height;
-        const u32 hw = std::max(1u, w / 2);
-        const u32 hh = std::max(1u, h / 2);
-        std::vector<u32> next(size_t(hw) * hh);
-        for (u32 y = 0; y < hh; ++y) {
-            const u32 y0 = std::min(2 * y, h - 1);
-            const u32 y1 = std::min(2 * y + 1, h - 1);
-            const u32* row0 = img.rgba.data() + size_t(y0) * w;
-            const u32* row1 = img.rgba.data() + size_t(y1) * w;
-            u32* dst = next.data() + size_t(y) * hw;
-            for (u32 x = 0; x < hw; ++x) {
-                const u32 x0 = std::min(2 * x, w - 1);
-                const u32 x1 = std::min(2 * x + 1, w - 1);
-                const u32 p0 = row0[x0], p1 = row0[x1], p2 = row1[x0], p3 = row1[x1];
-                u32 c = 0;
-                for (int shift = 0; shift < 32; shift += 8) {
-                    const u32 sum = ((p0 >> shift) & 0xFFu) + ((p1 >> shift) & 0xFFu) +
-                                    ((p2 >> shift) & 0xFFu) + ((p3 >> shift) & 0xFFu) + 2u;
-                    c |= (sum >> 2) << shift;
-                }
-                dst[x] = c;
-            }
-        }
-        img.width = hw;
-        img.height = hh;
-        img.rgba = std::move(next);
-        scaled = true;
-    }
-    return scaled;
-}
 
 void put32(Bytes& b, size_t o, u32 v) {
     if (o + 4 <= b.size())
@@ -713,9 +670,8 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     const Value& j_samplers = g.doc["samplers"];
     std::vector<int> tex_to_scenery(j_textures.size(), -1);
     std::vector<int> tex_to_sky(j_textures.size(), -1);
-    size_t downscaled_textures = 0;
 
-    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache, u32 max_dim) -> int {
+    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
         if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
         if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
         const Value& jt = j_textures[size_t(gltf_tex)];
@@ -732,7 +688,6 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         try {
             const ByteSpan img_bytes = g.view(ji["bufferView"].integer());
             gt3r::PngImage png = gt3r::decode_png(img_bytes, kMaxCourseTextureDim);
-            if (downscale_to_max_dim(png, max_dim)) ++downscaled_textures;
             scene::Texture t;
             t.name = ji["name"].string();
             t.width = png.width;
@@ -788,10 +743,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         auto operator<=>(const SectorKey&) const = default;
     };
     struct MaterialKey {
-        bool blended = false;
         u32 flags = 0;
         int texture = -1;
-        int alpha_ref_milli = -1;
+        u32 alpha_ref_bits = 0;
         auto operator<=>(const MaterialKey&) const = default;
     };
     struct MaterialBucket {
@@ -803,10 +757,11 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         std::map<MaterialKey, MaterialBucket> materials;
     };
     std::map<SectorKey, SectorBucket> scenery_sectors;
+    std::vector<scene::Mesh> blended_scenery_meshes;
     size_t scenery_source_nodes = 0;
 
     auto decode_primitive_material = [&](const Value& pr, scene::Model& target, std::vector<int>& tex_cache,
-                                         u32 tex_max_dim, bool force_unlit, float base_color[4], int& tex_idx,
+                                         bool force_unlit, float base_color[4], int& tex_idx,
                                          u32& flags, float& alpha_ref, bool& unlit) {
         base_color[0] = base_color[1] = base_color[2] = base_color[3] = 1.0f;
         tex_idx = -1;
@@ -822,7 +777,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                     if (pbr["baseColorFactor"].size() == 4)
                         for (int k = 0; k < 4; ++k) base_color[k] = float(pbr["baseColorFactor"][size_t(k)].number());
                     if (pbr["baseColorTexture"].is_object() && pbr["baseColorTexture"].has("index"))
-                        tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache, tex_max_dim);
+                        tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache);
                 }
                 if (mat["extensions"].is_object() && mat["extensions"].has("KHR_materials_unlit")) unlit = true;
                 if (mat["doubleSided"].boolean()) flags |= scene::kDoubleSided;
@@ -853,6 +808,23 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         const Glb::Accessor uv_acc = has_uv ? g.accessor(attrs["TEXCOORD_0"].integer()) : Glb::Accessor{};
         const Glb::Accessor col_acc = has_col ? g.accessor(attrs["COLOR_0"].integer()) : Glb::Accessor{};
 
+        // Inverse-transpose of the upper-left 3x3 for normal transformation (handles non-uniform scale & mirrors).
+        const float a00 = world.m[0], a01 = world.m[4], a02 = world.m[8];
+        const float a10 = world.m[1], a11 = world.m[5], a12 = world.m[9];
+        const float a20 = world.m[2], a21 = world.m[6], a22 = world.m[10];
+        const float c00 = a11 * a22 - a12 * a21;
+        const float c01 = -(a10 * a22 - a12 * a20);
+        const float c02 = a10 * a21 - a11 * a20;
+        const float c10 = -(a01 * a22 - a02 * a21);
+        const float c11 = a00 * a22 - a02 * a20;
+        const float c12 = -(a00 * a21 - a01 * a20);
+        const float c20 = a01 * a12 - a02 * a11;
+        const float c21 = -(a00 * a12 - a02 * a10);
+        const float c22 = a00 * a11 - a01 * a10;
+        const float det = a00 * c00 + a01 * c01 + a02 * c02;
+        const bool inv_ok = std::fabs(det) > 1e-12f;
+        const float inv_det = inv_ok ? (1.0f / det) : 0.0f;
+
         out_verts.clear();
         out_verts.reserve(pos_acc.count);
         for (size_t i = 0; i < pos_acc.count; ++i) {
@@ -861,11 +833,18 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             world.point(lp, v.pos);
             if (has_norm && i < norm_acc.count) {
                 const float ln[3] = {norm_acc.get(i, 0), norm_acc.get(i, 1), norm_acc.get(i, 2)};
-                world.dir(ln, v.normal);
+                if (inv_ok) {
+                    v.normal[0] = (c00 * ln[0] + c01 * ln[1] + c02 * ln[2]) * inv_det;
+                    v.normal[1] = (c10 * ln[0] + c11 * ln[1] + c12 * ln[2]) * inv_det;
+                    v.normal[2] = (c20 * ln[0] + c21 * ln[1] + c22 * ln[2]) * inv_det;
+                } else {
+                    world.dir(ln, v.normal);
+                }
                 const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
                 if (nl > 1e-6f) v.normal[0] /= nl, v.normal[1] /= nl, v.normal[2] /= nl;
+                else v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
             } else {
-                v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
+                v.normal[0] = 0, v.normal[1] = 0, v.normal[2] = 0;
             }
             if (has_uv && i < uv_acc.count) {
                 v.uv[0] = uv_acc.get(i, 0);
@@ -882,9 +861,6 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             out_verts.push_back(v);
         }
 
-        const float det = world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
-                          world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
-                          world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
         out_indices.clear();
         if (pr.has("indices")) {
             const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
@@ -910,7 +886,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         }
         if (out_indices.empty()) return false;
 
-        // Compute flat normals if NORMAL was absent.
+        // Accumulate area-weighted face normals if NORMAL was absent (avoids overwriting shared vertices).
         if (!has_norm) {
             for (size_t i = 0; i + 2 < out_indices.size(); i += 3) {
                 scene::Vertex &va = out_verts[out_indices[i]];
@@ -918,12 +894,13 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 scene::Vertex &vc = out_verts[out_indices[i + 2]];
                 const float ux = vb.pos[0] - va.pos[0], uy = vb.pos[1] - va.pos[1], uz = vb.pos[2] - va.pos[2];
                 const float vx = vc.pos[0] - va.pos[0], vy = vc.pos[1] - va.pos[1], vz = vc.pos[2] - va.pos[2];
-                float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-                const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-                if (nl > 1e-6f) {
-                    nx /= nl, ny /= nl, nz /= nl;
-                    for (scene::Vertex* p : {&va, &vb, &vc}) p->normal[0] = nx, p->normal[1] = ny, p->normal[2] = nz;
-                }
+                const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+                for (scene::Vertex* p : {&va, &vb, &vc}) p->normal[0] += nx, p->normal[1] += ny, p->normal[2] += nz;
+            }
+            for (scene::Vertex& v : out_verts) {
+                const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+                if (nl > 1e-6f) v.normal[0] /= nl, v.normal[1] /= nl, v.normal[2] /= nl;
+                else v.normal[0] = 0, v.normal[1] = 1, v.normal[2] = 0;
             }
         }
         return true;
@@ -948,7 +925,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             u32 flags = 0;
             float alpha_ref = -1.0f;
             bool unlit = true;
-            decode_primitive_material(pr, out.sky, tex_to_sky, kSkyTextureMaxDim, true, base_color, tex_idx, flags, alpha_ref, unlit);
+            decode_primitive_material(pr, out.sky, tex_to_sky, true, base_color, tex_idx, flags, alpha_ref, unlit);
             if (!decode_primitive_geometry(pr, world, base_color, prim_verts, prim_indices)) continue;
 
             const u32 base_v = u32(out_mesh.vertices.size());
@@ -969,12 +946,15 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         if (!out_mesh.primitives.empty()) out.sky.meshes.push_back(std::move(out_mesh));
     };
 
-    auto append_scenery_node = [&](int mesh_idx, const Mat4& world) {
+    auto append_scenery_node = [&](int mesh_idx, int node_id, const std::string& node_name, const Mat4& world) {
         if (mesh_idx < 0 || size_t(mesh_idx) >= j_meshes.size()) return;
         const Value& jm = j_meshes[size_t(mesh_idx)];
         const Value& prims = jm["primitives"];
         if (prims.size() == 0) return;
         ++scenery_source_nodes;
+
+        scene::Mesh blended_mesh;
+        blended_mesh.name = node_name.empty() ? ("blended_" + std::to_string(node_id)) : node_name;
 
         std::vector<scene::Vertex> prim_verts;
         std::vector<u32> prim_indices;
@@ -985,16 +965,40 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             u32 flags = 0;
             float alpha_ref = -1.0f;
             bool unlit = false;
-            decode_primitive_material(pr, out.scenery, tex_to_scenery, kSceneryTextureMaxDim, false, base_color, tex_idx, flags, alpha_ref, unlit);
+            decode_primitive_material(pr, out.scenery, tex_to_scenery, false, base_color, tex_idx, flags, alpha_ref, unlit);
             if (!decode_primitive_geometry(pr, world, base_color, prim_verts, prim_indices)) continue;
 
+            // Blended/transparent primitives are never merged across nodes/sectors so their
+            // original draw order (decals, foliage cards, coplanar layers) is strictly preserved.
+            if ((flags & scene::kAlphaBlend) != 0) {
+                const u32 base_v = u32(blended_mesh.vertices.size());
+                const u32 first_idx = u32(blended_mesh.indices.size());
+                blended_mesh.vertices.insert(blended_mesh.vertices.end(), prim_verts.begin(), prim_verts.end());
+                blended_mesh.indices.reserve(blended_mesh.indices.size() + prim_indices.size());
+                for (u32 vi : prim_indices) blended_mesh.indices.push_back(base_v + vi);
+
+                scene::Primitive p;
+                p.first_index = first_idx;
+                p.index_count = u32(prim_indices.size());
+                p.texture = tex_idx;
+                p.flags = flags;
+                p.alpha_ref = alpha_ref;
+                if ((flags & scene::kUnlit) == 0) {
+                    p.material.valid = true;
+                    p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
+                    p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
+                }
+                blended_mesh.primitives.push_back(p);
+                continue;
+            }
+
             MaterialKey mat_key;
-            mat_key.blended = (flags & scene::kAlphaBlend) != 0;
             mat_key.flags = flags;
             mat_key.texture = tex_idx;
-            mat_key.alpha_ref_milli = (flags & scene::kAlphaTest)
-                                          ? int(std::lround(std::clamp(alpha_ref, 0.0f, 1.0f) * 1000.0f))
-                                          : -1;
+            if (flags & scene::kAlphaTest) {
+                const float norm_ref = (alpha_ref == 0.0f) ? 0.0f : alpha_ref;
+                std::memcpy(&mat_key.alpha_ref_bits, &norm_ref, sizeof(u32));
+            }
 
             auto sector_of_tri = [&](u32 a, u32 b, u32 c) -> SectorKey {
                 const float cx = (prim_verts[a].pos[0] + prim_verts[b].pos[0] + prim_verts[c].pos[0]) * (1.0f / 3.0f);
@@ -1055,6 +1059,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 }
             }
         }
+        if (!blended_mesh.primitives.empty()) blended_scenery_meshes.push_back(std::move(blended_mesh));
     };
 
     // Walk scene hierarchy
@@ -1159,7 +1164,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         } else if (starts_with(uname, "SKY_")) {
             if (mesh_idx >= 0) append_sky_node(mesh_idx, 0, node_name, world);
         } else {
-            if (mesh_idx >= 0) append_scenery_node(mesh_idx, world);
+            if (mesh_idx >= 0) append_scenery_node(mesh_idx, idx, node_name, world);
         }
 
         const Value& children = node["children"];
@@ -1175,12 +1180,11 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{});
     }
 
-    // Assemble spatially batched scenery sectors (one scene::Mesh per ~120 m XZ sector,
-    // with triangles merged per material/render-state to minimize draw calls while preserving
-    // compact bounding spheres for View3D frustum culling).
+    // Assemble spatially batched opaque scenery sectors (one scene::Mesh per ~40 m XZ sector)
+    // followed by blended meshes in their original GLB node order.
     int next_scenery_node = 0;
     size_t scenery_primitives = 0;
-    out.scenery.meshes.reserve(scenery_sectors.size());
+    out.scenery.meshes.reserve(scenery_sectors.size() + blended_scenery_meshes.size());
     for (auto& [sec_key, sec] : scenery_sectors) {
         if (sec.materials.empty()) continue;
         scene::Mesh mesh;
@@ -1211,6 +1215,12 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         if (!mesh.primitives.empty()) out.scenery.meshes.push_back(std::move(mesh));
     }
     scenery_sectors.clear();
+    for (scene::Mesh& bm : blended_scenery_meshes) {
+        bm.node = next_scenery_node++;
+        scenery_primitives += bm.primitives.size();
+        out.scenery.meshes.push_back(std::move(bm));
+    }
+    blended_scenery_meshes.clear();
 
     if (out.road.triangles.empty())
         throw FormatError("glTF course '" + name + "' has no collision road (name road meshes COL_ASPHALT, COL_GRASS, etc.)");
@@ -1308,9 +1318,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     out.env0 = make_synthetic_env0(def);
     out.env = gt3r::race::SunParams::from_env0(out.env0);
 
-    LOG_INFO("glTF course %s: %zu scenery sectors (%zu prims from %zu nodes), %zu textures (%zu downscaled), %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
+    LOG_INFO("glTF course %s: %zu scenery meshes (%zu prims from %zu nodes), %zu textures, %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
              name.c_str(), out.scenery.meshes.size(), scenery_primitives, scenery_source_nodes,
-             out.scenery.textures.size(), downscaled_textures, out.road.triangles.size(),
+             out.scenery.textures.size(), out.road.triangles.size(),
              out.road.wall_vertices.size(), out.road.checkpoints.size(), out.road.grid.size(), out.road.length);
     return out;
 }

@@ -10,11 +10,28 @@
 
 #include "gt4r/race/vr_seat.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace gt4r::vr {
 
 namespace render = gt3r::render;
+
+namespace {
+
+struct GForceState {
+    bool valid = false;
+    race::VrSeat last_seat = race::VrSeat::Chase;
+    Uint64 last_ns = 0;
+    float last_speed = 0.0f;
+    render::Vec3 last_pos{};
+    float ema_long = 0.0f; // m/s^2
+    float ema_lat = 0.0f;  // m/s^2
+};
+
+GForceState g_gforce;
+
+} // namespace
 
 bool head_looks(App& app) {
     const gt3r::xr::Session* x = app.xr();
@@ -36,6 +53,39 @@ bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const ra
         place.seat = st.seat(0);
         if (st.seat_side == gt3r::xr::SeatSide::Car && driver_x) place.seat.x = *driver_x;
     }
+
+    // Subtle G-force camera motion (VrSeat::InCar only, 120 ms EMA, reset on camera/car change).
+    // With gforce_camera == 0.0, horizon stays 100% locked.
+    {
+        const Uint64 now_ns = App::frame_time_ns();
+        const render::Vec3 cur_pos{car.position.x, car.position.y, car.position.z};
+        const float dt = (g_gforce.valid && now_ns > g_gforce.last_ns) ? float(double(now_ns - g_gforce.last_ns) / 1e9) : 0.0f;
+        const float jump = g_gforce.valid ? render::length(cur_pos - g_gforce.last_pos) : 0.0f;
+        const float strength = std::isfinite(st.gforce_camera) ? std::clamp(st.gforce_camera, 0.0f, 1.0f) : 0.0f;
+        if (!g_gforce.valid || g_gforce.last_seat != seat || seat != race::VrSeat::InCar || dt <= 0.0f || dt > 0.25f ||
+            jump > 25.0f || strength <= 0.001f) {
+            g_gforce.ema_long = 0.0f;
+            g_gforce.ema_lat = 0.0f;
+        } else {
+            const float raw_long = std::clamp((car.speed - g_gforce.last_speed) / std::max(dt, 0.004f), -25.0f, 25.0f);
+            const float raw_lat = std::isfinite(car.accel_side) ? std::clamp(car.accel_side, -25.0f, 25.0f) : 0.0f;
+            const float alpha = 1.0f - std::exp(-dt / 0.120f);
+            g_gforce.ema_long += (raw_long - g_gforce.ema_long) * alpha;
+            g_gforce.ema_lat += (raw_lat - g_gforce.ema_lat) * alpha;
+            const float nl = std::clamp(g_gforce.ema_long / 12.0f, -1.0f, 1.0f) * strength;
+            const float ns = std::clamp(g_gforce.ema_lat / 12.0f, -1.0f, 1.0f) * strength;
+            constexpr float kDeg = 3.14159265f / 180.0f;
+            place.gforce_pitch = std::clamp(nl * 2.5f * kDeg, -2.5f * kDeg, 2.5f * kDeg);
+            place.gforce_roll = std::clamp(ns * 3.0f * kDeg, -3.0f * kDeg, 3.0f * kDeg);
+            place.gforce_shift = {std::clamp(-ns * 0.025f, -0.025f, 0.025f), 0.0f, std::clamp(nl * 0.035f, -0.035f, 0.035f)};
+        }
+        g_gforce.valid = true;
+        g_gforce.last_seat = seat;
+        g_gforce.last_ns = now_ns;
+        g_gforce.last_speed = car.speed;
+        g_gforce.last_pos = cur_pos;
+    }
+
     const render::Mat4 base = race::vr_seat_place(flat, seat, car, look_back, place);
 
     const render::Mat4 head = base * x->head().matrix();
