@@ -31,14 +31,14 @@ struct RaceEyes {
 // `cockpit`: optional [cockpit] overrides from a mod car's .ini.
 // False: the race goes on the virtual screen as on a screen.
 bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const race::CarState& car, bool look_back, std::optional<float> driver_x, RaceEyes& out,
-               const race::CarVisual::ModCockpit* cockpit = nullptr);
-// After the eyes: the frame's canvas again, cleared transparent for the race's display on the panel; the frame goes out in stereo.
+               const race::CarVisual::ModCockpit* cockpit = nullptr, std::optional<gt3r::render::Vec3> body_origin = std::nullopt);
+// After the eyes: the frame's HUD canvas, cleared transparent for the race's display on the panel; the frame goes out in stereo.
 void race_panel(App& app, Ui& ui);
 // The head looks round: the race's stick look is off ([vr] stereo).
 bool head_looks(App& app);
 #else
 inline bool race_eyes(App&, const race::ViewPose&, race::VrSeat, const race::CarState&, bool, std::optional<float>, RaceEyes&,
-                      const race::CarVisual::ModCockpit* = nullptr) { return false; }
+                      const race::CarVisual::ModCockpit* = nullptr, std::optional<gt3r::render::Vec3> = std::nullopt) { return false; }
 inline void race_panel(App&, Ui&) {}
 inline bool head_looks(App&) { return false; }
 #endif

@@ -40,6 +40,11 @@
 
 namespace gt4r {
 
+namespace detail {
+void set_race_active(const App* app, bool active);
+bool take_deferred_mods_rescan(const App* app);
+} // namespace detail
+
 namespace icon_data { // (generated from packaging/icon.png: CMakeLists.txt)
 extern const unsigned char kAppIconPng[];
 extern const std::size_t kAppIconPng_size;
@@ -227,6 +232,15 @@ bool App::init(int argc, char** argv) {
     data_dir_ = user_data_dir();
     SDL_CreateDirectory(data_dir_.c_str());
     SDL_CreateDirectory(mods_dir().c_str());
+#if defined(SDL_PLATFORM_ANDROID)
+    if (const char* ext = SDL_GetAndroidExternalStoragePath(); ext && *ext) {
+        std::string ext_mods(ext);
+        while (!ext_mods.empty() && ext_mods.back() == '/') ext_mods.pop_back();
+        ext_mods += "/mods";
+        SDL_CreateDirectory(ext_mods.c_str());
+        LOG_INFO("External mods folder: %s", ext_mods.c_str());
+    }
+#endif
     config_path_ = data_dir_ + "config.ini";
     if (auto cfg = gt3r::IniDocument::load(config_path_)) config_ = std::move(*cfg);
     // iOS: the disc images and folders picked in the Files app's picker are readable again (their bookmarks), and those of the
@@ -409,6 +423,13 @@ std::string App::open_disc(const std::string& path) {
         LOG_WARN("Could not open %s: %s", path.c_str(), e.what());
         return e.what();
     }
+    // Tear down active screens before releasing sound_, vfs_, db_, and disc_
+    // so races and menus stop their audio streams while those services are still alive.
+    screens_.clear();
+    pending_.clear();
+    pops_ = 0;
+    detail::set_race_active(this, false);
+    detail::take_deferred_mods_rescan(this);
     if (audio_) audio_->stop_music(); // (it streams from the disc being closed)
     forget_disc_music();
     course_ahead_.forget();
@@ -495,6 +516,14 @@ void App::apply_screen_changes() {
     pops_ = 0;
     for (auto& s : pending_) screens_.push_back(std::move(s));
     pending_.clear();
+    bool race_active = false;
+    for (const auto& s : screens_)
+        if (s && (s->touch_top_row() || s->view_fills_narrow())) {
+            race_active = true;
+            break;
+        }
+    detail::set_race_active(this, race_active);
+    if (!race_active && detail::take_deferred_mods_rescan(this)) rescan_mods();
 }
 
 // --keys: each name is a pad button held for two frames and let go for six ("select+start": both
@@ -786,6 +815,10 @@ SDL_AppResult App::iterate() {
     draw_fps(!game);
 #if GT3R_XR
     xr_draw_pointer();
+    // If anything global drew onto the HUD panel after the race screen marked it empty, keep the HUD layer active.
+    if (xr_ && xr_->stereo_submitted() && xr_->skip_hud_layer() &&
+        (updates().modal() || touch_ui_ || (video_.show_fps && fps_shown_ > 0)))
+        xr_->set_skip_hud_layer(false);
 #endif
     // (GT4R_SHOT_GAMMA=1: the pictures as the window shows them, for checks)
     static const bool shot_gamma = SDL_getenv("GT4R_SHOT_GAMMA") != nullptr;
@@ -939,7 +972,10 @@ SDL_AppResult App::event(const SDL_Event& e) {
         display_insets_.reset(), insets_retry_ = 0; // (asked again: a turn, a folding phone)
     // Songs copied in while the game was away (the Files app on phones), music access allowed or taken back meanwhile; no songs
     // measured while a phone's game is in the background.
-    if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) follow_music_folder(true);
+    if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        follow_music_folder(true);
+        if (audio_) audio_->retry(); // pick up an output device whose open failed earlier
+    }
     if (gt3r::platform::is_mobile() && (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND))
         music_.library().set_away(e.type == SDL_EVENT_WILL_ENTER_BACKGROUND);
     SDL_Event local = e; // the pointer in UI units
@@ -994,6 +1030,8 @@ void App::shutdown() {
     recorder_.reset(); // (the video and its sound closed)
     screens_.clear(); // (screens stop their streams before the audio and the disc go)
     pending_.clear();
+    detail::set_race_active(this, false);
+    detail::take_deferred_mods_rescan(this);
     course_ahead_.forget();
     music_.library().cancel(); // (a scan's and the measuring's threads)
     forget_disc_music();

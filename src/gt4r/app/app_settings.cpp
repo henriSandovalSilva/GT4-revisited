@@ -17,10 +17,13 @@
 #include "vfs/vfs.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
+#include <unordered_set>
 
 namespace gt4r {
 
@@ -41,7 +44,40 @@ std::string two_digits(float v) {
     return b;
 }
 
+bool starts_with_ci(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) return false;
+    return true;
+}
+
+bool has_active_race(const std::vector<std::unique_ptr<Screen>>& screens, const std::vector<std::unique_ptr<Screen>>& pending) {
+    for (const auto& s : screens)
+        if (s && (s->touch_top_row() || s->view_fills_narrow())) return true;
+    for (const auto& s : pending)
+        if (s && (s->touch_top_row() || s->view_fills_narrow())) return true;
+    return false;
+}
+
+std::unordered_set<const App*> g_race_active;
+std::unordered_set<const App*> g_deferred_mods_rescan;
+
 } // namespace
+
+namespace detail {
+
+void set_race_active(const App* app, bool active) {
+    if (active) g_race_active.insert(app);
+    else g_race_active.erase(app);
+}
+
+bool is_race_active(const App* app) { return g_race_active.count(app) != 0; }
+
+void mark_deferred_mods_rescan(const App* app) { g_deferred_mods_rescan.insert(app); }
+
+bool take_deferred_mods_rescan(const App* app) { return g_deferred_mods_rescan.erase(app) != 0; }
+
+} // namespace detail
 
 void App::load_settings() {
     video_ = settings::Video::load(config_);
@@ -387,12 +423,18 @@ bool App::save_dir_chosen() const { return !config_.get("saves", "folder").value
 
 std::string App::save_dir() const {
     std::string dir = config_.get("saves", "folder").value_or("");
-    if (dir.empty()) return data_dir_;
+    if (dir.empty() || starts_with_ci(dir, "content://")) return data_dir_;
     if (dir.back() != '/' && dir.back() != '\\') dir += '/';
     return dir;
 }
 
 std::string App::set_save_dir(const std::string& path, bool* has_its_own) {
+    // GT4's save layer uses std::filesystem / std::fstream directly, which cannot open
+    // Android SAF content:// URIs even though gt3r::write_host_file() supports them.
+    if (starts_with_ci(path, "content://")) {
+        LOG_WARN("Save folder: rejecting Android SAF URI (POSIX path required): %s", path.c_str());
+        return "Android SAF folders (content://) are not supported for saves yet; choose a regular folder path.";
+    }
     std::string to = path;
     if (!to.empty() && to.back() != '/' && to.back() != '\\') to += '/';
     if (to == data_dir_) to.clear();
@@ -452,6 +494,14 @@ void App::use_texture_packs() {
 
 void App::rescan_mods() {
     if (!vfs_) return;
+    if (has_active_race(screens_, pending_)) {
+        // Keep vfs_, sound_, and db_ alive while a race screen references them;
+        // apply_screen_changes() runs the deferred rescan once the race exits.
+        detail::set_race_active(this, true);
+        detail::mark_deferred_mods_rescan(this);
+        return;
+    }
+    detail::take_deferred_mods_rescan(this);
     forget_disc_music(); // (mods may replace the pieces)
     course_ahead_.forget();
     vfs_->scan_mods(mods_dir(), &config_);
@@ -463,10 +513,17 @@ void App::rescan_mods() {
 
 void App::set_mod_enabled(const std::string& id, bool on) {
     if (!vfs_) return;
-    forget_disc_music();
-    course_ahead_.forget();
     config_.set(vfs_->mods_section(), id, on ? "on" : "off");
     save_config();
+    if (has_active_race(screens_, pending_)) {
+        // Persist the toggle in config.ini and defer tearing down vfs_/sound_/db_ until the race exits.
+        detail::set_race_active(this, true);
+        detail::mark_deferred_mods_rescan(this);
+        return;
+    }
+    detail::take_deferred_mods_rescan(this);
+    forget_disc_music();
+    course_ahead_.forget();
     vfs_->set_mod_enabled(id, on);
     use_texture_packs();
     sound_.reset(); // (its banks are read again, as the database is)

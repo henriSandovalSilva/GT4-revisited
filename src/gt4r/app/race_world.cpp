@@ -1841,8 +1841,14 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
         const render::Frustum& f = e.frustum;
         const render::Mat4 proj = render::frustum(f.left, f.right, f.down, f.up, 0.1f, scene.far * 100.0f);
         SDL_SetRenderTarget(r, e.canvas);
-        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
-        SDL_RenderClear(r);
+        // The picture covers the whole canvas opaquely (written straight into it, or copied without
+        // blending: the clear's alpha is 1), so a clear is one more full-size store per eye for
+        // nothing. Only a smaller picture (dynamic resolution) leaves an edge worth clearing.
+        float cw = 0, ch = 0;
+        if (!SDL_GetTextureSize(e.canvas, &cw, &ch) || int(cw) != e.w || int(ch) != e.h) {
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+            SDL_RenderClear(r);
+        }
         draw_view(ui, *m.eye_views[i % m.eye_views.size()], {0, 0, float(e.w), float(e.h)}, cars, pose, proj, f, scene);
     }
     for (const auto& [k, t] : round_eye) m.items[k].transform = t;

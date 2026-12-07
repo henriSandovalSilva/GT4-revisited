@@ -147,6 +147,7 @@ void App::xr_draw_pointer() {
     const Screen* top = screens_.empty() ? nullptr : screens_.back().get();
     const bool allowed = updates().modal() || (top && top->touch_layout() != gt3r::TouchLayout::Driving);
     if (!allowed) return;
+    if (xr_->stereo_submitted()) xr_->set_skip_hud_layer(false);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 230);
     const SDL_FRect dot{xr_pointer_x_ - 2, xr_pointer_y_ - 2, 4, 4};

@@ -676,16 +676,26 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
         }
         play_once(landing_fx_, landing * gain(SoundChannel::OnBound) * kLandingGain, g_body, at_body);
     }
-    // An afterfire: given, the program's shift rule, or fast high-RPM lift-off / downshift overrun.
+    // An afterfire: given, the program's shift rule, or fast high-RPM lift-off / downshift overrun (player/target car only).
     float flame_strength = car.shift_flame ? car.afterfire_chance : 0.0f;
-    const bool lift_off = prev_throttle_ > 0.65f && car.throttle < 0.15f && car.rpm > 4500.0f;
-    const bool downshift = prev_clutch_ == 3 && car.clutch == 1 && car.rpm > prev_rpm_ + 450.0f && car.rpm > 4200.0f;
     if (backfire_cooldown_ > 0) --backfire_cooldown_;
     bool overrun_pop = false;
-    if ((lift_off || downshift) && backfire_cooldown_ == 0) {
-        overrun_pop = true;
-        backfire_cooldown_ = 18; // ~0.3 s cooldown
-        flame_strength = std::max(flame_strength, 1.0f);
+    if (target) {
+        // Gate overrun pops at high RPM relative to the engine bank's top recorded layer (fallback 5500 RPM).
+        float high_rpm = 5500.0f;
+        if (const gt3r::sound::EngineBank* eb = engine_.bank(); eb && !eb->layers.empty()) {
+            float top_rpm = 0.0f;
+            for (const gt3r::sound::EngineLayer& l : eb->layers)
+                top_rpm = std::max(top_rpm, float(l.base_rpm));
+            if (top_rpm >= 3500.0f && top_rpm <= 20000.0f) high_rpm = std::max(4500.0f, top_rpm * 0.78f);
+        }
+        const bool lift_off = prev_throttle_ > 0.65f && car.throttle < 0.15f && car.rpm > high_rpm;
+        const bool downshift = prev_clutch_ == 3 && car.clutch == 1 && car.rpm > prev_rpm_ + 450.0f && car.rpm > high_rpm * 0.90f;
+        if ((lift_off || downshift) && backfire_cooldown_ == 0) {
+            overrun_pop = true;
+            backfire_cooldown_ = 18; // ~0.3 s cooldown
+            flame_strength = std::max(flame_strength, 1.0f);
+        }
     }
     prev_throttle_ = car.throttle;
     prev_rpm_ = car.rpm;
@@ -694,7 +704,9 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
     const bool flame = flames_.take_started() || car.afterfire || overrun_pop;
     if (flame) {
         if (custom_backfire_pcm_ && !custom_backfire_pcm_->empty()) {
-            play_pcm_once(custom_backfire_pcm_, custom_backfire_rate_, kBackfire, g_exhaust, at_exhaust, px[2], py[2], pz[2]);
+            // Normalize custom PCM backfire level so it does not slam into the 1.0 clamp (kBackfire = 3.0 is tuned for PS2 SPU2 effects).
+            constexpr float kCustomBackfireGain = 0.75f;
+            play_pcm_once(custom_backfire_pcm_, custom_backfire_rate_, kCustomBackfireGain, g_exhaust, at_exhaust, px[2], py[2], pz[2]);
         } else {
             random_ = random_ * 1103515245u + 12345u;
             play_once(backfire_fx_[(random_ >> 16) & 1], kBackfire, g_exhaust, at_exhaust);

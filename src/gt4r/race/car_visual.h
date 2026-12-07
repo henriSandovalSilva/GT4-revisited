@@ -250,6 +250,9 @@ public:
     // Optional [cockpit] settings from a mod car's .ini (mod_cars.h), for VR in-car view.
     struct ModCockpit {
         std::optional<std::array<float, 3>> seat;
+        // True when `seat` is a body-local eye position (already converted from glTF/AC +Z-forward
+        // car origin into GT4's body_matrix frame) rather than a relative offset from the donor's camera.
+        bool seat_in_body_frame = false;
         bool hide_driver_in_vr = false;
         bool has_interior = false;
         bool any() const { return seat.has_value() || hide_driver_in_vr || has_interior; }

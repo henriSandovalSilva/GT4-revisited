@@ -148,13 +148,15 @@ CourseScene::CourseScene(render::GpuContext& ctx, ByteSpan course_file, const st
     if (sky_ || animated_sky_.gpu) {
         auto mean_rows = [&](float out[3], bool lower) {
             double acc[3] = {}, n = 0;
-            for (const scene::Texture& t : sky.textures)
+            for (const scene::Texture& t : sky.textures) {
+                if (t.rgba.size() < size_t(t.width) * t.height) continue;
                 for (u32 y = lower ? t.height / 2 : 0; y < (lower ? t.height : t.height / 2); ++y)
                     for (u32 x = 0; x < t.width; ++x) {
                         const u32 c = t.rgba[size_t(y) * t.width + x];
                         for (int k = 0; k < 3; ++k) acc[k] += double((c >> (8 * k)) & 0xFF) / 255.0;
                         n += 1;
                     }
+            }
             if (n > 0)
                 for (int k = 0; k < 3; ++k) out[k] = float(acc[k] / n);
         };

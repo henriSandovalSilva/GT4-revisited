@@ -36,6 +36,10 @@
 
 namespace gt4r {
 
+namespace detail {
+bool is_race_active(const App* app);
+} // namespace detail
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -114,7 +118,8 @@ public:
         if (look_again_ && !job_ && !dump_.running()) {
             look_again_ = false;
             discs_known_ = false;
-            if (page_ == kMods) app.rescan_mods();
+            // Avoid tearing down db_/sound_/vfs_ while a race screen is active underneath Settings.
+            if (page_ == kMods && !detail::is_race_active(&app)) app.rescan_mods();
             if (page_ == kAudio) app.follow_music_folder(true); // (songs copied in meanwhile)
         }
         if (question_.open()) return question_.update(app);
@@ -186,7 +191,7 @@ private:
         page_ = page, mod_.clear(), message_.clear(), song_list_ = false;
         rows_.selected = 0, rows_.scroll.first = 0;
         on_tabs_ = keep_tabs;
-        look_again_ = page == kMods || page == kDisc;
+        look_again_ = (page == kMods && !detail::is_race_active(&app)) || page == kDisc;
     }
     void back(App& app) {
         if (song_list_) {
@@ -898,12 +903,19 @@ private:
                      });
         if (!app.vfs() || app.vfs()->mods().empty()) return;
         rows_.heading(tr(pt, "Prioridade dos mods (o de cima vence conflitos)", "Mod priority (top wins conflicts)"));
+        const bool in_race = detail::is_race_active(&app);
         for (const settings::ModPlace& place : places(app))
             for (const gt3r::ModInfo& m : app.vfs()->mods())
                 if (m.id == place.id) {
+                    const std::optional<std::string> cfg = in_race ? app.config().get(app.vfs()->mods_section(), m.id) : std::optional<std::string>{};
+                    const bool enabled = cfg ? (*cfg == "on") : m.enabled;
                     PageRow& r = rows_.choice(m.version.empty() ? m.name : m.name + "  " + m.version,
-                                              {tr(pt, "Desativado", "Off"), tr(pt, "Ativo", "Active")}, m.enabled,
-                                              [a, id = m.id](size_t i) { a->set_mod_enabled(id, i == 1); });
+                                              {tr(pt, "Desativado", "Off"), tr(pt, "Ativo", "Active")}, enabled,
+                                              [this, a, pt, id = m.id](size_t i) {
+                                                  a->set_mod_enabled(id, i == 1);
+                                                  if (detail::is_race_active(a))
+                                                      say(tr(pt, "As alterações de mods valem ao sair da corrida.", "Mod changes will apply after leaving the race."));
+                                              });
                     r.value = (m.for_disc ? r.value : std::string(tr(pt, "Para outro disco", "For another disc"))) + "   " + contents(m, pt);
                     r.enabled = true;
                     if (!m.for_disc) r.change = nullptr;
@@ -939,10 +951,17 @@ private:
         }
         rows_.heading(m->version.empty() ? m->name : m->name + "  " + m->version);
         const std::string id = m->id;
-        if (m->for_disc)
-            rows_.choice(tr(pt, "No jogo", "In game"), {tr(pt, "Desativado", "Off"), tr(pt, "Ativo", "Active")}, m->enabled,
-                         [a, id](size_t i) { a->set_mod_enabled(id, i == 1); });
-        else {
+        if (m->for_disc) {
+            const bool in_race = detail::is_race_active(&app);
+            const std::optional<std::string> cfg = in_race ? app.config().get(app.vfs()->mods_section(), id) : std::optional<std::string>{};
+            const bool enabled = cfg ? (*cfg == "on") : m->enabled;
+            rows_.choice(tr(pt, "No jogo", "In game"), {tr(pt, "Desativado", "Off"), tr(pt, "Ativo", "Active")}, enabled,
+                         [this, a, pt, id](size_t i) {
+                             a->set_mod_enabled(id, i == 1);
+                             if (detail::is_race_active(a))
+                                 say(tr(pt, "As alterações de mods valem ao sair da corrida.", "Mod changes will apply after leaving the race."));
+                         });
+        } else {
             std::string discs;
             for (const std::string& d : m->discs) discs += (discs.empty() ? "" : ", ") + d;
             rows_.info(tr(pt, "Para os discos", "For discs"), discs);
@@ -1038,6 +1057,8 @@ private:
                 return say(std::string(tr(pt, "Não foi possível salvar: ", "Could not write: ")) + path, true);
         }
         app.rescan_mods();
+        if (detail::is_race_active(&app))
+            say(tr(pt, "A nova prioridade vale ao sair da corrida.", "New mod priority will apply after leaving the race."));
     }
 
     void ask_remove(App& app, const std::string& id) {
@@ -1050,7 +1071,10 @@ private:
                       tr(pt, "Remover", "Remove"), tr(pt, "Manter", "Keep"), [this, a, id, pt] {
                           std::string error;
                           a->course_ahead().forget(); // (it may be reading the mod's files)
-                          if (gt3r::remove_mod_folder(a->mods_dir(), id, &error)) say(tr(pt, "Removido.", "Removed."));
+                          if (gt3r::remove_mod_folder(a->mods_dir(), id, &error))
+                              say(detail::is_race_active(a)
+                                      ? tr(pt, "Removido (vale ao sair da corrida).", "Removed (applies after leaving the race).")
+                                      : tr(pt, "Removido.", "Removed."));
                           else say(error, true);
                           mod_.clear();
                           a->rescan_mods();
@@ -1074,7 +1098,9 @@ private:
         app.config().set(app.vfs()->mods_section(), id, "on");
         app.save_config();
         app.rescan_mods();
-        say(tr(pt, "Pacote de texturas adicionado.", "Texture pack added."));
+        say(detail::is_race_active(&app)
+                ? tr(pt, "Pacote adicionado (vale ao sair da corrida).", "Texture pack added (applies after leaving the race).")
+                : tr(pt, "Pacote de texturas adicionado.", "Texture pack added."));
     }
 
     static std::string dump_dir(App& app) { return app.data_dir() + "textures/" + app.disc()->info().key; }
@@ -1134,7 +1160,8 @@ private:
             for (const gt3r::ArchiveMod& m : job_->plan().mods) names += (names.empty() ? "" : ", ") + m.name;
             job_.reset();
             app.rescan_mods();
-            say(std::string(tr(pt, "Instalado: ", "Installed: ")) + names);
+            say(std::string(tr(pt, "Instalado: ", "Installed: ")) + names +
+                (detail::is_race_active(&app) ? tr(pt, " (vale ao sair da corrida)", " (applies after leaving the race)") : ""));
             break;
         }
         case InstallJob::Stage::Failed:

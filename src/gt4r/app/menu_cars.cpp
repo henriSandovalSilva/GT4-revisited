@@ -34,6 +34,10 @@ namespace {
 
 using menu_face3d::kDeg;
 constexpr int kEnvSize = 128; // the stage's reflection picture (the program's is 256 x 256)
+// Keep only the last 4 showroom models cached in RAM (upstream PR #419: avoids retaining 100+ cars
+// across dealership browsing and into races on Quest 3 unified memory) and cap background builders.
+constexpr size_t kMaxCachedCars = 4;
+constexpr size_t kMaxConcurrentLoads = 2;
 
 course::Vec3 cv(const Vec3& v) { return {v.x, v.y, v.z}; }
 Vec3 apply(const Mat4& m, const Vec3& v, float w) {
@@ -105,6 +109,7 @@ void MenuCars::release_pictures() {
     for (SDL_Texture** t : {&mirror_target_, &behind_, &stage_target_, &focus_targets_[0], &focus_targets_[1]})
         if (*t) SDL_DestroyTexture(*t), *t = nullptr;
     fading_ = fading_now_ = false;
+    prune_cars();
 }
 
 void MenuCars::begin_frame(u64 frame, u64 motion_frame) {
@@ -119,12 +124,50 @@ void MenuCars::end_frame() {
     for (auto it = faces_.begin(); it != faces_.end();)
         if (!it->second.seen || it->second.widget.expired()) it = faces_.erase(it);
         else ++it;
+    prune_cars();
+}
+
+void MenuCars::prune_cars() {
+    // Reap ready background futures without blocking so worker slots and stale builds can be freed.
+    for (auto& [key, c] : cars_) {
+        if (!c || !c->loading.valid()) continue;
+        if (c->loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+        try {
+            c->building = c->loading.get();
+        } catch (const std::exception& e) {
+            LOG_WARN("Menu car %s: %s", key.c_str(), e.what());
+            c->failed = true;
+        }
+    }
+    if (cars_.size() <= kMaxCachedCars) return;
+
+    auto is_in_use = [&](const std::string& key) {
+        for (const auto& [w, f] : faces_)
+            if (f.car == key) return true;
+        return false;
+    };
+
+    while (cars_.size() > kMaxCachedCars) {
+        auto victim = cars_.end();
+        for (auto it = cars_.begin(); it != cars_.end(); ++it) {
+            const Car* c = it->second.get();
+            // Never destroy an active std::async future (its destructor blocks the render thread)
+            // or a car currently displayed by an active face.
+            if (c && c->loading.valid()) continue;
+            if (is_in_use(it->first)) continue;
+            if (victim == cars_.end() || (c ? c->last_used : 0) < (victim->second ? victim->second->last_used : 0))
+                victim = it;
+        }
+        if (victim == cars_.end()) break;
+        cars_.erase(victim);
+    }
 }
 
 MenuCars::Car* MenuCars::car(const std::string& code, int color, const std::string& wing, const std::string& wheel) {
     const std::string key = code + "#" + std::to_string(color) + "#" + wing + "#" + wheel;
-    std::unique_ptr<Car>& c = cars_[key];
-    if (c) {
+    if (const auto it = cars_.find(key); it != cars_.end() && it->second) {
+        Car* c = it->second.get();
+        c->last_used = shown_;
         if (c->failed) return nullptr;
         if (c->loading.valid()) {
             // Built on a worker; sent to the GPU here, on the thread that draws, a few models a
@@ -146,10 +189,20 @@ MenuCars::Car* MenuCars::car(const std::string& code, int color, const std::stri
             c->visual = std::move(c->building);
             LOG_INFO("Menu car %s ready %.1f ms after it was asked for", code.c_str(), double(SDL_GetTicksNS() - c->asked) / 1e6);
         }
-        return c->visual ? c.get() : nullptr;
+        return c->visual ? c : nullptr;
     }
+
+    // Reap completed workers and enforce the LRU cache cap before starting a new build.
+    prune_cars();
+    size_t active_loads = 0;
+    for (const auto& [k, entry] : cars_)
+        if (entry && entry->loading.valid()) ++active_loads;
+    if (active_loads >= kMaxConcurrentLoads) return nullptr;
+
+    std::unique_ptr<Car>& c = cars_[key];
     c = std::make_unique<Car>();
     c->asked = SDL_GetTicksNS();
+    c->last_used = shown_;
     db::SpecDb* db = app_.db();
     if (!db || !app_.gpu()) return c->failed = true, nullptr;
     if (models_.empty())
@@ -326,7 +379,7 @@ void weigh_reflections(gt3r::scene::Model& m) {
         for (const gt3r::scene::Primitive& p : mesh.primitives) {
             if ((p.flags & (gt3r::scene::kEnvironmentMap | gt3r::scene::kAlphaBlend)) || p.texture < 0) continue;
             const gt3r::scene::Texture& t = m.textures[size_t(p.texture)];
-            if (!t.width || !t.height) continue;
+            if (!t.width || !t.height || t.rgba.size() < size_t(t.width) * t.height) continue;
             for (u32 i = p.first_index; i < p.first_index + p.index_count; ++i) {
                 const gt3r::scene::Vertex& v = mesh.vertices[mesh.indices[i]];
                 const int x = int(std::floor((v.uv[0] - std::floor(v.uv[0])) * float(t.width))), y = int(std::floor((v.uv[1] - std::floor(v.uv[1])) * float(t.height)));
@@ -684,7 +737,7 @@ void MenuCars::draw(const menu::LiveWidget& face, menu::Project* project, const 
         // Another paint, wing or wheel of the car the face shows: the face keeps showing the one it has until this one is ready.
         if (const auto it = faces_.find(&face); it != faces_.end() && it->second.car.compare(0, s.car_code.size() + 1, s.car_code + "#") == 0)
             if (const auto held = cars_.find(it->second.car); held != cars_.end() && held->second && held->second->visual)
-                c = held->second.get(), key = it->second.car;
+                held->second->last_used = shown_, c = held->second.get(), key = it->second.car;
     if (!c) {
         // (The stage stands there while a car loads.)
         Mat4 view, proj;

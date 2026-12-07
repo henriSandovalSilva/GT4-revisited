@@ -14,6 +14,7 @@ float dot(const V& a, const V& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[
 
 // A texture's colour at (u, v), bilinear, kept at its edges; 0..255 with the alpha.
 std::array<float, 4> texel(const gt3r::scene::Texture& t, float u, float v) {
+    if (!t.width || !t.height || t.rgba.size() < size_t(t.width) * t.height) return {};
     const float x = u * float(t.width) - 0.5f, y = v * float(t.height) - 0.5f;
     const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
     const float fx = x - float(x0), fy = y - float(y0);
@@ -62,7 +63,7 @@ std::vector<std::array<float, 3>> sphere_map(const gt3r::scene::Model& model, co
                 }
                 t.a = sub(at[0], eye), t.e1 = sub(at[1], at[0]), t.e2 = sub(at[2], at[0]);
                 t.texture = p.texture >= 0 && size_t(p.texture) < model.textures.size() ? &model.textures[size_t(p.texture)] : nullptr;
-                if (t.texture && (!t.texture->width || !t.texture->height)) t.texture = nullptr;
+                if (t.texture && (!t.texture->width || !t.texture->height || t.texture->rgba.size() < size_t(t.texture->width) * t.texture->height)) t.texture = nullptr;
                 t.flags = p.flags;
                 tris.push_back(t);
             }

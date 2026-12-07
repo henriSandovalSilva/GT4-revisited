@@ -283,7 +283,9 @@ int shift_auto(ex::Car& c, const DriveExtra& x, const WheelLayout& l, const Tire
     default: rear = true; break;
     }
     if (c.rpm < down) return g - 1;
-    if (!(up < c.rpm)) return -1;
+    // Never upshift past the top gear: high-revving mod cars (e.g. F1 > 20,000 RPM)
+    // would otherwise exceed the original 20000 sentinel and select d.gears + 1 (ratio 0.0f).
+    if (g >= d.gears || !(up < c.rpm)) return -1;
     for (int w = 0; w < count(l); ++w) {
         if (!((front && ahead(l, w)) || (rear && behind(l, w)))) continue;
         const ex::Wheel& wh = c.w[size_t(w)];

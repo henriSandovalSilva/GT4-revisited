@@ -39,7 +39,7 @@ bool head_looks(App& app) {
 }
 
 bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const race::CarState& car, bool look_back, std::optional<float> driver_x, RaceEyes& out,
-               const race::CarVisual::ModCockpit* cockpit) {
+               const race::CarVisual::ModCockpit* cockpit, std::optional<gt3r::render::Vec3> body_origin) {
     gt3r::xr::Session* x = app.xr();
     if (!x || !x->settings().stereo || !x->eyes_valid()) return false;
     const gt3r::xr::Settings& st = x->settings();
@@ -49,6 +49,8 @@ bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const ra
     place.level_horizon = st.level_horizon;
     if (cockpit && cockpit->seat) {
         place.seat = render::Vec3{(*cockpit->seat)[0], (*cockpit->seat)[1] + st.seat_height, (*cockpit->seat)[2] - st.seat_forward};
+        if (cockpit->seat_in_body_frame)
+            place.seat_origin = body_origin.value_or(render::Vec3{car.position.x, car.position.y, car.position.z});
     } else {
         place.seat = st.seat(0);
         if (st.seat_side == gt3r::xr::SeatSide::Car && driver_x) place.seat.x = *driver_x;
@@ -115,10 +117,17 @@ void race_panel(App& app, Ui& ui) {
     gt3r::xr::Session* x = app.xr();
     if (!x) return;
     SDL_Renderer* r = ui.renderer();
-    SDL_SetRenderTarget(r, x->canvas());
+    int lw = 0, lh = 0;
+    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
+    SDL_GetRenderLogicalPresentation(r, &lw, &lh, &mode);
+    SDL_Texture* target = x->hud_canvas();
+    const bool separate_hud = target != x->canvas();
+    SDL_SetRenderTarget(r, target);
+    if (separate_hud && lw > 0 && lh > 0 && mode != SDL_LOGICAL_PRESENTATION_DISABLED)
+        SDL_SetRenderLogicalPresentation(r, lw, lh, mode);
     SDL_SetRenderDrawColor(r, 0, 0, 0, 0);
     SDL_RenderClear(r);
-    x->submit_stereo();
+    x->submit_stereo(separate_hud);
 }
 
 } // namespace gt4r::vr

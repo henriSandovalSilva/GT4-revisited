@@ -2035,7 +2035,8 @@ public:
     void auto_load_ghost() {
         if (!is_time_trial_mode() || !app_ || ghost_best_ || !world_->session()) return;
         const std::filesystem::path path = ghost_file_path();
-        if (path.empty() || !std::filesystem::exists(path)) return;
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::exists(path, ec) || ec) return;
         try {
             std::ifstream f(path, std::ios::binary);
             if (!f) return;
@@ -2737,16 +2738,20 @@ public:
         h.optimal_ms = -1;
         if (h.time_trial_hud) {
             if (const std::optional<s64> d = live_delta_ms()) h.has_live_delta = true, h.live_delta_ms = *d;
-            const size_t n_sec = std::min<size_t>(sector_cur_ms_.size(), 3);
-            bool all_best = n_sec > 0;
-            s64 opt_sum = 0;
-            for (size_t k = 0; k < n_sec; ++k) {
+            const size_t total_sec = sector_cur_ms_.size();
+            const size_t shown_sec = std::min<size_t>(total_sec, 3);
+            for (size_t k = 0; k < shown_sec; ++k) {
                 HudState::SectorSplit sp;
                 sp.current_ms = sector_cur_ms_[k];
                 sp.best_ms = k < sector_best_ms_.size() ? sector_best_ms_[k] : -1;
                 sp.state = k < sector_state_.size() ? sector_state_[k] : 0;
                 h.sectors.push_back(sp);
-                if (sp.best_ms > 0) opt_sum += sp.best_ms;
+            }
+            // Sum all sectors for OPT (not just the 3 shown) so tracks with >2 splits report a true optimal lap.
+            bool all_best = total_sec > 0 && sector_best_ms_.size() >= total_sec;
+            s64 opt_sum = 0;
+            for (size_t k = 0; all_best && k < total_sec; ++k) {
+                if (sector_best_ms_[k] > 0) opt_sum += sector_best_ms_[k];
                 else all_best = false;
             }
             if (all_best) h.optimal_ms = opt_sum;
@@ -3041,8 +3046,10 @@ public:
         vr::RaceEyes eyes;
         const size_t f = std::min(focus(), cars.size() - 1);
         const race::CarVisual::ModCockpit& cockpit = world_->visual(f).mod_cockpit();
+        const render::Mat4 car_body = world_->visual(f).body_matrix(cars[f]);
+        const render::Vec3 body_origin{car_body.at(0, 3), car_body.at(1, 3), car_body.at(2, 3)};
         if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[f], look_back || setup_.look_back, driver_x(), eyes,
-                                                     cockpit.any() ? &cockpit : nullptr)) {
+                                                     cockpit.any() ? &cockpit : nullptr, body_origin)) {
             RaceWorld::VrCockpit vr_cockpit;
 #if GT3R_XR
             if (const gt3r::xr::Session* x = app_->xr()) {
@@ -3055,6 +3062,7 @@ public:
                     place.level_horizon = st.level_horizon;
                     if (cockpit.seat) {
                         place.seat = gt3r::render::Vec3{(*cockpit.seat)[0], (*cockpit.seat)[1] + st.seat_height, (*cockpit.seat)[2] - st.seat_forward};
+                        if (cockpit.seat_in_body_frame) place.seat_origin = body_origin;
                     } else {
                         place.seat = st.seat(0);
                         if (st.seat_side == gt3r::xr::SeatSide::Car && driver_x()) place.seat.x = *driver_x();
@@ -3073,9 +3081,12 @@ public:
             vr_stereo_active_ = false;
             world_->render(ui, rect, cars, pose, focus(), pose.body_hidden ? int(focus()) : -1);
         }
+        vr_race_2d_drawn_ = false;
         // A license test's end: the picture fades out and in round its staff coming out (race +0xCF54).
-        if (const float b = replaying_ || menu_scene_ ? 1.0f : world_->license_brightness(); b < 1)
+        if (const float b = replaying_ || menu_scene_ ? 1.0f : world_->license_brightness(); b < 1) {
             ui.fill(rect.x, rect.y, rect.w, rect.h, Color{0, 0, 0, u8(std::lround((1 - b) * 255))});
+            vr_race_2d_drawn_ = true;
+        }
         if (net_) label_cars(cars, pose, rect);
         // The in-car view's rear-view mirror at the top (❓ its place, (190, 18) 259 x 63 of the
         // 640 x 480 picture, measured on the original's in-car view): not in replays, demonstrations, under the results pages, the opening
@@ -3085,8 +3096,10 @@ public:
             const SDL_FRect c = RaceHud::canvas(-1); // (at the top of a picture narrower than 4:3)
             const float k = c.h / 480.0f;
             world_->render_mirror(ui, {c.x + 190 * k, c.y + 18 * k, 259 * k, 63 * k}, cars, pose, 0, -1, race::kMirrorZoom);
+            vr_race_2d_drawn_ = true;
         }
     }
+    bool vr_race_2d_drawn() const { return vr_race_2d_drawn_; }
 
     // Where the followed car's driver sits across it: its figure's seat (metres right of the centre line); none without a figure.
     std::optional<float> driver_x() const {
@@ -3858,6 +3871,7 @@ private:
     App* app_ = nullptr;
     std::optional<race::ViewPose> vr_head_pose_;
     bool vr_stereo_active_ = false;
+    bool vr_race_2d_drawn_ = false;
     Setup setup_;
     std::unique_ptr<RaceWorld> world_;
     std::vector<race::CarInput> inputs_;
@@ -4617,8 +4631,9 @@ public:
             if (m.pressed(PadButton::R1) && !rp.down(PadButton::R2) && !rp.down(PadButton::R1)) {
                 apply_hud_preset(app, (hud_preset_ + 1) % 4, true, true);
             }
-            // Hold Select 0.6s in Time Trial / Free Run: instant lap restart preserving best lap & ghost.
-            if ((sequence_ == "time_trial" || sequence_ == "freerun") && m.held(PadButton::Select)) {
+            // Hold Select (or L3+R3 on Quest Touch Plus) 0.6s in Time Trial / Free Run: instant lap restart preserving best lap & ghost.
+            if ((sequence_ == "time_trial" || sequence_ == "freerun") &&
+                (m.held(PadButton::Select) || (m.held(PadButton::L3) && m.held(PadButton::R3)))) {
                 quick_restart_hold_ += dt;
                 if (quick_restart_hold_ >= 0.6) {
                     quick_restart_hold_ = 0;
@@ -4834,6 +4849,7 @@ public:
         // virtual 36: its fader +0xBC), its words on their own times. (Nor is it drawn under the Race Monitor.)
         const bool monitor_up = monitor_ && race_->watched() && !race_->replaying();
         const bool license_fading = is_license(sequence_) && !prologue_hud_ && results_shown();
+        bool hud_2d_drawn = race_->vr_race_2d_drawn();
         if (setup_.hud && !monitor_up && (!results_shown() || !is_license(sequence_) || (prologue_hud_ && license_page()) || license_fading)) {
             if (hud_ && hud_->ready()) {
                 race_->fill(hud_state_, *hud_);
@@ -4869,7 +4885,19 @@ public:
                 } else {
                     caption_for_.clear();
                 }
-                hud_->draw(ui, hud_state_);
+                const bool hud_has_content =
+                    hud_state_.show_map || hud_state_.show_time || hud_state_.show_lap || hud_state_.show_position ||
+                    hud_state_.show_meter || hud_state_.show_alerts || hud_state_.replay || hud_state_.bspec ||
+                    hud_state_.replay_paused || (hud_state_.logo_opacity > 0.0f) ||
+                    (!hud_state_.message.empty() && hud_state_.message_opacity > 0.0f) ||
+                    (!hud_state_.status.empty() && hud_state_.status_opacity > 0.0f && hud_state_.status_red) ||
+                    (hud_state_.refuel && hud_state_.refuel_tank > 0.0f) || !hud_state_.tooltip.empty() ||
+                    (hud_state_.license && hud_state_.cones_total > 0) ||
+                    (hud_state_.event_gap_car >= 0 && hud_state_.event_gap_opacity > 0.0f);
+                if (hud_has_content) {
+                    hud_->draw(ui, hud_state_);
+                    hud_2d_drawn = true;
+                }
                 // The gap's car picture beside a section time (RaceCarIconDisplay 0x2D14, set by 0x3A1098): the other car's
                 // picture from the front at an angle (the maker's kind 0, its left 96 x 64 texels in 64 x 32 units), its left 89 units left of the event line and its middle 22 below it, for 2.85 s with fades of
                 // 0.15 s (here with the gap's own fades). Like the line's words, not under the display's fade (✔ the original's
@@ -4878,16 +4906,20 @@ public:
                     RaceWorld::Icon icon{size_t(hud_state_.event_gap_car), ex - 89 + 32, ey + 22, hud_state_.event_gap_opacity};
                     icon.gap = true;
                     race_->draw_icons(ui, RaceHud::canvas(), std::span<const RaceWorld::Icon>(&icon, 1));
+                    hud_2d_drawn = true;
                 }
             } else if (prologue_hud_ && hud_) {
                 race_->fill(hud_state_, *hud_);
                 hud_state_.replay_display = race_->viewing() && race_->view().display();
                 prologue_hud_->draw(ui, hud_state_, prologue_extra()); // (Prologue's own display)
+                hud_2d_drawn = true;
             } else {
                 draw_overlay(ui);
+                hud_2d_drawn = true;
             }
         }
         if (results_shown()) {
+            hud_2d_drawn = true;
             if (result_ && hud_) {
                 // The rows' car icons (_EXT_CARICON<row + 1>) over the page.
                 std::vector<RaceHud::MovieExternal> ext;
@@ -4912,8 +4944,12 @@ public:
             // yet (the next update opens it), and nothing is drawn in its place.
             else if (result_tried_) draw_results(ui);
         }
-        if (panel_ && hud_ && !results_shown()) hud_->draw_movie(*monitor_movie_, *panel_);
+        if (panel_ && hud_ && !results_shown()) {
+            hud_->draw_movie(*monitor_movie_, *panel_);
+            hud_2d_drawn = true;
+        }
         if (monitor_ && hud_ && race_ && race_->watched() && !race_->replaying()) {
+            hud_2d_drawn = true;
             ui.fill(0, 0, ui.width(), Ui::kHeight, Color{0, 0, 0, 255}); // (the monitor is the whole picture)
             // The followed car's picture at the movie's CURRENTCAR_ICON, the course map at MAP_PANEL (❓ the rows'
             // two externals each are not drawn).
@@ -4976,8 +5012,12 @@ public:
             if (!icons.empty()) race_->draw_icons(ui, RaceHud::canvas(), icons);
             hud_->draw_strip(hud_->word("RaceMonitorToolTip1"));
         }
-        if (pit_open_ && pit_ && hud_ && !results_shown() && !race_->replaying()) hud_->draw_movie(*pit_movie_, *pit_);
+        if (pit_open_ && pit_ && hud_ && !results_shown() && !race_->replaying()) {
+            hud_->draw_movie(*pit_movie_, *pit_);
+            hud_2d_drawn = true;
+        }
         if (online_) {
+            hud_2d_drawn = true;
             const bool host = gt3r::net::online().is_host();
             if (online_left_) online_ui_.draw_left(ui, *online_, host);
             else if (results_shown()) online_ui_.draw_results_hint(ui, *online_, host);
@@ -4989,6 +5029,7 @@ public:
             }
         }
         if (paused_) {
+            hud_2d_drawn = true;
             if (online_) {
                 online_ui_.draw_pause(ui, gt3r::net::online().is_host(), pause_leaving_);
             } else if (pause_ && hud_) {
@@ -5004,10 +5045,14 @@ public:
             }
             if (free_photo_allowed()) draw_free_photo_hint(app, ui);
         } else {
-            if (song_shown_ > 0) draw_song(app, ui, false);
-            draw_hud_toast(ui);
+            if (song_shown_ > 0) draw_song(app, ui, false), hud_2d_drawn = true;
+            if (hud_toast_time_ > 0 || quick_restart_hold_ > 0.12) draw_hud_toast(ui), hud_2d_drawn = true;
         }
-        if (!paused_ && replay_paused_ && free_photo_allowed()) draw_free_photo_hint(app, ui); // (a replay held still)
+        if (!paused_ && replay_paused_ && free_photo_allowed()) draw_free_photo_hint(app, ui), hud_2d_drawn = true; // (a replay held still)
+#if GT3R_XR
+        if (gt3r::xr::Session* xr = app.xr(); xr && xr->stereo_submitted())
+            xr->set_skip_hud_layer(!hud_2d_drawn);
+#endif
         // Frame times: the work of this frame, and the time from the last frame to this one.
         const Uint64 now = SDL_GetTicksNS();
         const double work = double(now - t0 + step_ns_) / 1e6;
@@ -7271,7 +7316,7 @@ private:
     void draw_hud_toast(Ui& ui) {
         const bool restarting = quick_restart_hold_ > 0.12;
         if (hud_toast_time_ <= 0 && !restarting) return;
-        const std::string msg = restarting ? "Segure Select para reiniciar..." : hud_toast_;
+        const std::string msg = restarting ? "Segure L3+R3 para reiniciar..." : hud_toast_;
         const float alpha = restarting ? 1.0f : float(std::clamp(hud_toast_time_ / 0.25, 0.0, 1.0));
         const float tw = std::ceil(Ui::text_width(msg));
         const float pw = std::max(140.0f, tw + 28.0f), ph = restarting ? 24.0f : 20.0f;
@@ -7321,12 +7366,15 @@ private:
                 }
                 return true;
             }
+            // Consume clicks anywhere on the HUD panel surface so they do not bleed through to the pause menu behind it.
+            if (pause_hud_rect_.w > 0 && pause_hud_rect_.contains(a.x, a.y)) return true;
         }
         return false;
     }
 
     void draw_pause_hud_panel(App& app, Ui& ui) {
         pause_hud_buttons_.clear();
+        pause_hud_rect_ = {};
 #if GT3R_XR
         const bool has_vr = app.xr() != nullptr;
 #else
@@ -7337,6 +7385,7 @@ private:
         const float ph = has_vr ? 96.0f : 60.0f;
         const float px = std::floor((W - pw) * 0.5f);
         const float py = std::floor(Ui::kHeight - ph - 12.0f);
+        pause_hud_rect_ = {px, py, pw, ph};
 
         // Single translucent dark surface, 6px radius, 1px hairline border (ui-ux-guard).
         ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 224});
@@ -7428,6 +7477,7 @@ private:
     double hud_toast_time_ = 0;
     double quick_restart_hold_ = 0;
     std::vector<PauseHudButton> pause_hud_buttons_;
+    gt3r::UiRect pause_hud_rect_{};
     menu::Runtime* menus_ = nullptr;    // the race's menus run on these (from the menus that asked)
     OptionsTiles options_tiles_;        // the Options' Screen and Settings tiles there
     std::unique_ptr<menu::Runtime> own_menus_; // a scripted run's

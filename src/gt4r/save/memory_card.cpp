@@ -202,12 +202,22 @@ Result GameSave::update_header(GameState& s, u32 serial, bool money) {
     if (!stamp) stamp = 1;
     put32(h + 0x34, previous), put32(h + 0x3C, stamp);
     encode_header(h, s.garage_key);
+    // A truncated garage file can be loaded when missing slots fall back to entry metadata;
+    // expand it to the canonical size (filling any missing tail with unused-slot noise)
+    // before writing car records so slot offsets are always in bounds.
+    if (file->size() < kGarageFile) {
+        const size_t prev_size = file->size();
+        file->resize(kGarageFile, 0);
+        fill_new_garage(file->data() + prev_size, kGarageFile - prev_size, s.garage_key);
+    }
     // The header and the cars' records, each in its slot (the program writes a slot when the
     // car driven changes; here all at once).
     for (size_t i = 0; i < s.garage.size() && i < GameState::kGarageSize; ++i)
         if (s.garage[i].record) {
+            const size_t at = kHeader + i * kSlotSize;
             const Bytes slot = encode_slot(ByteSpan(s.garage[i].record->bytes.data(), CarRecord::kSize), s.garage_key, u32(i), clock_word());
-            std::memcpy(file->data() + kHeader + i * kSlotSize, slot.data(), kSlotSize);
+            if (slot.size() != kSlotSize || at + kSlotSize > file->size()) return Result::InvalidFile;
+            std::memcpy(file->data() + at, slot.data(), kSlotSize);
         }
     if (!write("garage", *file)) return Result::DeviceError;
     stamp_ = stamp;

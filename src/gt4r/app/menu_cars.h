@@ -71,6 +71,7 @@ private:
         std::future<std::unique_ptr<race::CarVisual>> loading; // being built on a worker
         std::unique_ptr<race::CarVisual> building;              // built, being sent to the GPU
         u64 asked = 0;                                          // when it was asked for (ns)
+        u64 last_used = 0;                                      // shown_ counter when last requested/drawn (LRU eviction)
         race::CarVisual::Shadow shadow;                         // the shadow's look last set
         bool shadow_set = false;
     };
@@ -101,6 +102,8 @@ private:
     };
     // `wing`: a fitted wing's WING label, "" none; `wheel`: a fitted wheel's WHEEL label, "" the car's own.
     Car* car(const std::string& code, int color, const std::string& wing, const std::string& wheel);
+    // Reap completed async car loads and evict least-recently-used showroom models beyond kMaxCachedCars.
+    void prune_cars();
     // The face's camera and lights by its model stream; false: it has none.
     bool stream_view(const menu::LiveWidget& face, menu::CarFaceSettings& s);
     SDL_GPUTexture* env_texture(menu::Project* project, const std::string& page, const std::string& path);

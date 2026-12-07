@@ -381,7 +381,10 @@ AnimatedModels::AnimatedModels(ByteSpan set, float color_scale, const gt3r::gtm1
                 int& at = to[size_t(prim.texture)];
                 if (at < 0) {
                     scene::Texture& t = built.model.textures[size_t(prim.texture)];
-                    const auto same = [&t](const scene::Texture& have) { return have.width == t.width && have.height == t.height && have.clamp_u == t.clamp_u && have.clamp_v == t.clamp_v && have.rgba == t.rgba; };
+                    const auto same = [&t](const scene::Texture& have) {
+                        return have.width == t.width && have.height == t.height && have.clamp_u == t.clamp_u && have.clamp_v == t.clamp_v && have.rgba == t.rgba &&
+                               have.ktx2 == t.ktx2;
+                    };
                     const auto it = std::find_if(textures_.textures.begin(), textures_.textures.end(), same);
                     at = int(it - textures_.textures.begin());
                     if (it == textures_.textures.end()) textures_.textures.push_back(std::move(t));

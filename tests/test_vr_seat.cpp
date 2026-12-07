@@ -58,6 +58,27 @@ TEST(vr_seat_in_car_rides_the_car) {
     CHECK(near(gt4r::race::vr_seat_place(flat, VrSeat::OnCar, car, false, o).transform_point({0, 0, 0}), flat.eye));
 }
 
+TEST(vr_seat_body_origin_ignores_donor_flat_eye) {
+    const CarState car = climbing_car();
+    ViewPose flat;
+    flat.eye = {5.0f, 1.05f, 2.0f}; // donor ISO internal camera (should be ignored when seat_origin is set)
+    VrSeatOptions o;
+    o.seat_origin = Vec3{5.0f, 0.12f, 2.0f}; // car body_matrix origin
+    o.seat = {-0.36f, 0.78f, 0.15f};         // LHD mod .glb seat converted to GT4 body frame (-x, y - down, -z)
+    const Vec3 want = *o.seat_origin + Vec3{car.right.x, car.right.y, car.right.z} * o.seat.x +
+                      Vec3{car.up.x, car.up.y, car.up.z} * o.seat.y -
+                      Vec3{car.forward.x, car.forward.y, car.forward.z} * o.seat.z;
+    const Mat4 m = gt4r::race::vr_seat_place(flat, VrSeat::InCar, car, false, o);
+    CHECK(near(m.transform_point({0, 0, 0}), want));
+    CHECK(near(dir(m, {0, 0, -1}), {car.forward.x, car.forward.y, car.forward.z}));
+    // With level_horizon, the head stays pinned inside the pitched cockpit while the horizon levels out.
+    o.level_horizon = true;
+    const Mat4 l = gt4r::race::vr_seat_place(flat, VrSeat::InCar, car, false, o);
+    CHECK(near(l.transform_point({0, 0, 0}), want));
+    CHECK(near(dir(l, {0, 1, 0}), {0, 1, 0}));
+    CHECK(near(dir(l, {0, 0, -1}), {1, 0, 0}));
+}
+
 TEST(vr_seat_chase_is_level) {
     // A chase view looking down 8 degrees along -z, turned 30 degrees to the left.
     const float yaw = 30 * 3.14159265f / 180, pitch = -8 * 3.14159265f / 180;

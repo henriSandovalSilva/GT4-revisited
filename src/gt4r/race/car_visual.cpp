@@ -223,7 +223,7 @@ void reshape_tire(scene::Model& tire, float width, float rim_radius, float tire_
 void share_textures(scene::Model& m) {
     const auto same = [](const scene::Texture& a, const scene::Texture& b) {
         return a.width == b.width && a.height == b.height && a.clamp_u == b.clamp_u && a.clamp_v == b.clamp_v && a.no_mips == b.no_mips && a.nearest == b.nearest &&
-               a.livery_cover == b.livery_cover && a.rgba == b.rgba;
+               a.livery_cover == b.livery_cover && a.rgba == b.rgba && a.ktx2 == b.ktx2;
     };
     std::vector<int> to(m.textures.size(), -1);
     std::vector<scene::Texture> kept;
@@ -579,6 +579,15 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
     std::optional<scene::Model> own;
     if (mod && mod->glb) try {
             own = own_body(*mod, spec, name);
+            // Convert glTF/AC [cockpit] seat (DRIVEREYES in car-origin +Z-forward coords) with the exact
+            // same transform applied to the .glb vertices: 180 deg Y turn (gltf.cpp: -x, +y, -z) and
+            // vertical shift down into GT4's body_matrix frame (own_body: y -= ride_height + lower).
+            if (mod->cockpit_seat) {
+                const float down = 0.5f * (spec.ride_height[0] + spec.ride_height[1]) + mod->lower;
+                const auto& s = *mod->cockpit_seat;
+                mod_cockpit_.seat = std::array<float, 3>{-s[0], s[1] - down, -s[2]};
+                mod_cockpit_.seat_in_body_frame = true;
+            }
             moving_.reset(); // (the model's moving parts are its body's)
             far_wheel_face_ = false; // (a .glb body's lod2 has no baked wheel cards; always draw the wheels)
             // Extract separate steering_wheel (rotates around pivot) and interior/cockpit (drawn only up close/in-car).
@@ -609,6 +618,12 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                 interior_m.textures = own->textures;
                 interior_m.compute_bounds();
                 to_gpu(glb_interior_, std::move(interior_m));
+                mod_cockpit_.has_interior = true;
+            }
+            // Custom .glb cars with a defined [cockpit] seat or steering wheel (e.g. open-wheel F1 cars
+            // or single-mesh interiors without a separate COCKPIT_HR node) should render their own .glb
+            // body around the VR view instead of hiding it under the generic procedural GT cockpit.
+            if (!wheel_m.meshes.empty() || mod->cockpit_seat.has_value()) {
                 mod_cockpit_.has_interior = true;
             }
         } catch (const std::exception& e) {

@@ -2,6 +2,7 @@
 
 #include "gt4r/formats/course/runway_gtrw.h"
 
+#include "base/file.h"
 #include "base/log.h"
 #include "formats/json.h"
 #include "formats/ktx2.h"
@@ -582,6 +583,63 @@ void extract_mesh_polyline(const Glb& g, int mesh_idx, const Mat4& world, std::v
             for (size_t i = 0; i < pos_acc.count; ++i) push_vert(i);
         }
     }
+}
+
+// Parses an external ai_line.csv (`x,y,z[,left_w[,right_w[,speed_mps]]]`) into world-space samples
+// so tracks with sparse AC_TIME_* gates (< 16 CP_*) can synthesize dense lap checkpoints.
+std::vector<AiSample> parse_ai_csv_samples(std::string_view csv) {
+    if (csv.size() >= 3 && u8(csv[0]) == 0xEF && u8(csv[1]) == 0xBB && u8(csv[2]) == 0xBF) csv.remove_prefix(3);
+    auto trim_sv = [](std::string_view s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+        return s;
+    };
+    auto parse_f = [&](std::string_view tok, float& out) -> bool {
+        const std::string t(trim_sv(tok));
+        if (t.empty()) return false;
+        char* end = nullptr;
+        const double v = std::strtod(t.c_str(), &end);
+        if (!end || *end != '\0' || !std::isfinite(v)) return false;
+        out = float(v);
+        return true;
+    };
+    std::vector<AiSample> samples;
+    bool first_data = true;
+    size_t pos = 0;
+    while (pos < csv.size()) {
+        size_t end = csv.find('\n', pos);
+        if (end == std::string_view::npos) end = csv.size();
+        const std::string_view line = trim_sv(csv.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (first_data) {
+            first_data = false;
+            if (std::isalpha(static_cast<unsigned char>(line[0]))) continue;
+        }
+        float vals[6] = {0.0f, 0.0f, 0.0f, 3.5f, 3.5f, 0.0f};
+        int col = 0;
+        bool ok = true;
+        size_t cpos = 0;
+        while (cpos <= line.size() && col < 6) {
+            size_t comma = line.find(',', cpos);
+            if (comma == std::string_view::npos) comma = line.size();
+            const std::string_view tok = trim_sv(line.substr(cpos, comma - cpos));
+            if (!tok.empty()) {
+                if (!parse_f(tok, vals[col])) {
+                    ok = false;
+                    break;
+                }
+            } else if (col < 3) {
+                ok = false;
+                break;
+            }
+            ++col;
+            if (comma == line.size()) break;
+            cpos = comma + 1;
+        }
+        if (ok && col >= 3) samples.push_back({vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]});
+    }
+    return samples;
 }
 
 } // namespace
@@ -1389,8 +1447,148 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         return out.road.height_at(x, z, fallback_y + 10.0f, y) || out.road.height_at(x, z, 1e30f, y) ? y : fallback_y;
     };
 
-    // Sort and orient checkpoints (CP_0..N). GT4 requires up x (right - left) to point along the course.
+    // Sort checkpoints (CP_0..N) and grid places (START_0..5) before optional dense CP synthesis.
     std::sort(cp_markers.begin(), cp_markers.end(), [](const CpMarker& a, const CpMarker& b) { return a.index < b.index; });
+    std::sort(grid_markers.begin(), grid_markers.end(), [](const GridMarker& a, const GridMarker& b) { return a.index < b.index; });
+
+    // Sparse checkpoints (< 16 CP_*, e.g. Assetto Corsa tracks that only export 3 AC_TIME_* sector gates)
+    // collapse the lap into chords, breaking course_distance, lap/sector counting, and AI monotonicity.
+    // When an AI driving line is available (embedded AI_LINE* or external ai_line.csv), synthesize dense
+    // checkpoints every ~65 m around 100% of the loop, anchored to CP_0 / START_0.
+    constexpr size_t kMinDenseCheckpoints = 16;
+    if (cp_markers.size() < kMinDenseCheckpoints) {
+        std::vector<AiSample> raw_ai;
+        if (ai_mesh_samples.size() >= 4) {
+            raw_ai = ai_mesh_samples;
+        } else if (ai_markers.size() >= 4) {
+            std::sort(ai_markers.begin(), ai_markers.end(), [](const AiMarker& a, const AiMarker& b) { return a.index < b.index; });
+            raw_ai.reserve(ai_markers.size());
+            for (const AiMarker& m : ai_markers) raw_ai.push_back(m.sample);
+        } else if (!def.ai_line_path.empty()) {
+            if (const std::optional<Bytes> raw = gt3r::read_host_file(def.ai_line_path); raw && !AiData::looks_like(*raw)) {
+                raw_ai = parse_ai_csv_samples(std::string_view(reinterpret_cast<const char*>(raw->data()), raw->size()));
+            }
+        }
+
+        std::vector<AiSample> spline;
+        spline.reserve(raw_ai.size());
+        for (const AiSample& s : raw_ai) {
+            if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z)) continue;
+            AiSample clean = s;
+            clean.left_w = std::isfinite(s.left_w) ? std::clamp(s.left_w, 0.0f, 30.0f) : 3.5f;
+            clean.right_w = std::isfinite(s.right_w) ? std::clamp(s.right_w, 0.0f, 30.0f) : 3.5f;
+            if (!spline.empty()) {
+                const float dx = clean.x - spline.back().x, dz = clean.z - spline.back().z;
+                if (dx * dx + dz * dz < 0.25f * 0.25f) continue;
+            }
+            spline.push_back(clean);
+        }
+        while (spline.size() >= 2) {
+            const float dx = spline.front().x - spline.back().x, dz = spline.front().z - spline.back().z;
+            if (dx * dx + dz * dz < 0.5f * 0.5f) spline.pop_back();
+            else break;
+        }
+
+        if (spline.size() >= 4) {
+            auto nearest_xz = [&](const Vec3& p) -> size_t {
+                size_t best = 0;
+                float best_d2 = 1e30f;
+                for (size_t i = 0; i < spline.size(); ++i) {
+                    const float dx = spline[i].x - p.x, dz = spline[i].z - p.z;
+                    const float d2 = dx * dx + dz * dz;
+                    if (d2 < best_d2) best_d2 = d2, best = i;
+                }
+                return best;
+            };
+
+            // Anchor index 0 to the real start/finish gate CP_0 (or START_0) and align forward direction.
+            if (!cp_markers.empty()) {
+                const size_t i0 = nearest_xz(cp_markers[0].middle);
+                if (i0 > 0) std::rotate(spline.begin(), spline.begin() + std::ptrdiff_t(i0), spline.end());
+                bool reverse = false;
+                bool oriented = false;
+                if (cp_markers.size() >= 3) {
+                    const size_t i1 = nearest_xz(cp_markers[1].middle);
+                    const size_t i2 = nearest_xz(cp_markers[2].middle);
+                    if (i1 > 0 && i2 > 0 && i1 != i2) {
+                        reverse = (i1 > i2);
+                        oriented = true;
+                    }
+                }
+                if (!oriented && !grid_markers.empty()) {
+                    const float fx = std::sin(grid_markers[0].heading), fz = std::cos(grid_markers[0].heading);
+                    const float dx = spline[1].x - spline[0].x, dz = spline[1].z - spline[0].z;
+                    if (dx * fx + dz * fz < 0.0f) reverse = true;
+                }
+                if (reverse) {
+                    std::reverse(spline.begin() + 1, spline.end());
+                    for (AiSample& s : spline) std::swap(s.left_w, s.right_w);
+                }
+            } else if (!grid_markers.empty()) {
+                const size_t i0 = nearest_xz(grid_markers[0].pos);
+                if (i0 > 0) std::rotate(spline.begin(), spline.begin() + std::ptrdiff_t(i0), spline.end());
+                const float fx = std::sin(grid_markers[0].heading), fz = std::cos(grid_markers[0].heading);
+                const float dx = spline[1].x - spline[0].x, dz = spline[1].z - spline[0].z;
+                if (dx * fx + dz * fz < 0.0f) {
+                    std::reverse(spline.begin() + 1, spline.end());
+                    for (AiSample& s : spline) std::swap(s.left_w, s.right_w);
+                }
+            }
+
+            const size_t n = spline.size();
+            std::vector<float> cum(n + 1, 0.0f);
+            for (size_t i = 0; i < n; ++i) {
+                const AiSample& a = spline[i];
+                const AiSample& b = spline[(i + 1) % n];
+                const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                cum[i + 1] = cum[i] + std::sqrt(dx * dx + dy * dy + dz * dz);
+            }
+            const float total_len = cum[n];
+            if (total_len >= 50.0f) {
+                constexpr float kTargetSpacingM = 65.0f;
+                const size_t desired = size_t(std::lround(total_len / kTargetSpacingM));
+                const size_t count = std::min(n, std::clamp<size_t>(desired, kMinDenseCheckpoints, 256));
+                const float step = total_len / float(count);
+                const size_t orig_cp_count = cp_markers.size();
+                std::vector<CpMarker> synth;
+                synth.reserve(count);
+                size_t idx = 0;
+                for (size_t ci = 0; ci < count; ++ci) {
+                    const float target_d = float(ci) * step;
+                    while (idx + 1 < n && cum[idx + 1] < target_d) ++idx;
+                    const AiSample& cur = spline[idx];
+                    const AiSample& nxt = spline[(idx + 1) % n];
+                    const float seg_len = cum[idx + 1] - cum[idx];
+                    const float t = seg_len > 1e-4f ? std::clamp((target_d - cum[idx]) / seg_len, 0.0f, 1.0f) : 0.0f;
+                    const Vec3 mid{cur.x + (nxt.x - cur.x) * t, cur.y + (nxt.y - cur.y) * t, cur.z + (nxt.z - cur.z) * t};
+                    const AiSample& prev = spline[(idx + n - 1) % n];
+                    float fx = nxt.x - prev.x, fz = nxt.z - prev.z;
+                    float fl = std::hypot(fx, fz);
+                    if (fl < 1e-4f) {
+                        fx = nxt.x - cur.x, fz = nxt.z - cur.z;
+                        fl = std::hypot(fx, fz);
+                    }
+                    if (fl > 1e-4f) fx /= fl, fz /= fl;
+                    else fx = 0.0f, fz = 1.0f;
+                    const float rx = -fz, rz = fx;
+                    const float half_w = std::max(25.0f, std::max(cur.left_w, cur.right_w) + 8.0f);
+                    CpMarker cp;
+                    cp.index = int(ci);
+                    cp.middle = mid;
+                    cp.right_axis = {rx, 0.0f, rz};
+                    cp.half_width = half_w;
+                    cp.left = {mid.x - rx * half_w, mid.y, mid.z - rz * half_w};
+                    cp.right = {mid.x + rx * half_w, mid.y, mid.z + rz * half_w};
+                    cp.has_ends = true;
+                    synth.push_back(cp);
+                }
+                cp_markers = std::move(synth);
+                LOG_INFO("glTF course %s: synthesized %zu checkpoints (~%.0f m spacing, %.0f m lap) from AI line (GLB had %zu)",
+                         name.c_str(), cp_markers.size(), double(step), double(total_len), orig_cp_count);
+            }
+        }
+    }
+
     if (cp_markers.size() < 3)
         throw FormatError("glTF course '" + name + "' needs at least 3 checkpoints (CP_0, CP_1, CP_2, ...)");
 
@@ -1433,8 +1631,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         out.ai_data = AiData::from_samples(samples, &out.road);
     }
 
-    // Sort start grid places (START_0..5), or synthesize 6 slots along CP_0 -> CP_1 if omitted.
-    std::sort(grid_markers.begin(), grid_markers.end(), [](const GridMarker& a, const GridMarker& b) { return a.index < b.index; });
+    // Start grid places (START_0..5, sorted above), or synthesize 6 slots along CP_0 -> CP_1 if omitted.
     if (!grid_markers.empty()) {
         for (const GridMarker& gm : grid_markers) {
             Vec3 p = gm.pos;
