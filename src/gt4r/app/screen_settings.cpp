@@ -1050,7 +1050,9 @@ private:
     void reorder(App& app, const std::vector<settings::ModPlace>& all, size_t at, int direction) {
         const bool pt = ui_pt(app.config());
         for (const settings::ModPlace& p : settings::move_mod(all, at, direction)) {
-            const std::string path = app.mods_dir() + "/" + p.id + "/mod.ini";
+            const gt3r::ModInfo* m = find(app, p.id);
+            const std::string root = (m && !m->root.empty()) ? m->root : (app.mods_dir() + "/" + p.id);
+            const std::string path = root + "/mod.ini";
             const std::optional<Bytes> was = gt3r::read_host_file(path);
             const std::string text = settings::with_priority(was ? std::string_view(reinterpret_cast<const char*>(was->data()), was->size()) : std::string_view(), p.priority);
             if (!gt3r::write_host_file(path, gt3r::ByteSpan(reinterpret_cast<const u8*>(text.data()), text.size())))
@@ -1066,12 +1068,38 @@ private:
         const bool pt = ui_pt(app.config());
         const gt3r::ModInfo* m = find(app, id);
         if (!m) return;
+        const std::string root = m->root;
         question_.ask(std::string(tr(pt, "Remover ", "Remove ")) + m->name + "?",
-                      {tr(pt, "A pasta e todo o conteúdo serão apagados:", "Its folder and contents will be deleted:"), Ui::elide(m->root, 340)},
-                      tr(pt, "Remover", "Remove"), tr(pt, "Manter", "Keep"), [this, a, id, pt] {
+                      {tr(pt, "A pasta e todo o conteúdo serão apagados:", "Its folder and contents will be deleted:"), Ui::elide(root, 340)},
+                      tr(pt, "Remover", "Remove"), tr(pt, "Manter", "Keep"), [this, a, id, root, pt] {
                           std::string error;
                           a->course_ahead().forget(); // (it may be reading the mod's files)
-                          if (gt3r::remove_mod_folder(a->mods_dir(), id, &error))
+                          std::string trimmed = root;
+                          while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) trimmed.pop_back();
+                          std::string parent_dir = a->mods_dir();
+                          std::string folder_name = id;
+                          if (!trimmed.empty()) {
+                              if (const size_t slash = trimmed.find_last_of("/\\"); slash != std::string::npos && slash + 1 < trimmed.size()) {
+                                  parent_dir = trimmed.substr(0, slash);
+                                  folder_name = trimmed.substr(slash + 1);
+                              }
+                          }
+                          const std::string target_str = trimmed.empty() ? (parent_dir + "/" + folder_name) : trimmed;
+                          const fs::path target_path(std::u8string(reinterpret_cast<const char8_t*>(target_str.data()), target_str.size()));
+                          std::error_code ec;
+                          const fs::file_status before = fs::symlink_status(target_path, ec);
+                          const bool existed = fs::exists(before);
+                          bool removed = false;
+                          if (!existed) {
+                              error = std::string(tr(pt, "Pasta do mod não encontrada: ", "Mod folder not found: ")) + target_str;
+                          } else if (gt3r::remove_mod_folder(parent_dir, folder_name, &error)) {
+                              ec.clear();
+                              const fs::file_status after = fs::symlink_status(target_path, ec);
+                              removed = after.type() == fs::file_type::not_found;
+                              if (!removed)
+                                  error = std::string(tr(pt, "Não foi possível remover: ", "Could not remove: ")) + target_str;
+                          }
+                          if (removed)
                               say(detail::is_race_active(a)
                                       ? tr(pt, "Removido (vale ao sair da corrida).", "Removed (applies after leaving the race).")
                                       : tr(pt, "Removido.", "Removed."));

@@ -209,6 +209,119 @@ class TestBakeAoColab(unittest.TestCase):
         doc, _ = glb_to_astc.parse_glb(baked_bytes)
         self.assertNotIn("COLOR_0", doc["meshes"][2]["primitives"][0]["attributes"])
 
+    def test_instanced_meshes_and_vec4_vertex_alpha_preserved(self) -> None:
+        bin_buf = bytearray()
+        buffer_views: list[dict] = []
+        accessors: list[dict] = []
+
+        def add_bv_acc(arr: np.ndarray, ctype: int, atype: str, target: int) -> int:
+            pad = (-len(bin_buf)) % 4
+            if pad:
+                bin_buf.extend(b"\x00" * pad)
+            off = len(bin_buf)
+            raw = np.ascontiguousarray(arr).tobytes()
+            bin_buf.extend(raw)
+            bv_idx = len(buffer_views)
+            buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw), "target": target})
+            acc_idx = len(accessors)
+            accessors.append(
+                {
+                    "bufferView": bv_idx,
+                    "componentType": ctype,
+                    "count": int(arr.shape[0]),
+                    "type": atype,
+                }
+            )
+            return acc_idx
+
+        # Shared instanced quad (centered at origin) with existing VEC4 COLOR_0 alpha = 0.42.
+        q_pos, q_nrm, q_idx = _make_quad(-1.5, 1.5, -1.5, 1.5, 0.0, 1.0)
+        q_col = np.array(
+            [
+                [1.0, 0.8, 0.6, 0.42],
+                [1.0, 0.8, 0.6, 0.42],
+                [1.0, 0.8, 0.6, 0.42],
+                [1.0, 0.8, 0.6, 0.42],
+            ],
+            dtype=np.float32,
+        )
+        # Bridge roof over x in [-8, 8], z in [-8, 8] at y = 2.5.
+        br_pos, br_nrm, br_idx = _make_quad(-8.0, 8.0, -8.0, 8.0, 2.5, -1.0)
+
+        meshes = [
+            {
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": add_bv_acc(q_pos, 5126, "VEC3", 34962),
+                            "NORMAL": add_bv_acc(q_nrm, 5126, "VEC3", 34962),
+                            "COLOR_0": add_bv_acc(q_col, 5126, "VEC4", 34962),
+                        },
+                        "indices": add_bv_acc(q_idx, 5123, "SCALAR", 34963),
+                        "material": 0,
+                    }
+                ]
+            },
+            {
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": add_bv_acc(br_pos, 5126, "VEC3", 34962),
+                            "NORMAL": add_bv_acc(br_nrm, 5126, "VEC3", 34962),
+                        },
+                        "indices": add_bv_acc(br_idx, 5123, "SCALAR", 34963),
+                        "material": 0,
+                    }
+                ]
+            },
+        ]
+
+        doc = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2]}],
+            "nodes": [
+                {"name": "PROP_UNDER_BRIDGE", "mesh": 0, "translation": [0.0, 0.0, 0.0]},
+                {"name": "PROP_OPEN_SKY", "mesh": 0, "translation": [24.0, 0.0, 0.0]},
+                {"name": "BRIDGE_ROOF", "mesh": 1},
+            ],
+            "meshes": meshes,
+            "materials": [{"name": "opaque", "alphaMode": "OPAQUE"}],
+            "bufferViews": buffer_views,
+            "accessors": accessors,
+            "buffers": [{"byteLength": len(bin_buf)}],
+        }
+        raw_glb = glb_to_astc.build_glb(doc, bytes(bin_buf))
+
+        cfg = bake_ao_colab.BakeConfig(num_samples=32, max_distance=30.0, backend="numpy")
+        baked_bytes, stats = bake_ao_colab.bake_glb_bytes(raw_glb, config=cfg)
+
+        self.assertEqual(stats.baked_visual_primitives, 3)
+        out_doc, out_bin = glb_to_astc.parse_glb(baked_bytes)
+
+        m_under = out_doc["nodes"][0]["mesh"]
+        m_open = out_doc["nodes"][1]["mesh"]
+        self.assertNotEqual(m_under, m_open, "Instanced nodes must have separate mesh entries after bake")
+
+        acc_under = out_doc["meshes"][m_under]["primitives"][0]["attributes"]["COLOR_0"]
+        acc_open = out_doc["meshes"][m_open]["primitives"][0]["attributes"]["COLOR_0"]
+        self.assertEqual(out_doc["accessors"][acc_under]["type"], "VEC4")
+        self.assertEqual(out_doc["accessors"][acc_open]["type"], "VEC4")
+
+        col_under = bake_ao_colab._read_accessor(out_doc, out_bin, acc_under)
+        col_open = bake_ao_colab._read_accessor(out_doc, out_bin, acc_open)
+
+        # Vertex alpha must be preserved verbatim (0.42) on both instances.
+        np.testing.assert_allclose(col_under[:, 3], 0.42, atol=1e-5)
+        np.testing.assert_allclose(col_open[:, 3], 0.42, atol=1e-5)
+
+        # Open-sky instance must stay bright (not double-multiplied by under-bridge AO!).
+        self.assertLess(float(col_under[:, 0].mean()), 0.55)
+        self.assertGreater(float(col_open[:, 0].mean()), 0.90)
+        # Existing RGB tint (R=1.0, G=0.8, B=0.6) ratios must be preserved.
+        np.testing.assert_allclose(col_open[:, 1] / col_open[:, 0], 0.8, atol=1e-4)
+        np.testing.assert_allclose(col_open[:, 2] / col_open[:, 0], 0.6, atol=1e-4)
+
 
 class TestBakeIblProbes(unittest.TestCase):
     def test_ktx2_cubemap_128x128_6faces_7mips_contract(self) -> None:

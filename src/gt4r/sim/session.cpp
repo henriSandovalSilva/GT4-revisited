@@ -427,6 +427,14 @@ void Session::load_moment(size_t i, const ex::Car& c, const sim::Extra& x) {
     cars_[i] = c, gx_[i] = x;
     start_counters_[i] = 0;
     extra_[i].has_v = false;
+    if (i < bodies_.size()) {
+        bodies_[i].have_points = 0;
+        for (collide::Point& q : bodies_[i].p) q.flags = 0;
+        for (size_t j = 0; j < bodies_.size(); ++j)
+            if (j != i)
+                for (collide::Point& q : bodies_[j].p)
+                    if ((q.flags & 2) && q.other == int(i)) q.flags &= ~2u;
+    }
     publish(i);
     states_[i].lap = 0;
     gx_[i].near.course_rate = x.near.course_rate;
@@ -848,10 +856,11 @@ void Session::step_once(std::span<const race::CarInput> inputs, const Decider& d
             rules::moods(c, g, mood_tables_, l, tables_.bumps.soft, 0);  // phase 3 (0x35CA60; ❓ no pass-by states: no rival)
             rules::start_hold(c, countdown, start_counters_[i]);          // (0x34C210 and the car's own counter)
             { // phase 4 (0x357700; the pit stop's counter 0x35C0B8 not when the caller keeps it: set_pit_hold)
+                const bool caller_pit = i < pit_by_caller_.size() && pit_by_caller_[i];
                 const u16 hold = c.hold;
-                if (i < pit_by_caller_.size() && pit_by_caller_[i]) c.hold = 0;
+                if (caller_pit) c.hold = 0;
                 rules::prep(c, g, l, tables_, grip);
-                c.hold = hold;
+                if (caller_pit) c.hold = hold;
             }
         } else { // phases 1 and 4 (0x3B2480: Gran Turismo 4's 0x343ED0; 0x3BF608: Prologue's)
             rules::save_previous(c, prologue_cars_[i].layout);

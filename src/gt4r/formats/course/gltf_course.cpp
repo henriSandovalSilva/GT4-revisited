@@ -77,6 +77,10 @@ int parse_trailing_index(std::string_view name, std::string_view prefix) {
     return any ? val : 0;
 }
 
+bool is_finite(const Vec3& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+
 u32 rgba8(float r, float g, float b, float a) {
     auto c = [](float v) { return u32(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
     return c(r) | (c(g) << 8) | (c(b) << 16) | (c(a) << 24);
@@ -138,6 +142,7 @@ struct Glb {
         bool normalized = false;
 
         float get(size_t i, size_t c) const {
+            if (!base || i >= count || c >= comps) return 0.0f;
             const u8* p = base + i * stride;
             switch (ctype) {
             case 5126: { float f; std::memcpy(&f, p + c * 4, 4); return f; }
@@ -170,6 +175,7 @@ struct Glb {
     }
 
     Accessor accessor(int a) const {
+        if (a < 0) throw FormatError("glTF course: missing accessor");
         const Value& ac = doc["accessors"][size_t(a)];
         if (!ac.is_object()) throw FormatError("glTF course: missing accessor");
         if (ac.has("sparse")) throw FormatError("glTF course: sparse accessors are not supported");
@@ -353,13 +359,14 @@ void append_wall_chains(const std::vector<std::array<Vec3, 3>>& tris, std::vecto
     std::vector<Edge> edges;
     for (const auto& tri : tris) {
         const Vec3 &p0 = tri[0], &p1 = tri[1], &p2 = tri[2];
+        if (!is_finite(p0) || !is_finite(p1) || !is_finite(p2)) continue;
         const float ux = p1.x - p0.x, uy = p1.y - p0.y, uz = p1.z - p0.z;
         const float vx = p2.x - p0.x, vy = p2.y - p0.y, vz = p2.z - p0.z;
         const float nx = uy * vz - uz * vy;
         const float ny = uz * vx - ux * vz;
         const float nz = ux * vy - uy * vx;
         const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (len < 1e-6f) continue;
+        if (!std::isfinite(len) || len < 1e-6f) continue;
         // Skip near-horizontal cap triangles; keep wall faces.
         if (std::fabs(ny / len) > 0.7f) continue;
 
@@ -459,41 +466,80 @@ void index_walls_per_triangle(Runway& r) {
     for (const auto& [a, b] : segs) {
         if (a > 32767 || (r.wall_vertices[a].tag & (2u << 16)) != 0) continue;
         const Vec3 &pa = r.wall_vertices[a].pos, &pb = r.wall_vertices[b].pos;
+        if (!is_finite(pa) || !is_finite(pb)) continue;
         boxes.push_back({s16(a), std::min(pa.x, pb.x), std::min(pa.z, pb.z), std::max(pa.x, pb.x), std::max(pa.z, pb.z)});
     }
     if (boxes.empty()) return;
 
-    // Spatial hash grid for fast lookup while indexing
-    constexpr float kCell = 25.0f;
-    const float margin = 25.0f;
+    // Spatial hash grid for fast lookup while indexing.
+    // Clamp wall insertion to the road's expanded bounds and divert extreme-span segments to
+    // `large_boxes` so stray coordinates cannot blow up grid memory.
+    constexpr double kCell = 25.0;
+    constexpr float kMargin = 25.0f;
+    constexpr s64 kMaxCellsPerEntry = 1024;
+    const float road_x0 = r.min.x - kMargin, road_x1 = r.max.x + kMargin;
+    const float road_z0 = r.min.z - kMargin, road_z1 = r.max.z + kMargin;
+    auto to_cell = [&](double v) -> s64 {
+        const double c = std::floor(v / kCell);
+        if (!std::isfinite(c)) return 0;
+        return s64(std::clamp(c, -1e9, 1e9));
+    };
+
     std::map<std::pair<int, int>, std::vector<size_t>> grid;
+    std::vector<size_t> large_boxes;
     for (size_t i = 0; i < boxes.size(); ++i) {
-        const int gx0 = int(std::floor((boxes[i].x0 - margin) / kCell));
-        const int gx1 = int(std::floor((boxes[i].x1 + margin) / kCell));
-        const int gz0 = int(std::floor((boxes[i].z0 - margin) / kCell));
-        const int gz1 = int(std::floor((boxes[i].z1 + margin) / kCell));
-        for (int gz = gz0; gz <= gz1; ++gz)
-            for (int gx = gx0; gx <= gx1; ++gx) grid[{gx, gz}].push_back(i);
+        const SegBox& sb = boxes[i];
+        if (sb.x1 < road_x0 || sb.x0 > road_x1 || sb.z1 < road_z0 || sb.z0 > road_z1) continue;
+        const s64 gx0 = to_cell(std::max(sb.x0, road_x0));
+        const s64 gx1 = to_cell(std::min(sb.x1, road_x1));
+        const s64 gz0 = to_cell(std::max(sb.z0, road_z0));
+        const s64 gz1 = to_cell(std::min(sb.z1, road_z1));
+        const s64 nx = gx1 - gx0 + 1, nz = gz1 - gz0 + 1;
+        if (nx <= 0 || nz <= 0 || nx > kMaxCellsPerEntry || nz > kMaxCellsPerEntry || nx * nz > kMaxCellsPerEntry) {
+            large_boxes.push_back(i);
+            continue;
+        }
+        for (s64 gz = gz0; gz <= gz1; ++gz)
+            for (s64 gx = gx0; gx <= gx1; ++gx) grid[{int(gx), int(gz)}].push_back(i);
     }
 
     std::vector<s16> hits;
+    std::vector<u32> seen(boxes.size(), 0);
+    u32 stamp = 0;
     for (Runway::Triangle& t : r.triangles) {
         const Vec3 &a = r.vertices[t.v[0]].pos, &b = r.vertices[t.v[1]].pos, &c = r.vertices[t.v[2]].pos;
-        const float tx0 = std::min({a.x, b.x, c.x}) - margin, tx1 = std::max({a.x, b.x, c.x}) + margin;
-        const float tz0 = std::min({a.z, b.z, c.z}) - margin, tz1 = std::max({a.z, b.z, c.z}) + margin;
-        const int cx = int(std::floor(((tx0 + tx1) * 0.5f) / kCell));
-        const int cz = int(std::floor(((tz0 + tz1) * 0.5f) / kCell));
-        const auto it = grid.find({cx, cz});
-        if (it == grid.end()) {
-            t.flags = 0;
-            continue;
-        }
+        const float tx0 = std::min({a.x, b.x, c.x}) - kMargin, tx1 = std::max({a.x, b.x, c.x}) + kMargin;
+        const float tz0 = std::min({a.z, b.z, c.z}) - kMargin, tz1 = std::max({a.z, b.z, c.z}) + kMargin;
         hits.clear();
-        for (size_t bi : it->second) {
+        if (++stamp == 0) {
+            std::fill(seen.begin(), seen.end(), 0);
+            stamp = 1;
+        }
+        auto try_box = [&](size_t bi) {
+            if (hits.size() >= 255 || seen[bi] == stamp) return;
+            seen[bi] = stamp;
             const SegBox& sb = boxes[bi];
-            if (sb.x1 < tx0 || sb.x0 > tx1 || sb.z1 < tz0 || sb.z0 > tz1) continue;
+            if (sb.x1 < tx0 || sb.x0 > tx1 || sb.z1 < tz0 || sb.z0 > tz1) return;
             hits.push_back(sb.idx);
-            if (hits.size() == 255) break;
+        };
+        for (size_t bi : large_boxes) try_box(bi);
+        const s64 qx0 = to_cell(tx0), qx1 = to_cell(tx1);
+        const s64 qz0 = to_cell(tz0), qz1 = to_cell(tz1);
+        const s64 qnx = qx1 - qx0 + 1, qnz = qz1 - qz0 + 1;
+        if (qnx > 0 && qnz > 0 && qnx <= kMaxCellsPerEntry && qnz <= kMaxCellsPerEntry && qnx * qnz <= kMaxCellsPerEntry) {
+            for (s64 gz = qz0; gz <= qz1 && hits.size() < 255; ++gz) {
+                for (s64 gx = qx0; gx <= qx1 && hits.size() < 255; ++gx) {
+                    const auto it = grid.find({int(gx), int(gz)});
+                    if (it == grid.end()) continue;
+                    for (size_t bi : it->second) {
+                        try_box(bi);
+                        if (hits.size() >= 255) break;
+                    }
+                }
+            }
+        } else {
+            // Very large triangle AABB: scan wall segments directly instead of iterating thousands of grid cells.
+            for (size_t bi = 0; bi < boxes.size() && hits.size() < 255; ++bi) try_box(bi);
         }
         if (hits.empty() || r.wall_indices.size() + hits.size() > 0xFFFFFFu) {
             t.flags = 0;
@@ -763,6 +809,14 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             const ByteSpan img_bytes = g.view(ji["bufferView"].integer());
             if (mime == "image/ktx2" || gt3r::is_ktx2(img_bytes)) {
                 gt3r::Ktx2Image ktx = gt3r::parse_ktx2(img_bytes, kMaxCourseTextureDim);
+                if (ktx.face_count != 1) {
+                    if (!allow_fallback_skip) {
+                        warn = "Course " + name + ": texture " + std::to_string(gltf_tex) +
+                               " uses non-2D KTX2 (faceCount=" + std::to_string(static_cast<unsigned>(ktx.face_count)) +
+                               "); skipping";
+                    }
+                    return std::nullopt;
+                }
                 if (!gt3r::texture_pack::supports_ktx2_format(ktx.format)) {
                     if (!allow_fallback_skip) {
                         warn = "Course " + name + ": texture " + std::to_string(gltf_tex) +
@@ -1243,9 +1297,13 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         if (!blended_mesh.primitives.empty()) blended_scenery_meshes.push_back(std::move(blended_mesh));
     };
 
-    // Walk scene hierarchy
-    std::function<void(int, const Mat4&)> walk = [&](int idx, const Mat4& parent) {
+    // Walk scene hierarchy (guard against cyclic graphs and extreme nesting).
+    constexpr int kMaxNodeDepth = 128;
+    std::vector<u8> visited(j_nodes.size(), 0);
+    std::function<void(int, const Mat4&, int)> walk = [&](int idx, const Mat4& parent, int depth) {
         if (idx < 0 || size_t(idx) >= j_nodes.size()) return;
+        if (depth >= kMaxNodeDepth || visited[size_t(idx)]) return;
+        visited[size_t(idx)] = 1;
         const Value& node = j_nodes[size_t(idx)];
         const Mat4 world = parent * node_matrix(node);
         const std::string node_name = node["name"].string();
@@ -1259,11 +1317,12 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 extract_mesh_triangles(g, mesh_idx, world, tris);
                 for (const auto& tri : tris) {
                     const Vec3 &a = tri[0], &b = tri[1], &c = tri[2];
+                    if (!is_finite(a) || !is_finite(b) || !is_finite(c)) continue;
                     const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
                     const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
                     const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
                     const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (nl < 1e-6f || std::fabs(ny / nl) < 0.05f) continue; // skip degenerate or vertical skirts
+                    if (!std::isfinite(nl) || nl < 1e-6f || std::fabs(ny / nl) < 0.05f) continue; // skip degenerate, non-finite, or vertical skirts
                     if (out.road.vertices.size() + 3 > 0xFFFF || out.road.triangles.size() + 1 > 0xFFFF)
                         throw FormatError("glTF course: collision mesh exceeds 65535 vertices/triangles (decimate COL_* meshes)");
                     const u16 v0 = u16(out.road.vertices.size());
@@ -1349,16 +1408,16 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         }
 
         const Value& children = node["children"];
-        for (size_t i = 0; i < children.size(); ++i) walk(children[i].integer(), world);
+        for (size_t i = 0; i < children.size(); ++i) walk(children[i].integer(), world, depth + 1);
     };
 
     const int scene_idx = g.doc.has("scene") ? g.doc["scene"].integer() : 0;
     const Value& scenes = g.doc["scenes"];
     if (scene_idx >= 0 && size_t(scene_idx) < scenes.size()) {
         const Value& roots = scenes[size_t(scene_idx)]["nodes"];
-        for (size_t i = 0; i < roots.size(); ++i) walk(roots[i].integer(), Mat4{});
+        for (size_t i = 0; i < roots.size(); ++i) walk(roots[i].integer(), Mat4{}, 0);
     } else {
-        for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{});
+        for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{}, 0);
     }
 
     decoded_textures.clear();
@@ -1546,45 +1605,169 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             const float total_len = cum[n];
             if (total_len >= 50.0f) {
                 constexpr float kTargetSpacingM = 65.0f;
-                const size_t desired = size_t(std::lround(total_len / kTargetSpacingM));
-                const size_t count = std::min(n, std::clamp<size_t>(desired, kMinDenseCheckpoints, 256));
-                const float step = total_len / float(count);
-                const size_t orig_cp_count = cp_markers.size();
-                std::vector<CpMarker> synth;
-                synth.reserve(count);
-                size_t idx = 0;
-                for (size_t ci = 0; ci < count; ++ci) {
-                    const float target_d = float(ci) * step;
-                    while (idx + 1 < n && cum[idx + 1] < target_d) ++idx;
-                    const AiSample& cur = spline[idx];
-                    const AiSample& nxt = spline[(idx + 1) % n];
-                    const float seg_len = cum[idx + 1] - cum[idx];
-                    const float t = seg_len > 1e-4f ? std::clamp((target_d - cum[idx]) / seg_len, 0.0f, 1.0f) : 0.0f;
-                    const Vec3 mid{cur.x + (nxt.x - cur.x) * t, cur.y + (nxt.y - cur.y) * t, cur.z + (nxt.z - cur.z) * t};
-                    const AiSample& prev = spline[(idx + n - 1) % n];
-                    float fx = nxt.x - prev.x, fz = nxt.z - prev.z;
-                    float fl = std::hypot(fx, fz);
-                    if (fl < 1e-4f) {
-                        fx = nxt.x - cur.x, fz = nxt.z - cur.z;
-                        fl = std::hypot(fx, fz);
+                constexpr float kMinSubdivSpanM = 4.0f;
+                constexpr float kMaxTurnCos = 0.90f; // ~25.8 deg max turn between consecutive gates
+                constexpr size_t kMaxDenseCheckpoints = 1024;
+                constexpr int kMaxSubdivRounds = 6;
+
+                auto eval_spline = [&](float d, float& lw, float& rw) -> Vec3 {
+                    d = std::fmod(d, total_len);
+                    if (d < 0.0f) d += total_len;
+                    auto it = std::upper_bound(cum.begin(), cum.end() - 1, d);
+                    const size_t i = (it == cum.begin()) ? 0 : size_t((it - cum.begin()) - 1);
+                    const AiSample& a = spline[i];
+                    const AiSample& b = spline[(i + 1) % n];
+                    const float seg = cum[i + 1] - cum[i];
+                    const float t = seg > 1e-4f ? std::clamp((d - cum[i]) / seg, 0.0f, 1.0f) : 0.0f;
+                    lw = a.left_w + (b.left_w - a.left_w) * t;
+                    rw = a.right_w + (b.right_w - a.right_w) * t;
+                    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+                };
+
+                // Exact XZ half-space check matching RoadGround::quad_place().
+                auto point_in_quad_xz = [](float px, float pz, const Vec3& aa, const Vec3& bb, const Vec3& cc, const Vec3& dd) -> bool {
+                    const float acx = cc.x - aa.x, acz = cc.z - aa.z;
+                    const float dbx = bb.x - dd.x, dbz = bb.z - dd.z;
+                    if (acx == 0.0f && acz == 0.0f && dbx == 0.0f && dbz == 0.0f) return false;
+                    const float apx = px - aa.x, apz = pz - aa.z;
+                    if (apz * acx - apx * acz > 0.0f) return false;
+                    const float abx = bb.x - aa.x, abz = bb.z - aa.z;
+                    if (apz * abx - apx * abz < 0.0f) return false;
+                    const float dpx = px - dd.x, dpz = pz - dd.z;
+                    if (dpz * dbx - dpx * dbz > 0.0f) return false;
+                    const float dcx = cc.x - dd.x, dcz = cc.z - dd.z;
+                    if (dpz * dcx - dpx * dcz < 0.0f) return false;
+                    return true;
+                };
+
+                auto build_gates = [&](const std::vector<float>& dists) -> std::vector<CpMarker> {
+                    const size_t m = dists.size();
+                    std::vector<CpMarker> gates(m);
+                    std::vector<float> left_ws(m, 25.0f), right_ws(m, 25.0f);
+                    for (size_t ci = 0; ci < m; ++ci) {
+                        const float d = dists[ci];
+                        float lw = 3.5f, rw = 3.5f, tmp1 = 0.0f, tmp2 = 0.0f;
+                        const Vec3 mid = eval_spline(d, lw, rw);
+                        const Vec3 p_prev = eval_spline(d - 2.0f, tmp1, tmp2);
+                        const Vec3 p_next = eval_spline(d + 2.0f, tmp1, tmp2);
+                        float fx = p_next.x - p_prev.x, fz = p_next.z - p_prev.z;
+                        float fl = std::hypot(fx, fz);
+                        if (fl < 1e-4f) {
+                            const Vec3 p_fwd = eval_spline(d + 0.5f, tmp1, tmp2);
+                            fx = p_fwd.x - mid.x, fz = p_fwd.z - mid.z;
+                            fl = std::hypot(fx, fz);
+                        }
+                        if (fl > 1e-4f) fx /= fl, fz /= fl;
+                        else fx = 0.0f, fz = 1.0f;
+                        const float rx = -fz, rz = fx;
+                        const float base_w = std::max(25.0f, std::max(lw, rw) + 8.0f);
+                        left_ws[ci] = base_w;
+                        right_ws[ci] = base_w;
+                        CpMarker& cp = gates[ci];
+                        cp.index = int(ci);
+                        cp.middle = mid;
+                        cp.right_axis = {rx, 0.0f, rz};
+                        cp.has_ends = true;
                     }
-                    if (fl > 1e-4f) fx /= fl, fz /= fl;
-                    else fx = 0.0f, fz = 1.0f;
-                    const float rx = -fz, rz = fx;
-                    const float half_w = std::max(25.0f, std::max(cur.left_w, cur.right_w) + 8.0f);
-                    CpMarker cp;
-                    cp.index = int(ci);
-                    cp.middle = mid;
-                    cp.right_axis = {rx, 0.0f, rz};
-                    cp.half_width = half_w;
-                    cp.left = {mid.x - rx * half_w, mid.y, mid.z - rz * half_w};
-                    cp.right = {mid.x + rx * half_w, mid.y, mid.z + rz * half_w};
-                    cp.has_ends = true;
-                    synth.push_back(cp);
+                    // Clamp inner gate widths on tight curves so consecutive gates never cross into bowtie quads.
+                    for (size_t i = 0; i < m; ++i) {
+                        const size_t j = (i + 1) % m;
+                        const CpMarker& a = gates[i];
+                        const CpMarker& b = gates[j];
+                        const float dx = b.middle.x - a.middle.x, dz = b.middle.z - a.middle.z;
+                        const float det = a.right_axis.x * b.right_axis.z - a.right_axis.z * b.right_axis.x;
+                        if (std::fabs(det) > 1e-4f) {
+                            const float s_a = (dx * b.right_axis.z - dz * b.right_axis.x) / det;
+                            const float s_b = (dx * a.right_axis.z - dz * a.right_axis.x) / det;
+                            if (s_a > 0.0f && s_b > 0.0f) {
+                                right_ws[i] = std::min(right_ws[i], std::max(2.0f, 0.85f * s_a));
+                                right_ws[j] = std::min(right_ws[j], std::max(2.0f, 0.85f * s_b));
+                            } else if (s_a < 0.0f && s_b < 0.0f) {
+                                left_ws[i] = std::min(left_ws[i], std::max(2.0f, 0.85f * (-s_a)));
+                                left_ws[j] = std::min(left_ws[j], std::max(2.0f, 0.85f * (-s_b)));
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < m; ++i) {
+                        CpMarker& cp = gates[i];
+                        const float rx = cp.right_axis.x, rz = cp.right_axis.z;
+                        cp.left = {cp.middle.x - rx * left_ws[i], cp.middle.y, cp.middle.z - rz * left_ws[i]};
+                        cp.right = {cp.middle.x + rx * right_ws[i], cp.middle.y, cp.middle.z + rz * right_ws[i]};
+                        cp.half_width = 0.5f * (left_ws[i] + right_ws[i]);
+                    }
+                    return gates;
+                };
+
+                const size_t orig_cp_count = cp_markers.size();
+                const size_t desired = size_t(std::lround(total_len / kTargetSpacingM));
+                const size_t initial_count = std::min(n, std::clamp<size_t>(desired, kMinDenseCheckpoints, 512));
+                const float initial_step = total_len / float(initial_count);
+                std::vector<float> dists;
+                dists.reserve(initial_count);
+                for (size_t ci = 0; ci < initial_count; ++ci) dists.push_back(float(ci) * initial_step);
+
+                std::vector<CpMarker> synth = build_gates(dists);
+                for (int round = 0; round < kMaxSubdivRounds && dists.size() < kMaxDenseCheckpoints; ++round) {
+                    std::vector<float> next_dists;
+                    next_dists.reserve(dists.size() + 64);
+                    bool added = false;
+                    const size_t m = dists.size();
+                    for (size_t i = 0; i < m; ++i) {
+                        const float d0 = dists[i];
+                        const float d1 = (i + 1 < m) ? dists[i + 1] : total_len;
+                        next_dists.push_back(d0);
+                        const float span = d1 - d0;
+                        if (span <= kMinSubdivSpanM || next_dists.size() + (m - 1 - i) >= kMaxDenseCheckpoints) continue;
+
+                        const CpMarker& a = synth[i];
+                        const CpMarker& b = synth[(i + 1) % m];
+                        bool need_split = false;
+
+                        const float axis_dot = a.right_axis.x * b.right_axis.x + a.right_axis.z * b.right_axis.z;
+                        if (axis_dot < kMaxTurnCos) need_split = true;
+
+                        if (!need_split) {
+                            const float chx = b.middle.x - a.middle.x, chz = b.middle.z - a.middle.z;
+                            const float a_fwd = a.right_axis.z * chx - a.right_axis.x * chz;
+                            const float b_fwd = b.right_axis.z * chx - b.right_axis.x * chz;
+                            if (a_fwd <= 0.0f || b_fwd <= 0.0f) need_split = true;
+                        }
+
+                        if (!need_split) {
+                            auto covered = [&](float px, float pz) -> bool {
+                                return point_in_quad_xz(px, pz, a.left, b.left, a.middle, b.middle) ||
+                                       point_in_quad_xz(px, pz, a.middle, b.middle, a.right, b.right);
+                            };
+                            float lw = 0.0f, rw = 0.0f;
+                            const Vec3 mid_pt = eval_spline(0.5f * (d0 + d1), lw, rw);
+                            if (!covered(mid_pt.x, mid_pt.z)) {
+                                need_split = true;
+                            } else {
+                                auto it0 = std::lower_bound(cum.begin(), cum.end() - 1, d0);
+                                auto it1 = std::upper_bound(cum.begin(), cum.end() - 1, d1);
+                                for (auto it = it0; it != it1; ++it) {
+                                    const size_t si = size_t(it - cum.begin());
+                                    if (!covered(spline[si].x, spline[si].z)) {
+                                        need_split = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (need_split) {
+                            next_dists.push_back(0.5f * (d0 + d1));
+                            added = true;
+                        }
+                    }
+                    if (!added) break;
+                    dists = std::move(next_dists);
+                    synth = build_gates(dists);
                 }
+
                 cp_markers = std::move(synth);
-                LOG_INFO("glTF course %s: synthesized %zu checkpoints (~%.0f m spacing, %.0f m lap) from AI line (GLB had %zu)",
-                         name.c_str(), cp_markers.size(), double(step), double(total_len), orig_cp_count);
+                LOG_INFO("glTF course %s: synthesized %zu adaptive checkpoints (~%.0f m avg, %.0f m lap) from AI line (GLB had %zu)",
+                         name.c_str(), cp_markers.size(), double(total_len / float(cp_markers.size())), double(total_len), orig_cp_count);
             }
         }
     }

@@ -23,6 +23,10 @@ if [ "$1" = "--xr" ]; then
   if ! git -C third_party/SDL-xr apply --reverse --check "$patch" 2>/dev/null; then
     git -C third_party/SDL-xr apply "$patch"
   fi
+  patch=../../../engine/gt3r/android/sdl-xr-swapchain-view-format.patch
+  if ! git -C third_party/SDL-xr apply --reverse --check "$patch" 2>/dev/null; then
+    git -C third_party/SDL-xr apply "$patch"
+  fi
   exit 0
 fi
 if [ ! -d third_party/SDL ]; then

@@ -412,6 +412,10 @@ void persist(std::vector<Body>& bd, int i) {
     if (!me.enabled) return;
     for (Point& q : me.p) {
         if (!(q.flags & 2)) continue;
+        if (q.other < 0 || size_t(q.other) >= bd.size() || !bd[size_t(q.other)].enabled) {
+            q.flags &= ~2u;
+            continue;
+        }
         Body& o = bd[size_t(q.other)];
         const Point& p = o.p[size_t(q.edge)];
         const Point& n = o.p[size_t((q.edge + 1) & 7)];
@@ -456,11 +460,20 @@ void hold(Body& b, const Walls& walls) {
         int to = -1;
         if (s < kZero) {
             const int pv = walls.prev(v);
+            if (W[pv].flags & 2) {
+                // Do not step onto a sensor / non-colliding closing chord of an open wall.
+                q.flags &= ~1u;
+                continue;
+            }
             set_tangent(q, W[v].x - W[pv].x, W[pv].z - W[v].z);
             to = pv;
         } else {
             const int n = walls.next(v);
             if (((W[n].x - W[v].x) * q.tx) - ((W[n].z - W[v].z) * q.ty) < s) {
+                if (W[n].flags & 2) {
+                    q.flags &= ~1u;
+                    continue;
+                }
                 const int nn = walls.next(n);
                 set_tangent(q, W[nn].x - W[n].x, W[n].z - W[nn].z);
                 to = n;

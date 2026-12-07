@@ -447,6 +447,7 @@ bool CourseLines::start_place(int line, F s, bool one_way, StartPlace& out) cons
     if (k < 0 || !ground_) return false;
     const std::vector<LinePoint>& p = lines_[size_t(k)];
     const F lap(lap_), zero = F::raw(0);
+    if (p.empty() || !(zero < lap)) return false;
     if (one_way) { // (no further than the line's last point, a lap short of it)
         const F last = F(p.back().dist) - lap;
         if (s < last) s = last;

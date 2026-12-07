@@ -30,12 +30,27 @@ std::optional<std::array<float, 4>> dimensions(db::SpecDb& db, const std::string
 } // namespace
 
 std::string ModCarBody::key() const {
-    char b[160];
-    std::snprintf(b, sizeof b, "%s|%.0f %.0f %.0f %.0f|%.3f %.3f %.3f|%.3f", glb_path.c_str(), fit ? fit->to_length : 0.0, fit ? fit->to_wheelbase : 0.0,
-                  fit ? fit->to_width : 0.0, fit ? fit->to_height : 0.0, paint ? (*paint)[0] : -1.0, paint ? (*paint)[1] : -1.0, paint ? (*paint)[2] : -1.0,
-                  double(lower));
+    char tail[160];
+    const int n = std::snprintf(tail, sizeof tail, "|%.0f %.0f %.0f %.0f|%.3f %.3f %.3f|%.3f",
+                                fit ? fit->to_length : 0.0, fit ? fit->to_wheelbase : 0.0,
+                                fit ? fit->to_width : 0.0, fit ? fit->to_height : 0.0,
+                                paint ? (*paint)[0] : -1.0, paint ? (*paint)[1] : -1.0, paint ? (*paint)[2] : -1.0,
+                                double(lower));
     // (its [lamps]: two cars of one body may place them apart)
-    std::string k = b;
+    std::string k;
+    k.reserve(glb_path.size() + (n > 0 ? size_t(n) : 0) + 64);
+    k += glb_path;
+    if (n > 0 && size_t(n) < sizeof tail) {
+        k.append(tail, size_t(n));
+    } else if (n > 0) {
+        std::string extra(size_t(n) + 1, '\0');
+        std::snprintf(extra.data(), extra.size(), "|%.0f %.0f %.0f %.0f|%.3f %.3f %.3f|%.3f",
+                      fit ? fit->to_length : 0.0, fit ? fit->to_wheelbase : 0.0,
+                      fit ? fit->to_width : 0.0, fit ? fit->to_height : 0.0,
+                      paint ? (*paint)[0] : -1.0, paint ? (*paint)[1] : -1.0, paint ? (*paint)[2] : -1.0,
+                      double(lower));
+        k.append(extra.data(), size_t(n));
+    }
     for (size_t l = 0; l < 3; ++l) {
         char t[48];
         if (lamps.scale[l]) std::snprintf(t, sizeof t, "|s%zu %.4g %.4g", l, double((*lamps.scale[l])[0]), double((*lamps.scale[l])[1])), k += t;

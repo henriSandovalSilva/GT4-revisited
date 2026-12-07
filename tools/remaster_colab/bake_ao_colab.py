@@ -172,7 +172,7 @@ def _collect_node_world_matrices(doc: dict[str, Any]) -> list[tuple[int, str, np
     return result
 
 
-def _read_accessor(doc: dict[str, Any], bin_data: bytes, acc_idx: int) -> np.ndarray:
+def _read_accessor(doc: dict[str, Any], bin_data: bytes | bytearray, acc_idx: int) -> np.ndarray:
     """Decode a glTF accessor into a contiguous float32 or uint32 NumPy array."""
     acc = doc["accessors"][acc_idx]
     bv_idx = int(acc["bufferView"])
@@ -542,22 +542,23 @@ def _is_material_blend(doc: dict[str, Any], prim: dict[str, Any]) -> bool:
     return str(mat.get("alphaMode", "OPAQUE")).upper() == "BLEND"
 
 
-def _append_vec3_color_accessor(
+def _append_color_accessor(
     doc: dict[str, Any],
     bin_buf: bytearray,
-    rgb: np.ndarray,
+    color: np.ndarray,
 ) -> int:
-    """Append a VEC3 FLOAT COLOR_0 bufferView + accessor to the GLB and return accessor index."""
-    rgb_f32 = np.ascontiguousarray(np.clip(rgb, 0.0, 1.0), dtype=np.float32)
-    if rgb_f32.ndim != 2 or rgb_f32.shape[1] != 3:
-        raise ValueError(f"Expected (N, 3) RGB array, got shape {rgb_f32.shape}")
+    """Append a VEC3 or VEC4 FLOAT COLOR_0 bufferView + accessor to the GLB and return accessor index."""
+    col_f32 = np.ascontiguousarray(np.clip(color, 0.0, 1.0), dtype=np.float32)
+    if col_f32.ndim != 2 or col_f32.shape[1] not in (3, 4):
+        raise ValueError(f"Expected (N, 3) or (N, 4) color array, got shape {col_f32.shape}")
+    atype = "VEC4" if col_f32.shape[1] == 4 else "VEC3"
 
     pad = _align_up(len(bin_buf), 4) - len(bin_buf)
     if pad:
         bin_buf.extend(b"\x00" * pad)
 
     byte_offset = len(bin_buf)
-    raw = rgb_f32.tobytes()
+    raw = col_f32.tobytes()
     bin_buf.extend(raw)
 
     buffer_views = doc.setdefault("bufferViews", [])
@@ -576,14 +577,25 @@ def _append_vec3_color_accessor(
     acc_entry: dict[str, Any] = {
         "bufferView": bv_idx,
         "componentType": 5126,  # FLOAT
-        "count": int(rgb_f32.shape[0]),
-        "type": "VEC3",
+        "count": int(col_f32.shape[0]),
+        "type": atype,
     }
-    if rgb_f32.shape[0] > 0:
-        acc_entry["min"] = [float(v) for v in rgb_f32.min(axis=0)]
-        acc_entry["max"] = [float(v) for v in rgb_f32.max(axis=0)]
+    if col_f32.shape[0] > 0:
+        acc_entry["min"] = [float(v) for v in col_f32.min(axis=0)]
+        acc_entry["max"] = [float(v) for v in col_f32.max(axis=0)]
     accessors.append(acc_entry)
     return acc_idx
+
+
+def _append_vec3_color_accessor(
+    doc: dict[str, Any],
+    bin_buf: bytearray,
+    rgb: np.ndarray,
+) -> int:
+    """Append a VEC3 FLOAT COLOR_0 bufferView + accessor to the GLB and return accessor index."""
+    if rgb.ndim != 2 or rgb.shape[1] != 3:
+        raise ValueError(f"Expected (N, 3) RGB array, got shape {rgb.shape}")
+    return _append_color_accessor(doc, bin_buf, rgb)
 
 
 def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[bytes, BakeStats]:
@@ -675,6 +687,21 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
         if m_idx is not None:
             mesh_use_count[int(m_idx)] = mesh_use_count.get(int(m_idx), 0) + 1
 
+    # Snapshot original primitive attribute dicts before Pass 2 mutates any mesh in place,
+    # so instanced meshes always clone from the unbaked original attributes rather than from
+    # a previously baked instance whose COLOR_0 was already multiplied and appended to bin_buf.
+    orig_mesh_snapshots: dict[int, dict[str, Any]] = {}
+    for m_idx, use_count in mesh_use_count.items():
+        if use_count > 1:
+            orig_mesh = meshes[m_idx]
+            orig_mesh_snapshots[m_idx] = {
+                **orig_mesh,
+                "primitives": [
+                    {**p, "attributes": dict(p.get("attributes") or {})}
+                    for p in (orig_mesh.get("primitives") or [])
+                ],
+            }
+
     claimed_meshes: set[int] = set()
     bin_buf = bytearray(bin_data)
     ao_sum = 0.0
@@ -692,18 +719,20 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
         uname = node_name.upper()
         is_col = uname.startswith("COL_")
         if is_col and not cfg.sky_vis_col:
+            claimed_meshes.add(mesh_idx)
             continue
         if not is_col and any(uname.startswith(p) for p in NON_VISUAL_PREFIXES):
+            claimed_meshes.add(mesh_idx)
             continue
 
         # Duplicate mesh dict entry if instanced across multiple nodes so each instance keeps its own COLOR_0.
         if mesh_idx in claimed_meshes:
-            orig_mesh = meshes[mesh_idx]
+            src_mesh = orig_mesh_snapshots.get(mesh_idx, meshes[mesh_idx])
             cloned_mesh = {
-                **orig_mesh,
+                **src_mesh,
                 "primitives": [
                     {**p, "attributes": dict(p.get("attributes") or {})}
-                    for p in (orig_mesh.get("primitives") or [])
+                    for p in (src_mesh.get("primitives") or [])
                 ],
             }
             mesh_idx = len(meshes)
@@ -789,15 +818,26 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                 else:
                     ao = _bake_ao_numpy(world_pos, world_nrm, tri_v0, tri_e1, tri_e2, local_samples, cfg)
 
-                # Multiply existing RGB vertex colors if present; write VEC3 so material alpha stays untouched.
+                # Multiply existing RGB vertex colors if present; preserve VEC4 vertex alpha
+                # when COLOR_0 is already VEC4, otherwise write VEC3 so material alpha stays untouched.
+                existing_alpha: np.ndarray | None = None
                 if "COLOR_0" in attrs:
-                    existing = _read_accessor(doc, bin_data, int(attrs["COLOR_0"])).astype(np.float32)
-                    base_rgb = existing[:, :3] if existing.ndim == 2 and existing.shape[1] >= 3 else np.ones((len(ao), 3), dtype=np.float32)
+                    existing = _read_accessor(doc, bin_buf, int(attrs["COLOR_0"])).astype(np.float32)
+                    if existing.ndim == 2 and existing.shape[1] >= 3 and len(existing) == len(ao):
+                        base_rgb = existing[:, :3]
+                        if existing.shape[1] == 4:
+                            existing_alpha = existing[:, 3:4]
+                    else:
+                        base_rgb = np.ones((len(ao), 3), dtype=np.float32)
                 else:
                     base_rgb = np.ones((len(ao), 3), dtype=np.float32)
 
                 rgb = base_rgb * ao[:, None]
-                attrs["COLOR_0"] = _append_vec3_color_accessor(doc, bin_buf, rgb)
+                if existing_alpha is not None:
+                    rgba = np.concatenate([rgb, existing_alpha], axis=1)
+                    attrs["COLOR_0"] = _append_color_accessor(doc, bin_buf, rgba)
+                else:
+                    attrs["COLOR_0"] = _append_vec3_color_accessor(doc, bin_buf, rgb)
                 stats.baked_visual_primitives += 1
                 stats.baked_visual_vertices += len(world_pos)
                 ao_sum += float(np.sum(ao))

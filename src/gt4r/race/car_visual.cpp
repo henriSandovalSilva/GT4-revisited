@@ -609,7 +609,8 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                     ++it;
                 }
             }
-            if (!wheel_m.meshes.empty()) {
+            const bool has_wheel = !wheel_m.meshes.empty();
+            if (has_wheel) {
                 wheel_m.textures = own->textures;
                 wheel_m.compute_bounds();
                 to_gpu(glb_wheel_, std::move(wheel_m));
@@ -623,7 +624,7 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
             // Custom .glb cars with a defined [cockpit] seat or steering wheel (e.g. open-wheel F1 cars
             // or single-mesh interiors without a separate COCKPIT_HR node) should render their own .glb
             // body around the VR view instead of hiding it under the generic procedural GT cockpit.
-            if (!wheel_m.meshes.empty() || mod->cockpit_seat.has_value()) {
+            if (has_wheel || mod->cockpit_seat.has_value()) {
                 mod_cockpit_.has_interior = true;
             }
         } catch (const std::exception& e) {

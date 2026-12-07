@@ -48,7 +48,8 @@ bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const ra
     race::VrSeatOptions place;
     place.level_horizon = st.level_horizon;
     if (cockpit && cockpit->seat) {
-        place.seat = render::Vec3{(*cockpit->seat)[0], (*cockpit->seat)[1] + st.seat_height, (*cockpit->seat)[2] - st.seat_forward};
+        const float seat_x = (st.seat_side == gt3r::xr::SeatSide::Car) ? (*cockpit->seat)[0] : st.seat(0).x;
+        place.seat = render::Vec3{seat_x, (*cockpit->seat)[1] + st.seat_height, (*cockpit->seat)[2] - st.seat_forward};
         if (cockpit->seat_in_body_frame)
             place.seat_origin = body_origin.value_or(render::Vec3{car.position.x, car.position.y, car.position.z});
     } else {
@@ -117,14 +118,29 @@ void race_panel(App& app, Ui& ui) {
     gt3r::xr::Session* x = app.xr();
     if (!x) return;
     SDL_Renderer* r = ui.renderer();
-    int lw = 0, lh = 0;
-    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
-    SDL_GetRenderLogicalPresentation(r, &lw, &lh, &mode);
     SDL_Texture* target = x->hud_canvas();
     const bool separate_hud = target != x->canvas();
+    int lw = 0, lh = 0;
+    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
+    if (separate_hud) {
+        // SDL3 stores logical presentation per render target; read it from the main
+        // canvas configured by App::layout_ui() rather than the last eye render target.
+        SDL_SetRenderTarget(r, x->canvas());
+        SDL_GetRenderLogicalPresentation(r, &lw, &lh, &mode);
+        if (lw <= 0 || lh <= 0 || mode == SDL_LOGICAL_PRESENTATION_DISABLED) {
+            lw = int(std::lround(ui.width()));
+            lh = int(std::lround(ui.height()));
+            mode = SDL_LOGICAL_PRESENTATION_LETTERBOX;
+        }
+    }
     SDL_SetRenderTarget(r, target);
-    if (separate_hud && lw > 0 && lh > 0 && mode != SDL_LOGICAL_PRESENTATION_DISABLED)
-        SDL_SetRenderLogicalPresentation(r, lw, lh, mode);
+    if (separate_hud && lw > 0 && lh > 0 && mode != SDL_LOGICAL_PRESENTATION_DISABLED) {
+        int cur_w = 0, cur_h = 0;
+        SDL_RendererLogicalPresentation cur_mode = SDL_LOGICAL_PRESENTATION_DISABLED;
+        SDL_GetRenderLogicalPresentation(r, &cur_w, &cur_h, &cur_mode);
+        if (cur_w != lw || cur_h != lh || cur_mode != mode)
+            SDL_SetRenderLogicalPresentation(r, lw, lh, mode);
+    }
     SDL_SetRenderDrawColor(r, 0, 0, 0, 0);
     SDL_RenderClear(r);
     x->submit_stereo(separate_hud);

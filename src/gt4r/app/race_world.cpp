@@ -1831,6 +1831,13 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
         }
     }
     SDL_Renderer* r = ui.renderer();
+#if GT3R_XR
+    gt3r::xr::Session* xr = app_.xr();
+    // OpenXR swapchain images are COLOR_TARGET-only (no SAMPLER/TRANSFER_SRC), so only render
+    // directly into them when View3D's post-grade pass is active and writes final_color write-only.
+    const bool direct_safe = xr != nullptr && grade_.on && !keep_last_ && trail_ <= 0.0f &&
+                             (!lens_ || lens_->accumulate == gt3r::render::DrawOptions::Accumulate::Off);
+#endif
     for (size_t i = 0; i < eyes.size(); ++i) {
         const Eye& e = eyes[i];
         if (!e.canvas || e.w <= 0 || e.h <= 0) continue;
@@ -1840,14 +1847,26 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
         pose.eye = e.eye, pose.view = e.view;
         const render::Frustum& f = e.frustum;
         const render::Mat4 proj = render::frustum(f.left, f.right, f.down, f.up, 0.1f, scene.far * 100.0f);
-        SDL_SetRenderTarget(r, e.canvas);
+        SDL_Texture* target = e.canvas;
+        bool direct = false;
+#if GT3R_XR
+        if (direct_safe && i < 2) {
+            if (SDL_Texture* swapchain_target = xr->acquire_eye_target(int(i))) {
+                target = swapchain_target;
+                direct = true;
+            }
+        }
+#endif
+        SDL_SetRenderTarget(r, target);
         // The picture covers the whole canvas opaquely (written straight into it, or copied without
         // blending: the clear's alpha is 1), so a clear is one more full-size store per eye for
         // nothing. Only a smaller picture (dynamic resolution) leaves an edge worth clearing.
-        float cw = 0, ch = 0;
-        if (!SDL_GetTextureSize(e.canvas, &cw, &ch) || int(cw) != e.w || int(ch) != e.h) {
-            SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
-            SDL_RenderClear(r);
+        if (!direct) {
+            float cw = 0, ch = 0;
+            if (!SDL_GetTextureSize(target, &cw, &ch) || int(cw) != e.w || int(ch) != e.h) {
+                SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+                SDL_RenderClear(r);
+            }
         }
         draw_view(ui, *m.eye_views[i % m.eye_views.size()], {0, 0, float(e.w), float(e.h)}, cars, pose, proj, f, scene);
     }

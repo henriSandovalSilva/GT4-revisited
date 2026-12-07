@@ -70,6 +70,7 @@ bool RoadGround::test_cluster(int leaf, const F a[3], const F b[3], GroundHit& o
     const course::Runway& r = *road_;
     if (leaf < 0 || size_t(leaf) >= r.clusters.size()) return false;
     const F d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    if (d[0] == kZero && d[1] == kZero && d[2] == kZero) return false;
     F best = kFar, n[3] = {}, wb = kZero, wc = kZero, w0 = kZero;
     int found = -1;
     for (u16 ti : r.clusters[size_t(leaf)].triangles) {
@@ -92,13 +93,11 @@ bool RoadGround::test_cluster(int leaf, const F a[3], const F b[3], GroundHit& o
         F nn[3];
         cross(nn, e1, e2);
         const F den = dot(nn, d);
-        F tt = kZero;
-        if (!(den == kZero)) {
-            const F num = dot(nn, p0);
-            if (kZero < num) continue;
-            if (num < den) continue;
-            tt = num / den;
-        }
+        if (den == kZero) continue;
+        const F num = dot(nn, p0);
+        if (kZero < num) continue;
+        if (num < den) continue;
+        const F tt = num / den;
         if (!(tt < best)) continue;
         best = tt;
         n[0] = nn[0], n[1] = nn[1], n[2] = nn[2];
@@ -128,13 +127,13 @@ bool RoadGround::test_cluster(int leaf, const F a[3], const F b[3], GroundHit& o
     const course::Runway::Vertex* rv[3] = {&r.vertices[t.v[0]], &r.vertices[t.v[1]], &r.vertices[t.v[2]]};
     {
         const F a0 = gt3r::ee::int_to_f(rv[0]->b) / k255, a1 = gt3r::ee::int_to_f(rv[1]->b) / k255, a2 = gt3r::ee::int_to_f(rv[2]->b) / k255;
-        const F m = a0 + ((((a1 - a0) * wb) + ((a2 - a0) * wc)) / sum);
+        const F m = sum == kZero ? a0 : a0 + ((((a1 - a0) * wb) + ((a2 - a0) * wc)) / sum);
         out.attr_a = gt3r::ee::min(gt3r::ee::max(m, kZero), kOne).host();
     }
     {
         const F b1 = gt3r::ee::int_to_f(rv[1]->c & 0x7F) / k127, b0 = gt3r::ee::int_to_f(rv[0]->c & 0x7F) / k127,
                 b2 = gt3r::ee::int_to_f(rv[2]->c & 0x7F) / k127;
-        const F m = b0 + ((((b1 - b0) * wb) + ((b2 - b0) * wc)) / sum);
+        const F m = sum == kZero ? b0 : b0 + ((((b1 - b0) * wb) + ((b2 - b0) * wc)) / sum);
         out.attr_b = gt3r::ee::min(gt3r::ee::max(m, kZero), kOne).host();
     }
     out.plane_d = (-dot(un, v[0]->data())).host();
@@ -184,8 +183,15 @@ bool RoadGround::query(const F p[3], GroundHit& out) const {
     const course::Runway& r = *road_;
     const F lo_y = F(r.min.y), hi_y = F(r.max.y);
     if (p[1] < lo_y) return false;
-    const F a[3] = {p[0], hi_y < p[1] ? hi_y : p[1], p[2]};
-    const F b[3] = {p[0], lo_y, p[2]};
+    F a_y = hi_y < p[1] ? hi_y : p[1];
+    F b_y = lo_y;
+    if (!(b_y < a_y)) {
+        // Flat course (r.min.y == r.max.y) or query right at r.min.y: ensure a non-zero downward ray.
+        if (!(lo_y < hi_y)) a_y = p[1] < hi_y + kOne ? hi_y + kOne : p[1];
+        b_y = lo_y - kOne;
+    }
+    const F a[3] = {p[0], a_y, p[2]};
+    const F b[3] = {p[0], b_y, p[2]};
     const F box[6] = {F(r.min.x), lo_y, F(r.min.z), F(r.max.x), hi_y, F(r.max.z)};
     GroundHit h;
     if (r.tree.empty() || r.clusters.empty() || r.tree_depth == 0) {

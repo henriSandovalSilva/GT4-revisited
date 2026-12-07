@@ -4437,6 +4437,7 @@ public:
         }
         if (race_) race_->set_lap_named(settings_.display.config), race_->age_notice(dt);
         if (race_) race_->set_effect_settings(race::ReplayEffectSettings::load(app.config())), race_->set_replay_style(settings_.replay_mode == "DIVE" ? race::ReplayStyle::Dive : settings_.replay_display ? race::ReplayStyle::Display : race::ReplayStyle::Plain);
+        sync_hud_preset(app);
         if (!playing()) stop_feedback(app);
         if (online_) {
             online_->frame(dt);
@@ -7257,6 +7258,16 @@ private:
             case 3: return "clean_vr";
             default: return "full";
         }
+    }
+    void sync_hud_preset(App& app) {
+#if GT3R_XR
+        if (const gt3r::xr::Session* xr = app.xr()) {
+            const int target = std::clamp(xr->settings().hud_preset, 0, 3);
+            if (target != hud_preset_) apply_hud_preset(app, target, false, false);
+        }
+#else
+        (void)app;
+#endif
     }
     void load_hud_preset(App& app) {
         int p = 0;
