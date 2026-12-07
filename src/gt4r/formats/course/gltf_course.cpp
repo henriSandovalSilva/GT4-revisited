@@ -9,6 +9,7 @@
 #include "formats/texture_pack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <compare>
@@ -19,6 +20,9 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -692,7 +696,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         }
     };
 
-    auto decode_image = [&](int gltf_tex, int img_idx, bool allow_fallback_skip) -> std::optional<scene::Texture> {
+    auto decode_image = [&](int gltf_tex, int img_idx, bool allow_fallback_skip, std::string& warn) -> std::optional<scene::Texture> {
         if (img_idx < 0 || size_t(img_idx) >= j_images.size()) return std::nullopt;
         const Value& ji = j_images[size_t(img_idx)];
         if (!ji.has("bufferView")) return std::nullopt;
@@ -703,8 +707,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 gt3r::Ktx2Image ktx = gt3r::parse_ktx2(img_bytes, kMaxCourseTextureDim);
                 if (!gt3r::texture_pack::supports_ktx2_format(ktx.format)) {
                     if (!allow_fallback_skip) {
-                        LOG_WARN("Course %s: texture %d uses KTX2 ASTC (vkFormat %u) not supported on this GPU; skipping",
-                                 name.c_str(), gltf_tex, static_cast<unsigned>(ktx.format));
+                        warn = "Course " + name + ": texture " + std::to_string(gltf_tex) +
+                               " uses KTX2 ASTC (vkFormat " + std::to_string(static_cast<unsigned>(ktx.format)) +
+                               ") not supported on this GPU; skipping";
                     }
                     return std::nullopt;
                 }
@@ -716,8 +721,8 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 return t;
             }
             if (!mime.empty() && mime != "image/png") {
-                LOG_WARN("Course %s: texture %d has unsupported mimeType '%s' (use PNG or KTX2)", name.c_str(),
-                         gltf_tex, mime.c_str());
+                warn = "Course " + name + ": texture " + std::to_string(gltf_tex) +
+                       " has unsupported mimeType '" + mime + "' (use PNG or KTX2)";
                 return std::nullopt;
             }
             gt3r::PngImage png = gt3r::decode_png(img_bytes, kMaxCourseTextureDim);
@@ -728,27 +733,76 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             t.rgba = std::move(png.rgba);
             return t;
         } catch (const std::exception& e) {
-            LOG_WARN("Course %s: failed to decode texture %d: %s", name.c_str(), gltf_tex, e.what());
+            warn = "Course " + name + ": failed to decode texture " + std::to_string(gltf_tex) + ": " + e.what();
             return std::nullopt;
         }
     };
 
+    // Decode embedded PNG/KTX2 textures in parallel before walking the scene graph.
+    const size_t tex_count = j_textures.size();
+    std::vector<std::optional<scene::Texture>> decoded_textures(tex_count);
+    if (tex_count > 0) {
+        std::vector<std::string> decode_warnings(tex_count);
+        auto decode_one = [&](size_t ti) {
+            const Value& jt = j_textures[ti];
+            const int basisu_src = basisu_source(jt);
+            const int base_src = jt.has("source") ? jt["source"].integer(-1) : -1;
+            const bool has_separate_fallback = base_src >= 0 && base_src != basisu_src;
+
+            std::optional<scene::Texture> decoded;
+            if (basisu_src >= 0) decoded = decode_image(int(ti), basisu_src, has_separate_fallback, decode_warnings[ti]);
+            if (!decoded && base_src >= 0) decoded = decode_image(int(ti), base_src, false, decode_warnings[ti]);
+            if (!decoded) return;
+
+            apply_sampler(jt, *decoded);
+            decoded_textures[ti] = std::move(*decoded);
+        };
+
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t n_threads = std::min(std::min(hw, size_t(8)), tex_count);
+        if (n_threads <= 1) {
+            for (size_t ti = 0; ti < tex_count; ++ti) decode_one(ti);
+        } else {
+            std::atomic<size_t> next_ti{0};
+            auto worker = [&] {
+                for (;;) {
+                    const size_t ti = next_ti.fetch_add(1, std::memory_order_relaxed);
+                    if (ti >= tex_count) break;
+                    decode_one(ti);
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(n_threads - 1);
+            for (size_t i = 0; i + 1 < n_threads; ++i) {
+                try {
+                    threads.emplace_back(worker);
+                } catch (const std::system_error&) {
+                    break;
+                }
+            }
+            worker();
+            for (std::thread& th : threads) th.join();
+        }
+        for (const std::string& w : decode_warnings)
+            if (!w.empty()) LOG_WARN("%s", w.c_str());
+    }
+
     auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
         if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
         if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
-        const Value& jt = j_textures[size_t(gltf_tex)];
-        const int basisu_src = basisu_source(jt);
-        const int base_src = jt.has("source") ? jt["source"].integer(-1) : -1;
-        const bool has_separate_fallback = base_src >= 0 && base_src != basisu_src;
-
-        std::optional<scene::Texture> decoded;
-        if (basisu_src >= 0) decoded = decode_image(gltf_tex, basisu_src, has_separate_fallback);
-        if (!decoded && base_src >= 0) decoded = decode_image(gltf_tex, base_src, false);
-        if (!decoded) return -1;
-
-        apply_sampler(jt, *decoded);
+        scene::Texture tex;
+        if (decoded_textures[size_t(gltf_tex)].has_value()) {
+            tex = std::move(*decoded_textures[size_t(gltf_tex)]);
+            decoded_textures[size_t(gltf_tex)].reset();
+        } else if (&target == &out.sky && tex_to_scenery[size_t(gltf_tex)] >= 0) {
+            tex = out.scenery.textures[size_t(tex_to_scenery[size_t(gltf_tex)])];
+        } else if (&target == &out.scenery && tex_to_sky[size_t(gltf_tex)] >= 0) {
+            tex = out.sky.textures[size_t(tex_to_sky[size_t(gltf_tex)])];
+        } else {
+            return -1;
+        }
         const int idx = int(target.textures.size());
-        target.textures.push_back(std::move(*decoded));
+        target.textures.push_back(std::move(tex));
         cache[size_t(gltf_tex)] = idx;
         return idx;
     };
@@ -784,11 +838,32 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         int z = 0;
         auto operator<=>(const SectorKey&) const = default;
     };
+    struct SectorKeyHash {
+        size_t operator()(const SectorKey& k) const noexcept {
+            u64 h = (u64(u32(k.x)) << 32) | u64(u32(k.z));
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            h *= 0xc4ceb9fe1a85ec53ULL;
+            h ^= h >> 33;
+            return size_t(h);
+        }
+    };
     struct MaterialKey {
         u32 flags = 0;
         int texture = -1;
         u32 alpha_ref_bits = 0;
         auto operator<=>(const MaterialKey&) const = default;
+    };
+    struct MaterialKeyHash {
+        size_t operator()(const MaterialKey& k) const noexcept {
+            u64 h = (u64(k.flags) << 32) ^ u64(u32(k.texture));
+            h ^= u64(k.alpha_ref_bits) * 0x9e3779b97f4a7c15ULL;
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return size_t(h);
+        }
     };
     struct MaterialBucket {
         float alpha_ref = -1.0f;
@@ -796,9 +871,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     };
     struct SectorBucket {
         std::vector<scene::Vertex> vertices;
-        std::map<MaterialKey, MaterialBucket> materials;
+        std::unordered_map<MaterialKey, MaterialBucket, MaterialKeyHash> materials;
     };
-    std::map<SectorKey, SectorBucket> scenery_sectors;
+    std::unordered_map<SectorKey, SectorBucket, SectorKeyHash> scenery_sectors;
     std::vector<scene::Mesh> blended_scenery_meshes;
     size_t scenery_source_nodes = 0;
 
@@ -1073,13 +1148,19 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                     mb.indices.push_back(dst);
                 }
             } else {
-                std::map<SectorKey, std::vector<u32>> by_sector;
+                std::unordered_map<SectorKey, std::vector<u32>, SectorKeyHash> by_sector;
+                SectorKey last_sec = first_sec;
+                std::vector<u32>* last_dst = &by_sector[last_sec];
                 for (size_t i = 0; i + 2 < prim_indices.size(); i += 3) {
                     const u32 a = prim_indices[i], b = prim_indices[i + 1], c = prim_indices[i + 2];
-                    auto& dst_tris = by_sector[sector_of_tri(a, b, c)];
-                    dst_tris.push_back(a);
-                    dst_tris.push_back(b);
-                    dst_tris.push_back(c);
+                    const SectorKey sk = sector_of_tri(a, b, c);
+                    if (sk != last_sec) {
+                        last_sec = sk;
+                        last_dst = &by_sector[sk];
+                    }
+                    last_dst->push_back(a);
+                    last_dst->push_back(b);
+                    last_dst->push_back(c);
                 }
                 std::vector<u32> remap_idx(prim_verts.size(), 0);
                 std::vector<u32> remap_stamp(prim_verts.size(), 0);
@@ -1222,22 +1303,43 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         for (size_t i = 0; i < j_nodes.size(); ++i) walk(int(i), Mat4{});
     }
 
+    decoded_textures.clear();
+
     // Assemble spatially batched opaque scenery sectors (one scene::Mesh per ~40 m XZ sector)
     // followed by blended meshes in their original GLB node order.
     int next_scenery_node = 0;
     size_t scenery_primitives = 0;
     out.scenery.meshes.reserve(scenery_sectors.size() + blended_scenery_meshes.size());
-    for (auto& [sec_key, sec] : scenery_sectors) {
+    std::vector<std::pair<SectorKey, SectorBucket*>> ordered_sectors;
+    ordered_sectors.reserve(scenery_sectors.size());
+    for (auto& [sec_key, sec] : scenery_sectors) ordered_sectors.emplace_back(sec_key, &sec);
+    std::sort(ordered_sectors.begin(), ordered_sectors.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& [sec_key, sec_ptr] : ordered_sectors) {
+        SectorBucket& sec = *sec_ptr;
         if (sec.materials.empty()) continue;
         scene::Mesh mesh;
         mesh.name = "sector_" + std::to_string(sec_key.x) + "_" + std::to_string(sec_key.z);
         mesh.node = next_scenery_node++;
         mesh.vertices = std::move(sec.vertices);
+        std::vector<std::pair<MaterialKey, MaterialBucket*>> ordered_mats;
+        ordered_mats.reserve(sec.materials.size());
         size_t total_idx = 0;
-        for (const auto& [mk, mb] : sec.materials) total_idx += mb.indices.size();
+        for (auto& [mk, mb] : sec.materials) {
+            total_idx += mb.indices.size();
+            ordered_mats.emplace_back(mk, &mb);
+        }
+        // Group opaque primitives before alpha-tested (MASK) ones, then by flags/texture for fewer state switches.
+        std::sort(ordered_mats.begin(), ordered_mats.end(), [](const auto& a, const auto& b) {
+            const bool a_mask = (a.first.flags & scene::kAlphaTest) != 0;
+            const bool b_mask = (b.first.flags & scene::kAlphaTest) != 0;
+            if (a_mask != b_mask) return !a_mask;
+            return a.first < b.first;
+        });
         mesh.indices.reserve(total_idx);
-        mesh.primitives.reserve(sec.materials.size());
-        for (const auto& [mk, mb] : sec.materials) {
+        mesh.primitives.reserve(ordered_mats.size());
+        for (const auto& [mk, mb_ptr] : ordered_mats) {
+            const MaterialBucket& mb = *mb_ptr;
             if (mb.indices.empty()) continue;
             scene::Primitive p;
             p.first_index = u32(mesh.indices.size());

@@ -615,10 +615,12 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
             LOG_WARN("Car %s: its body of its own (%s): %s; the model's is drawn", name.c_str(), mod->glb_path.c_str(), e.what());
         }
     body_shown_.fill(false);
-    for (int brake = 0; brake < 2; ++brake) {
+    // A custom .glb body has no separate brake-lamp geometry variant; upload it once in body_[0] and share it.
+    const int brake_count = own ? 1 : 2;
+    for (int brake = 0; brake < brake_count; ++brake) {
         // With turned parts: the body without them, and each part alone.
         const int turned = moving_ && !moving_->parts.empty() ? -1 : -2;
-        scene::Model m = own ? *own : body_levels(brake, -1, turned);
+        scene::Model m = own ? std::move(*own) : body_levels(brake, -1, turned);
         if (!own) mark_gt4_car_glass(m);
         if (!own && mod && mod->fit) gt3r::fit_body(m, *mod->fit);
         if (moving_ && !moving_->weights.empty()) {
@@ -1264,7 +1266,7 @@ void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& 
     // The driver (in the car's frame), before the body and its glass.
     if (draw_driver && !still_.empty() && driver_shows(s, eye, view))
         for (const std::unique_ptr<DriverFigure>& d : still_) d->add_items(items, body);
-    if (const render::GpuModel* m = body_[s.brake_lamps ? 1 : 0].get()) {
+    if (const render::GpuModel* m = (s.brake_lamps && body_[1]) ? body_[1].get() : body_[0].get()) {
         render::DrawItem it{m, body, lod};
         it.far_whole = true;
         items.push_back(it);

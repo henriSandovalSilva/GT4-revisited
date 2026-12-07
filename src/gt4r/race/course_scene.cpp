@@ -274,7 +274,7 @@ CourseScene::CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_co
     for (const scene::Mesh& m : gc.scenery.meshes)
         for (const scene::Primitive& p : m.primitives) stats_.triangles += p.index_count / 3;
 
-    scenery_ = std::make_unique<render::GpuModel>(ctx, gc.scenery, true);
+    scenery_ = std::make_unique<render::GpuModel>(ctx, gc.scenery, false);
     occluder_.add(gc.scenery);
     gc.scenery = {};
     try {
@@ -379,11 +379,11 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
     {
         render::DrawItem it{scenery_.get(), {}, 0};
         it.nodes = nodes;   // the list's models in its order
-        it.in_order = true; // (in file order without a list)
-        it.frame_alpha = true;
+        it.in_order = !custom_; // (in file order without a list; custom .glb sorts opaque front-to-back)
+        it.frame_alpha = !custom_;
         it.lights = lights;
         it.sphere_map = true;
-        it.guard_band = true;
+        it.guard_band = !custom_;
         items.push_back(it);
         // The animated models with the scenery they were taken from.
         make_animated(nodes);
@@ -468,11 +468,11 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
             render::DrawItem it{scenery_.get(), {}, 0};
             it.nodes = &g.nodes;
             it.fade = g.weight;
-            it.in_order = it.in_order_join = true;
-            it.frame_alpha = true;
+            it.in_order = it.in_order_join = !custom_;
+            it.frame_alpha = !custom_;
             it.lights = lights;
             it.sphere_map = true;
-            it.guard_band = true;
+            it.guard_band = !custom_;
             items.push_back(it);
         }
 }
