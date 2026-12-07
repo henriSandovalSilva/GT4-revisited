@@ -184,8 +184,9 @@ int GameSave::needed_kb() const {
 }
 
 // The garage file's header brought up to date (0x1CE868): checked against the game's key and
-// serial, the money put in, the serial slot not holding the game's serial given `serial`, a
-// new stamp.
+// serial, the money put in, and when `serial` is non-zero the slot not holding the game's serial
+// is updated to `serial`, with a new stamp. Passing `serial == 0` keeps both serial slots intact
+// so an existing on-disk profile stays valid until the new profile replaces it.
 Result GameSave::update_header(GameState& s, u32 serial, bool money) {
     std::optional<Bytes> file = read("garage");
     if (!file || file->size() < kHeader) return Result::InvalidFile;
@@ -195,30 +196,34 @@ Result GameSave::update_header(GameState& s, u32 serial, bool money) {
         (stamp_ && get32(h + 0x34) != stamp_ && get32(h + 0x3C) != stamp_))
         return Result::DifferentMemoryCard;
     if (money) put32(h, u32(u64(s.money) >> 32)), put32(h + 4, u32(s.money));
-    if (get32(h + 0x2C) == s.garage_serial) put32(h + 0x30, serial);
-    else put32(h + 0x2C, serial);
+    if (serial) {
+        if (get32(h + 0x2C) == s.garage_serial) put32(h + 0x30, serial);
+        else put32(h + 0x2C, serial);
+    }
     const u32 previous = get32(h + 0x3C);
     u32 stamp = previous + clock_word();
     if (!stamp) stamp = 1;
     put32(h + 0x34, previous), put32(h + 0x3C, stamp);
     encode_header(h, s.garage_key);
-    // A truncated garage file can be loaded when missing slots fall back to entry metadata;
-    // expand it to the canonical size (filling any missing tail with unused-slot noise)
-    // before writing car records so slot offsets are always in bounds.
-    if (file->size() < kGarageFile) {
-        const size_t prev_size = file->size();
-        file->resize(kGarageFile, 0);
-        fill_new_garage(file->data() + prev_size, kGarageFile - prev_size, s.garage_key);
-    }
-    // The header and the cars' records, each in its slot (the program writes a slot when the
-    // car driven changes; here all at once).
-    for (size_t i = 0; i < s.garage.size() && i < GameState::kGarageSize; ++i)
-        if (s.garage[i].record) {
-            const size_t at = kHeader + i * kSlotSize;
-            const Bytes slot = encode_slot(ByteSpan(s.garage[i].record->bytes.data(), CarRecord::kSize), s.garage_key, u32(i), clock_word());
-            if (slot.size() != kSlotSize || at + kSlotSize > file->size()) return Result::InvalidFile;
-            std::memcpy(file->data() + at, slot.data(), kSlotSize);
+    if (money || !serial) {
+        // A truncated garage file can be loaded when missing slots fall back to entry metadata;
+        // expand it to the canonical size (filling any missing tail with unused-slot noise)
+        // before writing car records so slot offsets are always in bounds.
+        if (file->size() < kGarageFile) {
+            const size_t prev_size = file->size();
+            file->resize(kGarageFile, 0);
+            fill_new_garage(file->data() + prev_size, kGarageFile - prev_size, s.garage_key);
         }
+        // The header and the cars' records, each in its slot (the program writes a slot when the
+        // car driven changes; here all at once).
+        for (size_t i = 0; i < s.garage.size() && i < GameState::kGarageSize; ++i)
+            if (s.garage[i].record) {
+                const size_t at = kHeader + i * kSlotSize;
+                const Bytes slot = encode_slot(ByteSpan(s.garage[i].record->bytes.data(), CarRecord::kSize), s.garage_key, u32(i), clock_word());
+                if (slot.size() != kSlotSize || at + kSlotSize > file->size()) return Result::InvalidFile;
+                std::memcpy(file->data() + at, slot.data(), kSlotSize);
+            }
+    }
     if (!write("garage", *file)) return Result::DeviceError;
     stamp_ = stamp;
     return Result::Ok;
@@ -278,11 +283,16 @@ Result GameSave::save(GameState& s) {
     }
     u32 serial = s.garage_serial + 1;
     if (!serial) serial = 1;
-    if (const Result r = update_header(s, serial, true); r != Result::Ok) return r;
+    // Phase 1: write money and car slots while preserving both existing serial slots in the
+    // garage header, so the previous on-disk profile stays accepted if interrupted before rename.
+    if (const Result r = update_header(s, 0, true); r != Result::Ok) return r;
     const Bytes payload = write_game(s, codes_);
     if (!write(name_, scramble(to_layout(payload, layout_), 0, clock_word()))) return Result::DeviceError;
-    s.garage_serial = serial;
     s.saved_image = payload;
+    // Phase 2: the new profile (carrying s.garage_serial) is now on disk; rotate the inactive
+    // garage header slot to the next serial for the following save.
+    if (const Result r = update_header(s, serial, false); r != Result::Ok) return r;
+    s.garage_serial = serial;
     return Result::Ok;
 }
 

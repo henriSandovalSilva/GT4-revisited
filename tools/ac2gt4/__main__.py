@@ -273,8 +273,13 @@ def _load_surface_rules(track_dir: Path, layout: Optional[str] = None):
     return []
 
 
-def _read_track_name(track_dir: Path, fallback: str) -> str:
-    for ui_path in (track_dir / "ui" / "ui_track.json", *track_dir.glob("ui/*/ui_track.json")):
+def _read_track_name(track_dir: Path, fallback: str, layout: Optional[str] = None) -> str:
+    candidates: List[Path] = []
+    if layout:
+        candidates.append(track_dir / "ui" / layout / "ui_track.json")
+    candidates.append(track_dir / "ui" / "ui_track.json")
+    candidates.extend(track_dir.glob("ui/*/ui_track.json"))
+    for ui_path in candidates:
         if ui_path.is_file():
             try:
                 data = json.loads(ui_path.read_text(encoding="utf-8", errors="replace"))
@@ -335,6 +340,13 @@ def convert_car_dir(
     return report
 
 
+def _default_track_label(track_dir: Path, layout: Optional[str]) -> str:
+    layout_clean = layout.strip() if layout else ""
+    if layout_clean:
+        return f"{track_dir.name}_{layout_clean}"
+    return track_dir.name
+
+
 def convert_track_dir(
     track_dir: Path,
     out_dir: Path,
@@ -343,8 +355,8 @@ def convert_track_dir(
     layout: Optional[str] = None,
     max_tex: int = 2048,
 ) -> ConversionReport:
-    track_label = sanitize_label(label or track_dir.name, fallback="ac_track")
-    track_name = _read_track_name(track_dir, track_label)
+    track_label = sanitize_label(label or _default_track_label(track_dir, layout), fallback="ac_track")
+    track_name = _read_track_name(track_dir, track_label, layout=layout)
     kn5 = _load_track_kn5(track_dir, layout=layout)
 
     courses_out = out_dir / "courses"
@@ -419,7 +431,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: source directory does not exist: {src}", file=sys.stderr)
         return 2
 
-    lbl = sanitize_label(args.label or src.name)
+    default_lbl = _default_track_label(src, args.layout) if args.cmd == "track" else src.name
+    lbl = sanitize_label(args.label or default_lbl)
     out_dir: Path = args.out or (Path.cwd() / f"out_{lbl}")
 
     try:

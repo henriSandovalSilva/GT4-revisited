@@ -1767,7 +1767,10 @@ public:
         if (!lap.seed || !(r.car = lap.seed->solo(0)) || !lap.given.empty() || !disc_) return r;
         try {
             const std::vector<size_t> one{0};
-            r.planner = sim::ai::Field::open(*disc_, setup_.course, *r.car, one);
+            const db::ModCourseDef* mod_course = app_ && app_->db() ? app_->db()->mod_course(setup_.course) : nullptr;
+            const course::AiData* fallback_ai = world_ && world_->course().ai_data() ? &*world_->course().ai_data() : nullptr;
+            gt3r::Vfs* vfs = app_ ? app_->vfs() : nullptr;
+            r.planner = sim::ai::Field::open(*disc_, vfs, setup_.course, *r.car, one, sim::ai::Pace{}, mod_course, fallback_ai);
             r.planner->set_shadow(0);
         } catch (const std::exception& e) {
             LOG_WARN("Drive: the lap's car runs without a driver of its own: %s", e.what());
@@ -1994,41 +1997,84 @@ public:
         };
         return std::filesystem::path(app_->data_dir()) / "ghosts" / (clean(setup_.course) + "__" + clean(setup_.car) + ".gt4g");
     }
+    static constexpr u32 kMaxAutoGhostSections = 64u;
+    static constexpr u32 kMaxAutoGhostDeltaBins = 20000u;
+    static constexpr u32 kMaxAutoGhostFrames = 60u * 60u * 50u; // 180,000 steps (50 min at 60 Hz)
+
     void save_auto_ghost() const {
         if (!is_time_trial_mode() || !app_ || !ghost_best_ || !ghost_best_->seed) return;
+        if (ghost_best_->frames.empty() || ghost_best_->frames.size() > kMaxAutoGhostFrames) {
+            LOG_WARN("Drive: skipping auto-save ghost (%zu frames exceeds limit %u)", ghost_best_->frames.size(), kMaxAutoGhostFrames);
+            return;
+        }
+        if (ghost_best_->sections.size() > kMaxAutoGhostSections || best_delta_table_.size() > kMaxAutoGhostDeltaBins) {
+            LOG_WARN("Drive: skipping auto-save ghost (sections=%zu, delta_bins=%zu exceed limits)", ghost_best_->sections.size(), best_delta_table_.size());
+            return;
+        }
         const std::filesystem::path path = ghost_file_path();
         if (path.empty()) return;
+        std::filesystem::path tmp_path = path;
+        tmp_path += ".tmp";
         try {
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
-            std::ofstream f(path, std::ios::binary | std::ios::trunc);
-            if (!f) return;
-            auto wr = [&](const void* p, size_t n) { f.write(reinterpret_cast<const char*>(p), std::streamsize(n)); };
-            const char magic[4] = {'G', 'T', '4', 'G'};
-            const u32 ver = 1;
-            wr(magic, 4);
-            wr(&ver, sizeof ver);
-            wr(&ghost_best_->ms, sizeof ghost_best_->ms);
-            wr(&ghost_best_->moment.units, 1);
-            wr(&ghost_best_->moment.remainder, 1);
-            wr(&ghost_best_->moment.share, sizeof ghost_best_->moment.share);
-            std::vector<u8> car_rec(0x10A0, 0);
-            sim::Record r;
-            r.car = ghost_best_->seed->record(0), r.x = ghost_best_->seed->gt4_record(0), r.layout = ghost_best_->seed->wheel_layout(0);
-            sim::store_car_record(r, std::span<u8>(car_rec.data(), car_rec.size()));
-            wr(car_rec.data(), car_rec.size());
-            const u32 sec_n = u32(ghost_best_->sections.size());
-            wr(&sec_n, sizeof sec_n);
-            if (sec_n) wr(ghost_best_->sections.data(), sec_n * sizeof(s64));
-            const u32 delta_n = u32(best_delta_table_.size());
-            wr(&delta_n, sizeof delta_n);
-            if (delta_n) wr(best_delta_table_.data(), delta_n * sizeof(s64));
+            if (ec) {
+                LOG_WARN("Drive: auto-save ghost mkdir failed: %s", ec.message().c_str());
+                return;
+            }
             const u32 frame_n = u32(ghost_best_->frames.size());
-            wr(&frame_n, sizeof frame_n);
-            for (const race::PadRecord& pr : ghost_best_->frames) wr(pr.bytes.data(), pr.bytes.size());
-            wr(&ghost_best_->release_at, sizeof ghost_best_->release_at);
+            bool write_ok = false;
+            {
+                std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+                if (!f) {
+                    LOG_WARN("Drive: auto-save ghost could not open %s", tmp_path.string().c_str());
+                    return;
+                }
+                auto wr = [&](const void* p, size_t n) { f.write(reinterpret_cast<const char*>(p), std::streamsize(n)); };
+                const char magic[4] = {'G', 'T', '4', 'G'};
+                const u32 ver = 1;
+                wr(magic, 4);
+                wr(&ver, sizeof ver);
+                wr(&ghost_best_->ms, sizeof ghost_best_->ms);
+                wr(&ghost_best_->moment.units, 1);
+                wr(&ghost_best_->moment.remainder, 1);
+                wr(&ghost_best_->moment.share, sizeof ghost_best_->moment.share);
+                std::vector<u8> car_rec(0x10A0, 0);
+                sim::Record r;
+                r.car = ghost_best_->seed->record(0), r.x = ghost_best_->seed->gt4_record(0), r.layout = ghost_best_->seed->wheel_layout(0);
+                sim::store_car_record(r, std::span<u8>(car_rec.data(), car_rec.size()));
+                wr(car_rec.data(), car_rec.size());
+                const u32 sec_n = u32(ghost_best_->sections.size());
+                wr(&sec_n, sizeof sec_n);
+                if (sec_n) wr(ghost_best_->sections.data(), sec_n * sizeof(s64));
+                const u32 delta_n = u32(best_delta_table_.size());
+                wr(&delta_n, sizeof delta_n);
+                if (delta_n) wr(best_delta_table_.data(), delta_n * sizeof(s64));
+                wr(&frame_n, sizeof frame_n);
+                for (const race::PadRecord& pr : ghost_best_->frames) wr(pr.bytes.data(), pr.bytes.size());
+                wr(&ghost_best_->release_at, sizeof ghost_best_->release_at);
+                f.flush();
+                write_ok = f.good();
+                f.close();
+                if (!f.good()) write_ok = false;
+            }
+            if (!write_ok) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                LOG_WARN("Drive: auto-save ghost write failed for %s", path.filename().string().c_str());
+                return;
+            }
+            std::filesystem::rename(tmp_path, path, ec);
+            if (ec) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                LOG_WARN("Drive: auto-save ghost rename failed: %s", ec.message().c_str());
+                return;
+            }
             LOG_INFO("Drive: auto-saved ghost %s (%lld ms, %u frames)", path.filename().string().c_str(), (long long)ghost_best_->ms, frame_n);
         } catch (const std::exception& e) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
             LOG_WARN("Drive: auto-save ghost failed: %s", e.what());
         }
     }
@@ -2050,20 +2096,20 @@ public:
             std::vector<u8> car_rec(0x10A0, 0);
             if (!rd(car_rec.data(), car_rec.size())) return;
             u32 sec_n = 0;
-            if (!rd(&sec_n, sizeof sec_n) || sec_n > 64) return;
+            if (!rd(&sec_n, sizeof sec_n) || sec_n > kMaxAutoGhostSections) return;
             std::vector<s64> sections(sec_n, -1);
             if (sec_n && !rd(sections.data(), sec_n * sizeof(s64))) return;
             u32 delta_n = 0;
-            if (!rd(&delta_n, sizeof delta_n) || delta_n > 20000) return;
+            if (!rd(&delta_n, sizeof delta_n) || delta_n > kMaxAutoGhostDeltaBins) return;
             std::vector<s64> delta_tbl(delta_n, -1);
             if (delta_n && !rd(delta_tbl.data(), delta_n * sizeof(s64))) return;
             u32 frame_n = 0;
-            if (!rd(&frame_n, sizeof frame_n) || frame_n == 0 || frame_n > 60 * 60 * 20) return;
+            if (!rd(&frame_n, sizeof frame_n) || frame_n == 0 || frame_n > kMaxAutoGhostFrames) return;
             std::vector<race::PadRecord> frames(frame_n);
             for (u32 k = 0; k < frame_n; ++k)
                 if (!rd(frames[k].bytes.data(), frames[k].bytes.size())) return;
             s64 release_at = -1;
-            rd(&release_at, sizeof release_at);
+            if (!rd(&release_at, sizeof release_at)) return;
             std::unique_ptr<sim::Session> seed = world_->session()->solo(0);
             if (!seed) return;
             sim::Record r;
@@ -4212,9 +4258,10 @@ public:
                     }
                 }
             }
-            // A reversed layout is its own course file (crs/r_<name>); one the disc does not have is
-            // driven forward.
-            if (!app.vfs()->exists("crs/" + setup_.course) && setup_.course.rfind("r_", 0) == 0) {
+            // A reversed layout is its own course file (crs/r_<name>); check registered mod courses
+            // under the exact label before falling back to driving a missing disc reverse layout forward.
+            const bool is_mod_course = app.db() && app.db()->mod_course(setup_.course) != nullptr;
+            if (!is_mod_course && !app.vfs()->exists("crs/" + setup_.course) && setup_.course.rfind("r_", 0) == 0) {
                 LOG_WARN("Drive: the disc has no reversed layout crs/%s: the course is driven forward", setup_.course.c_str());
                 setup_.course = setup_.course.substr(2);
             }
@@ -4256,7 +4303,7 @@ public:
         if (db::SpecDb* sdb = app.db()) {
             cars_ = sdb->cars();
             for (db::CourseEntry& c : sdb->courses())
-                if (app.vfs()->exists("crs/" + c.label)) courses_.push_back(std::move(c));
+                if (sdb->mod_course(c.label) != nullptr || app.vfs()->exists("crs/" + c.label)) courses_.push_back(std::move(c));
         }
         if (cars_.empty() || courses_.empty()) throw FormatError("This disc's cars and courses are not read yet.");
         for (size_t i = 0; i < courses_.size(); ++i)
@@ -6448,7 +6495,8 @@ private:
                 entries.emplace_back(setup_.opponents[i], i < setup_.opponent_equipment.size() ? setup_.opponent_equipment[i] : std::nullopt);
             setup_.grid_slots = g.series.races_run >= 1 ? menu::championship_grid_places(*menus_, entries) : std::vector<int>{};
         }
-        if (!app.vfs()->exists("crs/" + setup_.course) && setup_.course.rfind("r_", 0) == 0) setup_.course = setup_.course.substr(2);
+        const bool is_mod_course = app.db() && app.db()->mod_course(setup_.course) != nullptr;
+        if (!is_mod_course && !app.vfs()->exists("crs/" + setup_.course) && setup_.course.rfind("r_", 0) == 0) setup_.course = setup_.course.substr(2);
         apply_course_start(app, setup_, true);
         result_.reset(), result_tried_ = false, reported_ = false;
         hud_.reset(), race_.reset();

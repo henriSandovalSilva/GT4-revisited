@@ -16,6 +16,7 @@
 #include <compare>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -391,47 +392,82 @@ void append_wall_chains(const std::vector<std::array<Vec3, 3>>& tris, std::vecto
         edges.push_back({a, b, false});
     }
 
-    auto near_xz = [](const Vec3& p, const Vec3& q) {
+    constexpr float kMatchDist = 0.2f; // within 20 cm in XZ
+    constexpr float kMatchDistSq = kMatchDist * kMatchDist;
+    constexpr float kMatchMaxDy = 1.5f; // keep vertically stacked overpass walls from welding together
+    auto cell_coord = [](float v) -> s32 {
+        const double c = std::floor(double(v) / double(kMatchDist));
+        if (!std::isfinite(c)) return 0;
+        return s32(std::clamp(c, -1e9, 1e9));
+    };
+    auto cell_key = [](s32 cx, s32 cz) -> u64 {
+        return (u64(u32(cx)) << 32) | u64(u32(cz));
+    };
+    auto near_pt = [](const Vec3& p, const Vec3& q) {
         const float dx = p.x - q.x, dz = p.z - q.z;
-        return dx * dx + dz * dz < 0.04f; // within 20 cm
+        return dx * dx + dz * dz < kMatchDistSq && std::fabs(p.y - q.y) < kMatchMaxDy;
+    };
+
+    // Spatial hash indexes on edge endpoints for O(N) chaining on dense AC wall meshes.
+    std::unordered_map<u64, std::vector<size_t>> start_grid, end_grid;
+    start_grid.reserve(edges.size());
+    end_grid.reserve(edges.size());
+    for (size_t j = 0; j < edges.size(); ++j) {
+        start_grid[cell_key(cell_coord(edges[j].a.x), cell_coord(edges[j].a.z))].push_back(j);
+        end_grid[cell_key(cell_coord(edges[j].b.x), cell_coord(edges[j].b.z))].push_back(j);
+    }
+
+    auto take_match = [&](std::unordered_map<u64, std::vector<size_t>>& grid, const Vec3& target, bool match_a) -> size_t {
+        const s32 cx = cell_coord(target.x);
+        const s32 cz = cell_coord(target.z);
+        size_t best_j = edges.size();
+        float best_d2 = kMatchDistSq;
+        for (s32 oz = -1; oz <= 1; ++oz) {
+            for (s32 ox = -1; ox <= 1; ++ox) {
+                auto it = grid.find(cell_key(cx + ox, cz + oz));
+                if (it == grid.end()) continue;
+                auto& bucket = it->second;
+                size_t k = 0;
+                while (k < bucket.size()) {
+                    const size_t j = bucket[k];
+                    if (edges[j].used) {
+                        bucket[k] = bucket.back();
+                        bucket.pop_back();
+                        continue;
+                    }
+                    const Vec3& pt = match_a ? edges[j].a : edges[j].b;
+                    const float dx = target.x - pt.x, dz = target.z - pt.z;
+                    const float d2 = dx * dx + dz * dz;
+                    if (d2 < best_d2 && std::fabs(target.y - pt.y) < kMatchMaxDy) {
+                        best_d2 = d2;
+                        best_j = j;
+                    }
+                    ++k;
+                }
+            }
+        }
+        if (best_j < edges.size()) edges[best_j].used = true;
+        return best_j;
     };
 
     // Chain directed edges end-to-start into polylines.
     for (size_t i = 0; i < edges.size(); ++i) {
         if (edges[i].used) continue;
         edges[i].used = true;
-        std::vector<Vec3> chain = {edges[i].a, edges[i].b};
+        std::deque<Vec3> chain = {edges[i].a, edges[i].b};
         // Extend forward
-        for (;;) {
-            bool found = false;
-            for (size_t j = 0; j < edges.size(); ++j) {
-                if (edges[j].used) continue;
-                if (near_xz(chain.back(), edges[j].a)) {
-                    edges[j].used = true;
-                    chain.push_back(edges[j].b);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found || near_xz(chain.front(), chain.back())) break;
+        while (!near_pt(chain.front(), chain.back())) {
+            const size_t j = take_match(start_grid, chain.back(), true);
+            if (j >= edges.size()) break;
+            chain.push_back(edges[j].b);
         }
         // Extend backward if not yet closed
-        if (!near_xz(chain.front(), chain.back())) {
-            for (;;) {
-                bool found = false;
-                for (size_t j = 0; j < edges.size(); ++j) {
-                    if (edges[j].used) continue;
-                    if (near_xz(edges[j].b, chain.front())) {
-                        edges[j].used = true;
-                        chain.insert(chain.begin(), edges[j].a);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found || near_xz(chain.front(), chain.back())) break;
-            }
+        while (!near_pt(chain.front(), chain.back())) {
+            const size_t j = take_match(end_grid, chain.front(), false);
+            if (j >= edges.size()) break;
+            chain.push_front(edges[j].a);
         }
-        const bool closed = chain.size() >= 3 && near_xz(chain.front(), chain.back());
+        const bool closed = chain.size() >= 3 && near_pt(chain.front(), chain.back());
         if (closed) chain.pop_back();
         if (chain.size() < 2) continue;
         if (out_walls.size() + chain.size() > 32767) break; // s16 wall_indices limit
@@ -460,6 +496,7 @@ void index_walls_per_triangle(Runway& r) {
     struct SegBox {
         s16 idx;
         float x0, z0, x1, z1;
+        float y0, y1;
     };
     std::vector<SegBox> boxes;
     boxes.reserve(segs.size());
@@ -467,7 +504,8 @@ void index_walls_per_triangle(Runway& r) {
         if (a > 32767 || (r.wall_vertices[a].tag & (2u << 16)) != 0) continue;
         const Vec3 &pa = r.wall_vertices[a].pos, &pb = r.wall_vertices[b].pos;
         if (!is_finite(pa) || !is_finite(pb)) continue;
-        boxes.push_back({s16(a), std::min(pa.x, pb.x), std::min(pa.z, pb.z), std::max(pa.x, pb.x), std::max(pa.z, pb.z)});
+        boxes.push_back({s16(a), std::min(pa.x, pb.x), std::min(pa.z, pb.z), std::max(pa.x, pb.x), std::max(pa.z, pb.z),
+                         std::min(pa.y, pb.y), std::max(pa.y, pb.y)});
     }
     if (boxes.empty()) return;
 
@@ -510,6 +548,8 @@ void index_walls_per_triangle(Runway& r) {
         const Vec3 &a = r.vertices[t.v[0]].pos, &b = r.vertices[t.v[1]].pos, &c = r.vertices[t.v[2]].pos;
         const float tx0 = std::min({a.x, b.x, c.x}) - kMargin, tx1 = std::max({a.x, b.x, c.x}) + kMargin;
         const float tz0 = std::min({a.z, b.z, c.z}) - kMargin, tz1 = std::max({a.z, b.z, c.z}) + kMargin;
+        // Require vertical overlap with the road triangle so overpass/bridge barriers cannot hit cars below.
+        const float ty0 = std::min({a.y, b.y, c.y}) - 1.5f, ty1 = std::max({a.y, b.y, c.y}) + 3.5f;
         hits.clear();
         if (++stamp == 0) {
             std::fill(seen.begin(), seen.end(), 0);
@@ -519,7 +559,7 @@ void index_walls_per_triangle(Runway& r) {
             if (hits.size() >= 255 || seen[bi] == stamp) return;
             seen[bi] = stamp;
             const SegBox& sb = boxes[bi];
-            if (sb.x1 < tx0 || sb.x0 > tx1 || sb.z1 < tz0 || sb.z0 > tz1) return;
+            if (sb.x1 < tx0 || sb.x0 > tx1 || sb.z1 < tz0 || sb.z0 > tz1 || sb.y1 < ty0 || sb.y0 > ty1) return;
             hits.push_back(sb.idx);
         };
         for (size_t bi : large_boxes) try_box(bi);
@@ -1007,6 +1047,17 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                         for (int k = 0; k < 4; ++k) base_color[k] = float(pbr["baseColorFactor"][size_t(k)].number());
                     if (pbr["baseColorTexture"].is_object() && pbr["baseColorTexture"].has("index"))
                         tex_idx = get_texture(pbr["baseColorTexture"]["index"].integer(), target, tex_cache);
+                    if (tex_idx >= 0) {
+                        // Legacy ac2gt4 exports wrote AC's HDR ksDiffuse (typically 0.10..0.45) into
+                        // uniform gray baseColorFactor on textured materials, crushing track exposure.
+                        const float lo = std::min(base_color[0], std::min(base_color[1], base_color[2]));
+                        const float hi = std::max(base_color[0], std::max(base_color[1], base_color[2]));
+                        if (hi - lo <= 1e-3f && lo >= 0.08f && hi <= 0.65f) {
+                            const float v = (base_color[0] + base_color[1] + base_color[2]) * (1.0f / 3.0f);
+                            const float lifted = std::clamp(0.75f + (v - 0.08f) * (0.25f / 0.57f), 0.75f, 1.0f);
+                            base_color[0] = base_color[1] = base_color[2] = lifted;
+                        }
+                    }
                 }
                 if (mat["extensions"].is_object() && mat["extensions"].has("KHR_materials_unlit")) unlit = true;
                 if (mat["doubleSided"].boolean()) flags |= scene::kDoubleSided;

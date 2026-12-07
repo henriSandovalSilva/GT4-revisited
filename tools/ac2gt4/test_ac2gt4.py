@@ -643,6 +643,102 @@ class TestAc2Gt4(unittest.TestCase):
             # Shared livery.png deduplicated across LOD0/LOD1/LOD2; only livery.png + lod1_extra.png embedded
             self.assertEqual(len(doc["images"]), 2)
 
+    def test_cockpit_hr_skips_cockpit_lr_and_falls_back_when_empty(self) -> None:
+        # When COCKPIT_HR has geometry, COCKPIT_LR must be skipped to prevent VR z-fighting.
+        cockpit_hr = Kn5Node(
+            node_class=1,
+            name="COCKPIT_HR",
+            active=False,
+            children=[_quad_mesh("HI_DASH", -1, size=1.0)],
+        )
+        cockpit_lr = Kn5Node(
+            node_class=1,
+            name="COCKPIT_LR",
+            active=False,
+            children=[_quad_mesh("LO_DASH", -1, size=1.0)],
+        )
+        kn5_both = Kn5File(
+            version=6,
+            textures=[],
+            materials=[],
+            root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("BODY", -1), cockpit_lr, cockpit_hr]),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_both = Path(tmp) / "both.glb"
+            rep_both = convert_car_kn5_to_glb(kn5_both, glb_both)
+            self.assertTrue(rep_both.has_interior)
+            doc, _ = _parse_glb_chunks(glb_both.read_bytes())
+            names = {n["name"] for n in doc["nodes"]}
+            self.assertIn("HI_DASH", names)
+            self.assertNotIn("LO_DASH", names)
+
+            # When COCKPIT_HR is empty, fall back to COCKPIT_LR.
+            empty_hr = Kn5Node(node_class=1, name="COCKPIT_HR", active=False, children=[])
+            kn5_fallback = Kn5File(
+                version=6,
+                textures=[],
+                materials=[],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("BODY", -1), empty_hr, cockpit_lr]),
+            )
+            glb_fb = Path(tmp) / "fallback.glb"
+            rep_fb = convert_car_kn5_to_glb(kn5_fallback, glb_fb)
+            self.assertTrue(rep_fb.has_interior)
+            doc_fb, _ = _parse_glb_chunks(glb_fb.read_bytes())
+            names_fb = {n["name"] for n in doc_fb["nodes"]}
+            self.assertIn("LO_DASH", names_fb)
+
+    def test_track_layout_produces_distinct_default_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            track_dir = root_tmp / "park"
+            (track_dir / "ui" / "gp").mkdir(parents=True)
+            (track_dir / "ui" / "short").mkdir(parents=True)
+            (track_dir / "ui" / "gp" / "ui_track.json").write_text(
+                json.dumps({"name": "Park GP"}), encoding="utf-8"
+            )
+            (track_dir / "ui" / "short" / "ui_track.json").write_text(
+                json.dumps({"name": "Park Short"}), encoding="utf-8"
+            )
+            kn5_gp = Kn5File(
+                version=5,
+                textures=[],
+                materials=[],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("1ROAD_GP", -1, size=20.0)]),
+            )
+            kn5_short = Kn5File(
+                version=5,
+                textures=[],
+                materials=[],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("1ROAD_SHORT", -1, size=10.0)]),
+            )
+            (track_dir / "park_gp.kn5").write_bytes(write_kn5_bytes(kn5_gp))
+            (track_dir / "park_short.kn5").write_bytes(write_kn5_bytes(kn5_short))
+            (track_dir / "models_gp.ini").write_text("[MODEL_0]\nFILE=park_gp.kn5\n", encoding="utf-8")
+            (track_dir / "models_short.ini").write_text("[MODEL_0]\nFILE=park_short.kn5\n", encoding="utf-8")
+
+            out_dir = root_tmp / "shared_pack"
+            self.assertEqual(cli_main(["track", str(track_dir), "--layout", "gp", "-o", str(out_dir)]), 0)
+            self.assertEqual(cli_main(["track", str(track_dir), "--layout", "short", "-o", str(out_dir)]), 0)
+
+            gp_glb = out_dir / "courses" / "park_gp.glb"
+            gp_ini = out_dir / "courses" / "park_gp.ini"
+            short_glb = out_dir / "courses" / "park_short.glb"
+            short_ini = out_dir / "courses" / "park_short.ini"
+            self.assertTrue(gp_glb.is_file() and gp_ini.is_file())
+            self.assertTrue(short_glb.is_file() and short_ini.is_file())
+            self.assertIn("label = park_gp", gp_ini.read_text(encoding="utf-8"))
+            self.assertIn("name = Park GP", gp_ini.read_text(encoding="utf-8"))
+            self.assertIn("label = park_short", short_ini.read_text(encoding="utf-8"))
+            self.assertIn("name = Park Short", short_ini.read_text(encoding="utf-8"))
+
+            # Explicit --label still overrides the layout-derived default.
+            self.assertEqual(
+                cli_main(["track", str(track_dir), "--layout", "short", "--label", "custom_park", "-o", str(out_dir)]),
+                0,
+            )
+            self.assertTrue((out_dir / "courses" / "custom_park.glb").is_file())
+            self.assertTrue((out_dir / "courses" / "custom_park.ini").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

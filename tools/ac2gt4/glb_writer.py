@@ -335,7 +335,10 @@ def _build_materials_and_textures(
                 break
 
         ks_diff = km.get_property("ksDiffuse")
-        if ks_diff is not None and 0.05 <= ks_diff.value_a <= 1.0:
+        # In AC shaders, ksDiffuse scales HDR sun response (often 0.10..0.45); applying it raw to
+        # textured glTF materials crushes albedo in GT4's normalized lighting. Keep [1,1,1,1] when
+        # a baseColorTexture is present and only use ksDiffuse for untextured materials.
+        if "baseColorTexture" not in pbr and ks_diff is not None and 0.05 <= ks_diff.value_a <= 1.0:
             v = ks_diff.value_a
             pbr["baseColorFactor"] = [v, v, v, 1.0]
 
@@ -493,10 +496,16 @@ def convert_car_kn5_to_glb(
                 builder.add_node(name="steering_wheel", matrix=steer_world, children=children, is_root=True)
                 report.has_steering_wheel = True
 
-    # Emit interior (from COCKPIT_HR), skipping any nested STEER_HR already extracted above
+    # Emit interior (preferring COCKPIT_HR over COCKPIT_LR to avoid z-fighting in VR),
+    # skipping any nested STEER_HR already extracted above.
     if interior_nodes:
         int_children: List[int] = []
+        hr_emitted = False
         for int_node, int_world in interior_nodes:
+            uname_upper = int_node.name.strip().upper()
+            if hr_emitted and uname_upper.endswith("_LR"):
+                continue
+            before = len(int_children)
             if int_node.node_class in (2, 3) and int_node.positions and len(int_node.indices) >= 3:
                 m_idx = builder.add_mesh(
                     name=int_node.name or "interior_mesh",
@@ -511,6 +520,8 @@ def convert_car_kn5_to_glb(
             else:
                 for ch in int_node.children:
                     _emit_kn5_subtree_local(ch, int_world, builder, mat_map, report, int_children, skip_names=(_CAR_STEER_RE,))
+            if uname_upper.endswith("_HR") and len(int_children) > before:
+                hr_emitted = True
         if int_children:
             builder.add_node(name="interior", children=int_children, is_root=True)
             report.has_interior = True
