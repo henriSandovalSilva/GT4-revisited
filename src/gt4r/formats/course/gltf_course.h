@@ -11,12 +11,14 @@
 // - synthetic Env0 block and SunParams built from the track's .ini [environment].
 
 #include "gt4r/base/types.h"
+#include "gt4r/formats/course/ai_line.h"
 #include "gt4r/formats/course/runway.h"
 #include "gt4r/formats/db/mod_courses.h"
 
 #include "race/sun_glare.h"
 #include "scene/model.h"
 
+#include <optional>
 #include <string>
 
 namespace gt4r::course {
@@ -27,6 +29,7 @@ struct GltfCourse {
     Runway road;
     Bytes env0;
     gt3r::race::SunParams env;
+    std::optional<AiData> ai_data; // optional AI driving line from AI_LINE* nodes in the .glb
 };
 
 // Synthesizes a valid Env0 section (0x1800 bytes) from `def`'s [environment] fields, with

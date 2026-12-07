@@ -25,6 +25,9 @@ struct ModCarBody {
     std::optional<gt3r::BodyFit> fit;             // the borrowed body (and its shadow, lamps, camera places) stretched
     std::shared_ptr<const Bytes> glb;             // a body of its own: the model's body at every level of detail
     std::string glb_path;
+    std::shared_ptr<const Bytes> wheel;           // [model] wheel: custom .glb, GT3RIM1-wrapped .glb, or MDLS wheel set
+    std::shared_ptr<const Bytes> showroom_wheel;  // optional showroom wheel when [model] wheel names a mod wheel with a separate menu rim
+    std::string wheel_key;                        // identifies the wheel for key()
     std::optional<std::array<float, 3>> paint;    // its paint materials' color (0..1): the paint chosen of [paints]
     float lower = 0;                              // m: [model] lower_mm
     gt3r::race::ModLamps lamps; // [lamps]: the body of its own's lamp glows (race/car_lamp_list.h)

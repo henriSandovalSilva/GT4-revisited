@@ -8,6 +8,7 @@
 // the environment block is the shared engine's layout and is read by its own reader.
 
 #include "formats/course/visibility.h"
+#include "gt4r/formats/course/ai_line.h"
 #include "gt4r/formats/course/course_file.h"
 #include "gt4r/formats/course/runway.h"
 #include "gt4r/race/animated_models.h"
@@ -22,6 +23,7 @@
 #include <array>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,6 +44,8 @@ public:
     CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_course, const std::string& name);
     ~CourseScene();
     bool custom() const { return custom_; }
+    // Optional AI driving line embedded in a custom .glb (AI_LINE* nodes); nullopt on disc courses or when absent.
+    const std::optional<course::AiData>& ai_data() const { return ai_data_; }
 
     // A race's view, its mirror; a split screen's half and its mirror (their own lists: slots 4 and 7); the race view with
     // the race object's list switch off (race +0xE334 = 0: a photo's exposure 0x334730 and the race's photo finder 0x3C5430;
@@ -141,6 +145,7 @@ private:
     Bytes data_;
     Bytes custom_env0_;
     bool custom_ = false;
+    std::optional<course::AiData> ai_data_;
     course::CourseFile file_;
     course::Runway road_;
     gt3r::race::SunParams env_;

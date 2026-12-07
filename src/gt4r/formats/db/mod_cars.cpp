@@ -145,6 +145,14 @@ std::string ModCarDef::model_path(bool menu, int time_of_day) const {
     return {};
 }
 
+std::string ModCarDef::wheel_path() const {
+    if (wheel.empty() || wheel[0] == '/' || wheel[0] == '\\' || wheel.find("..") != std::string::npos) return {};
+    const std::string lw = to_lower(wheel);
+    const bool is_file = wheel.find('/') != std::string::npos || wheel.find('\\') != std::string::npos ||
+                         (lw.size() > 4 && lw.compare(lw.size() - 4, 4, ".glb") == 0);
+    return is_file ? folder() + wheel : std::string();
+}
+
 std::optional<ModCarDef::TireSize> parse_tire_size(std::string_view s) {
     // "255/35R21", "255/35 R21", "255/35ZR21", "205/60R15.5"
     std::string t;
@@ -374,7 +382,6 @@ std::optional<ModCarDef> parse_mod_car(std::string_view text, std::string* error
         d.paints.clear();
     }
     if (d.paints.size() > 64) return fail("[paints]: at most 64");
-    if (!d.wheel.empty()) warn("[model] wheel: not in this game yet; the body car's wheels are kept");
     if (!valid_label(d.label)) return fail("[car] label is 1 to 40 characters of a-z, 0-9 and _");
     if (d.name.empty()) return fail("[car] name is needed");
     if (d.donor.empty()) return fail("[car] donor is needed (a car of the disc its other parts are taken from)");
@@ -477,6 +484,16 @@ bool ModCarBuilder::add(const ModCarDef& d, ModCarStatus& st) {
     if (donor_row.size() < 0x18) return fail("the donor's car row is not read");
     std::optional<u32> body_id = donor_id;
     if (!d.body.empty() && !(body_id = car_labels->id(d.body))) return fail("[car] model '" + d.body + "' is not a car of this disc");
+    // When a custom .glb body car sets [model] wheel = <disc_car_label> (and no [car] model), borrow that catalog car's
+    // model file for its wheels/tires/brakes unless a mod wheel .ini with that label exists in the mod folder.
+    const bool has_own_model = !d.model_file.empty() || !d.model_menu.empty() || !d.model_race.empty() ||
+                               !d.model_time[0].empty() || !d.model_time[1].empty() || !d.model_time[2].empty();
+    if (d.body.empty() && has_own_model && !d.wheel.empty() && d.wheel_path().empty()) {
+        if (const std::optional<u32> wcar = car_labels->id(d.wheel)) {
+            const std::string local_ini = d.folder() + "wheels/" + d.wheel + ".ini";
+            if (!gt3r::read_host_file(local_ini)) body_id = wcar;
+        }
+    }
     // Gran Turismo 4's program has no drive without an engine: its motors (the Priuses' hybrid box, the Insight's assist motor,
     // the DN-X's motors) each work beside one, and a drive of our own would bring behavior the game does not have.
     if (d.electric)

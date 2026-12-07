@@ -81,6 +81,8 @@ struct ModCarDef {
     std::string folder() const;
     // The body of its own for the menus (`menu`) or a race at a time of day (0 day, 1 evening, 2 night): its host path, "" none.
     std::string model_path(bool menu, int time_of_day) const;
+    // The wheel of its own when [model] wheel names a relative file path (e.g. models/wheel.glb): its host path, "" if unset or a label.
+    std::string wheel_path() const;
 
     // [cockpit]: optional VR cockpit settings for custom mod cars with 3D interiors.
     struct Cockpit {

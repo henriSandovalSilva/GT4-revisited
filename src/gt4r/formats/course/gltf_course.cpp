@@ -495,6 +495,86 @@ void index_walls_per_triangle(Runway& r) {
     }
 }
 
+// Populates Runway::checkpoint_lookup and Cluster::checkpoint_first / checkpoint_count so
+// RoadGround::course_distance() and CourseLines::prepare() can locate the checkpoint gate pair
+// containing any point on the road.
+void index_checkpoints_per_cluster(Runway& r) {
+    r.checkpoint_lookup.clear();
+    const size_t ncp = r.checkpoints.size();
+    if (ncp < 2 || r.clusters.empty()) return;
+
+    struct CpBox {
+        float x0, z0, x1, z1;
+    };
+    std::vector<CpBox> cp_boxes(ncp);
+    for (size_t i = 0; i < ncp; ++i) {
+        const Runway::Checkpoint& a = r.checkpoints[i];
+        const Runway::Checkpoint& b = r.checkpoints[(i + 1) % ncp];
+        cp_boxes[i] = {
+            std::min({a.left.x, a.right.x, b.left.x, b.right.x}),
+            std::min({a.left.z, a.right.z, b.left.z, b.right.z}),
+            std::max({a.left.x, a.right.x, b.left.x, b.right.x}),
+            std::max({a.left.z, a.right.z, b.left.z, b.right.z}),
+        };
+    }
+
+    constexpr float kMargin = 10.0f;
+    for (Runway::Cluster& c : r.clusters) {
+        c.checkpoint_first = 0;
+        c.checkpoint_count = 0;
+        if (c.triangles.empty() || r.checkpoint_lookup.size() >= 0xFFFFu) continue;
+        float x0 = 1e30f, z0 = 1e30f, x1 = -1e30f, z1 = -1e30f;
+        for (u16 ti : c.triangles) {
+            const Runway::Triangle& t = r.triangles[ti];
+            for (u16 vi : t.v) {
+                const Vec3& p = r.vertices[vi].pos;
+                x0 = std::min(x0, p.x), x1 = std::max(x1, p.x);
+                z0 = std::min(z0, p.z), z1 = std::max(z1, p.z);
+            }
+        }
+        x0 -= kMargin, x1 += kMargin, z0 -= kMargin, z1 += kMargin;
+
+        const size_t first = r.checkpoint_lookup.size();
+        for (size_t i = 0; i < ncp && r.checkpoint_lookup.size() < 0xFFFFu; ++i) {
+            const CpBox& cb = cp_boxes[i];
+            if (cb.x1 < x0 || cb.x0 > x1 || cb.z1 < z0 || cb.z0 > z1) continue;
+            r.checkpoint_lookup.push_back(u16(i));
+        }
+        const size_t count = r.checkpoint_lookup.size() - first;
+        if (count > 0) {
+            c.checkpoint_first = u16(first);
+            c.checkpoint_count = u16(std::min<size_t>(count, 0xFFFFu));
+        }
+    }
+}
+
+// Extracts ordered world-space vertices from a glTF mesh primitive (LINE_STRIP, LINES, POINTS, or TRIANGLES)
+// for an AI_LINE spline node.
+void extract_mesh_polyline(const Glb& g, int mesh_idx, const Mat4& world, std::vector<AiSample>& out) {
+    const Value& mesh = g.doc["meshes"][size_t(mesh_idx)];
+    if (!mesh.is_object()) return;
+    const Value& prims = mesh["primitives"];
+    for (size_t pi = 0; pi < prims.size(); ++pi) {
+        const Value& pr = prims[pi];
+        const Value& attrs = pr["attributes"];
+        if (!attrs.has("POSITION")) continue;
+        const Glb::Accessor pos_acc = g.accessor(attrs["POSITION"].integer());
+        auto push_vert = [&](size_t i) {
+            if (i >= pos_acc.count) return;
+            const float lp[3] = {pos_acc.get(i, 0), pos_acc.get(i, 1), pos_acc.get(i, 2)};
+            float wp[3];
+            world.point(lp, wp);
+            out.push_back({wp[0], wp[1], wp[2], 3.5f, 3.5f, 0.0f});
+        };
+        if (pr.has("indices")) {
+            const Glb::Accessor idx_acc = g.accessor(pr["indices"].integer());
+            for (size_t i = 0; i < idx_acc.count; ++i) push_vert(idx_acc.index(i));
+        } else {
+            for (size_t i = 0; i < pos_acc.count; ++i) push_vert(i);
+        }
+    }
+}
+
 } // namespace
 
 Bytes make_synthetic_env0(const db::ModCourseDef& def) {
@@ -645,8 +725,14 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         Vec3 right_axis{1, 0, 0};
         float half_width = 30.0f;
     };
+    struct AiMarker {
+        int index = 0;
+        AiSample sample;
+    };
     std::vector<GridMarker> grid_markers;
     std::vector<CpMarker> cp_markers;
+    std::vector<AiMarker> ai_markers;
+    std::vector<AiSample> ai_mesh_samples;
     std::vector<std::array<Vec3, 3>> wall_tris;
 
     auto append_visual_node = [&](int mesh_idx, int node_id, const std::string& node_name, const Mat4& world,
@@ -883,6 +969,18 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 cp.right = {cp.middle.x + cp.right_axis.x * cp.half_width, cp.middle.y, cp.middle.z + cp.right_axis.z * cp.half_width};
             }
             cp_markers.push_back(cp);
+        } else if (starts_with(uname, "AI_LINE")) {
+            if (mesh_idx >= 0) {
+                extract_mesh_polyline(g, mesh_idx, world, ai_mesh_samples);
+            } else {
+                const Vec3 p = world.translation();
+                const float local_x[3] = {1.0f, 0.0f, 0.0f};
+                float wx[3];
+                world.dir(local_x, wx);
+                const float sx = std::sqrt(wx[0] * wx[0] + wx[2] * wx[2]);
+                const float hw = sx > 1.5f ? std::min(sx, 30.0f) : 3.5f;
+                ai_markers.push_back({parse_trailing_index(uname, "AI_LINE_"), {p.x, p.y, p.z, hw, hw, 0.0f}});
+            }
         } else if (starts_with(uname, "SKY_")) {
             if (mesh_idx >= 0) append_visual_node(mesh_idx, 0, node_name, world, out.sky, tex_to_sky, true);
         } else {
@@ -956,6 +1054,18 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     out.road.length = total_dist;
     out.road.start_v = 0.0f;
     out.road.goal_v = 0.0f;
+    index_checkpoints_per_cluster(out.road);
+
+    // Optional AI driving line embedded in the .glb (AI_LINE mesh/polyline or AI_LINE_0..N empties).
+    if (ai_mesh_samples.size() >= 4) {
+        out.ai_data = AiData::from_samples(ai_mesh_samples, &out.road);
+    } else if (ai_markers.size() >= 4) {
+        std::sort(ai_markers.begin(), ai_markers.end(), [](const AiMarker& a, const AiMarker& b) { return a.index < b.index; });
+        std::vector<AiSample> samples;
+        samples.reserve(ai_markers.size());
+        for (const AiMarker& m : ai_markers) samples.push_back(m.sample);
+        out.ai_data = AiData::from_samples(samples, &out.road);
+    }
 
     // Sort start grid places (START_0..5), or synthesize 6 slots along CP_0 -> CP_1 if omitted.
     std::sort(grid_markers.begin(), grid_markers.end(), [](const GridMarker& a, const GridMarker& b) { return a.index < b.index; });

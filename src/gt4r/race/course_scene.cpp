@@ -264,6 +264,7 @@ CourseScene::CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_co
     course::GltfCourse gc = course::load_gltf_course(*glb, mod_course, name);
     road_ = std::move(gc.road);
     custom_env0_ = std::move(gc.env0);
+    ai_data_ = std::move(gc.ai_data);
     env_ = gc.env;
     color_scale_ = 1.0f;
     scenery_fix_ = 128;

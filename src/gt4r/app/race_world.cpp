@@ -651,7 +651,9 @@ void RaceWorld::build_simulation() {
                     pace.start_speed = u8(std::lround(std::clamp(first.start_speed * 3.6f, 0.0f, 255.0f)));
                     const race::CourseStart cs = race::course_start(*app_.db(), setup_.course);
                     pace.strip = cs.strip, pace.start_look = u8(std::max(0, race::start_code_digit(cs.code, 3)));
-                    field_ = sim::ai::Field::open(*app_.disc(), setup_.course, *session_, computer, pace);
+                    const db::ModCourseDef* mod_course = app_.db() ? app_.db()->mod_course(setup_.course) : nullptr;
+                    const course::AiData* fallback_ai = course_ && course_->ai_data() ? &*course_->ai_data() : nullptr;
+                    field_ = sim::ai::Field::open(*app_.disc(), app_.vfs(), setup_.course, *session_, computer, pace, mod_course, fallback_ai);
                     // B-spec: the player's car's driver takes his commands.
                     if (computer_player_) field_->set_bspec(0);
                     for (size_t i = 0; i < setup_.entries.size(); ++i)
@@ -737,8 +739,13 @@ void RaceWorld::plan_starts(const sim::Program& program, std::vector<sim::Entry>
         const WorldEntry& we = i < overrides_.size() && overrides_[i] ? *overrides_[i] : setup_.entries[i];
         on_line = on_line || we.start_speed > 0 || !std::isnan(we.start_distance) || we.start_kind == 6; // (a pit start: the stop line's box)
     }
-    if (on_line && !start_course_->has_lines() && app_.disc())
-        if (const std::optional<course::AiData> data = sim::ai::Field::read(*app_.disc(), setup_.course)) start_course_->add_lines(*data, sim::ai::Tables::load(program));
+    if (on_line && !start_course_->has_lines() && app_.disc()) {
+        const db::ModCourseDef* mod_course = app_.db() ? app_.db()->mod_course(setup_.course) : nullptr;
+        const course::AiData* fallback_ai = course_ && course_->ai_data() ? &*course_->ai_data() : nullptr;
+        if (const std::optional<course::AiData> data =
+                sim::ai::Field::read(*app_.disc(), app_.vfs(), setup_.course, mod_course, &road, fallback_ai))
+            start_course_->add_lines(*data, sim::ai::Tables::load(program));
+    }
     starts_.clear();
     for (size_t i = 0; i < entries.size(); ++i) {
         const WorldEntry& we = i < overrides_.size() && overrides_[i] ? *overrides_[i] : setup_.entries[i];

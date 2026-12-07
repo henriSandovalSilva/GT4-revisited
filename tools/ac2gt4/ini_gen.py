@@ -1,0 +1,177 @@
+"""Generators for GT4 Revisited mod.ini, cars/<label>.ini, and courses/<label>.ini."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+from .acd_parser import CarData
+
+
+def sanitize_label(raw: str, fallback: str = "ac_mod") -> str:
+    """Convert any folder/name string into a valid GT4 label (a-z, 0-9, _, max 40 chars)."""
+    s = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")
+    s = re.sub(r"_+", "_", s)
+    if not s:
+        s = fallback
+    return s[:40]
+
+
+def _downsample_curve(curve: Sequence[Tuple[float, float]], max_points: int = 24) -> List[Tuple[float, float]]:
+    """Keep at most 24 sorted unique 100-RPM-bucket points for GT4 mod_cars.cpp."""
+    if not curve:
+        return []
+    ordered = sorted((r, t) for r, t in curve if r >= 0 and t >= 0)
+    dedup: List[Tuple[float, float]] = []
+    last_bucket = -1
+    for rpm, nm in ordered:
+        bucket = int(round(rpm / 100.0))
+        if bucket <= last_bucket or bucket > 255:
+            continue
+        last_bucket = bucket
+        dedup.append((float(bucket * 100), nm))
+    if len(dedup) <= max_points:
+        return dedup
+    step = (len(dedup) - 1) / float(max_points - 1)
+    return [dedup[int(round(i * step))] for i in range(max_points)]
+
+
+def generate_mod_ini(mod_name: str, description: str = "") -> str:
+    lines = [
+        "[mod]",
+        f"name = {mod_name}",
+    ]
+    if description:
+        clean_desc = " ".join(description.split())[:200]
+        lines.append(f"description = {clean_desc}")
+    return "\n".join(lines) + "\n"
+
+
+def generate_car_ini(
+    label: str,
+    car: CarData,
+    glb_rel_path: str,
+    donor: str = "formula_gt_04",
+    has_interior: bool = False,
+    wheel_label: Optional[str] = None,
+) -> str:
+    """Generate cars/<label>.ini compatible with src/gt4r/formats/db/mod_cars.cpp."""
+    lines: List[str] = [
+        "[car]",
+        f"label = {label}",
+        f"name = {car.name or label}",
+        f"donor = {donor}",
+        "category = racing",
+    ]
+    if car.brand:
+        lines.append(f"maker = {car.brand}")
+    if car.year and 1900 <= car.year <= 2100:
+        lines.append(f"year = {car.year}")
+
+    # [body]
+    body_lines: List[str] = []
+    if car.weight_kg and car.weight_kg >= 100:
+        body_lines.append(f"weight_kg = {int(round(car.weight_kg))}")
+    if car.cd and 0.1 <= car.cd <= 2.5:
+        body_lines.append(f"cd = {car.cd:.3f}")
+    if body_lines:
+        lines.append("")
+        lines.append("[body]")
+        lines.extend(body_lines)
+
+    # [powertrain]
+    pt_lines: List[str] = []
+    if car.idle_rpm and 300 <= car.idle_rpm <= 8000:
+        pt_lines.append(f"idle_rpm = {int(round(car.idle_rpm))}")
+    if car.max_rpm and 1000 <= car.max_rpm <= 25500:
+        pt_lines.append(f"max_rpm = {int(round(car.max_rpm))}")
+    curve = _downsample_curve(car.power_curve, max_points=24)
+    if len(curve) >= 2:
+        pts_str = " ".join(f"{int(r)}:{t:.1f}" for r, t in curve)
+        pt_lines.append(f"curve = {pts_str}")
+    if pt_lines:
+        lines.append("")
+        lines.append("[powertrain]")
+        lines.extend(pt_lines)
+
+    # [drivetrain]
+    dt_lines: List[str] = [f"drive = {car.drive_type}"]
+    if car.gears:
+        dt_lines.append("gears = " + " ".join(f"{g:.3f}" for g in car.gears[:11]))
+    if car.final_drive and car.final_drive > 0:
+        dt_lines.append(f"final_drive = {car.final_drive:.3f}")
+    if car.reverse_gear and car.reverse_gear > 0:
+        dt_lines.append(f"reverse = {car.reverse_gear:.3f}")
+    lines.append("")
+    lines.append("[drivetrain]")
+    lines.extend(dt_lines)
+
+    # [tires]
+    if car.front_tire or car.rear_tire:
+        lines.append("")
+        lines.append("[tires]")
+        if car.front_tire:
+            lines.append(f"front = {car.front_tire}")
+        if car.rear_tire:
+            lines.append(f"rear = {car.rear_tire}")
+
+    # [model]
+    lines.append("")
+    lines.append("[model]")
+    lines.append(f"file = {glb_rel_path}")
+    if wheel_label:
+        lines.append(f"wheel = {wheel_label}")
+
+    # [cockpit]
+    lines.append("")
+    lines.append("[cockpit]")
+    if car.driver_eyes:
+        x, y, z = car.driver_eyes
+        lines.append(f"seat = {x:.3f}, {y:.3f}, {z:.3f}")
+    lines.append(f"has_interior = {1 if has_interior else 0}")
+    lines.append("hide_driver_in_vr = 1")
+
+    return "\n".join(lines) + "\n"
+
+
+def generate_course_ini(
+    label: str,
+    name: str,
+    glb_rel_path: str,
+    ai_line_rel_path: Optional[str] = None,
+    donor: str = "tsukuba",
+    surface: str = "dry",
+    max_cars: int = 6,
+) -> str:
+    """Generate courses/<label>.ini compatible with src/gt4r/formats/db/mod_courses.cpp."""
+    lines: List[str] = [
+        "[course]",
+        f"label = {label}",
+        f"name = {name or label}",
+        f"donor = {donor}",
+        f"glb = {glb_rel_path}",
+    ]
+    if ai_line_rel_path:
+        lines.append(f"ai_line = {ai_line_rel_path}")
+    lines.extend([
+        f"surface = {surface}",
+        f"max_cars = {max(1, min(6, max_cars))}",
+        "",
+        "[environment]",
+        "far_clip = 2500",
+        "sun_elevation = 38",
+        "sun_azimuth = 135",
+        "sun_color = 1.0, 0.96, 0.90",
+        "ambient_color = 0.38, 0.42, 0.48",
+        "sky_color = 0.35, 0.58, 0.90",
+        "horizon_color = 0.70, 0.78, 0.88",
+        "ground_color = 0.20, 0.22, 0.18",
+        "fog_color = 0.70, 0.78, 0.88",
+        "fog_distance = 1600",
+        "fog_min = 0.35",
+        "shadow_alpha = 0.55",
+        "shadow_length = 1.2",
+        "night = 0",
+    ])
+    return "\n".join(lines) + "\n"

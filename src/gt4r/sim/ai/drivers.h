@@ -25,8 +25,15 @@
 #include <string>
 #include <vector>
 
+namespace gt3r {
+class Vfs;
+}
+
 namespace gt4r {
 class Disc;
+namespace db {
+struct ModCourseDef;
+}
 }
 
 namespace gt4r::sim::ai {
@@ -194,8 +201,19 @@ public:
     // With the course's driver file read from the disc (crs/<course>.ad). Throws std::runtime_error without one.
     static std::unique_ptr<Field> open(Disc& disc, const std::string& course, const Session& session, std::span<const size_t> computer,
                                        const Pace& pace = {});
+    // VFS + custom course overload: checks mod course ai_line (.ad or .csv), VFS crs/<course>.ad,
+    // `fallback` (e.g. .glb AI_LINE), and disc crs/<course>.ad. Throws std::runtime_error if none exist.
+    static std::unique_ptr<Field> open(Disc& disc, gt3r::Vfs* vfs, const std::string& course, const Session& session,
+                                       std::span<const size_t> computer, const Pace& pace = {},
+                                       const db::ModCourseDef* mod_course = nullptr,
+                                       const course::AiData* fallback = nullptr);
     // The file of a course (crs/<course>.ad), nullopt when the disc has none.
     static std::optional<course::AiData> read(Disc& disc, const std::string& course);
+    // VFS + custom course overload (same resolution order as open() above), nullopt when absent.
+    static std::optional<course::AiData> read(Disc& disc, gt3r::Vfs* vfs, const std::string& course,
+                                              const db::ModCourseDef* mod_course = nullptr,
+                                              const course::Runway* road = nullptr,
+                                              const course::AiData* fallback = nullptr);
 
     // The inputs during a start's countdown: the engines held around their shift speed.
     void hold(std::span<race::CarInput> inputs);

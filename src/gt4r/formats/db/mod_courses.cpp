@@ -93,19 +93,19 @@ std::string stem_of(std::string_view path) {
     return to_lower(name);
 }
 
-std::string resolve_glb_path(const std::string& ini_file, const std::string& glb) {
-    if (glb.empty()) return {};
+std::string resolve_mod_asset_path(const std::string& ini_file, const std::string& rel) {
+    if (rel.empty()) return {};
     // Try relative to the mod root first (e.g. "courses/spa.glb"), then relative to the ini's folder (e.g. "spa.glb").
     const std::string mod_root = mod_folder_of(ini_file, "courses");
     if (!mod_root.empty()) {
-        const std::string p = mod_root + glb;
+        const std::string p = mod_root + rel;
         if (gt3r::host_path_exists(p)) return p;
     }
     const size_t at = mod_file_name_at(ini_file);
     const std::string dir = ini_file.substr(0, at);
-    const std::string p2 = dir + glb;
+    const std::string p2 = dir + rel;
     if (gt3r::host_path_exists(p2)) return p2;
-    return mod_root.empty() ? p2 : mod_root + glb;
+    return mod_root.empty() ? p2 : mod_root + rel;
 }
 
 } // namespace
@@ -128,6 +128,7 @@ std::optional<ModCourseDef> parse_mod_course(std::string_view text, std::string_
     }
     d.glb = value_text(ini.get("course", "glb").value_or(ini.get("course", "model").value_or("")));
     if (d.glb.empty()) return fail("missing [course] glb");
+    d.ai_line = value_text(ini.get("course", "ai_line").value_or(ini.get("course", "ai_file").value_or("")));
 
     if (auto surf = ini.get("course", "surface")) {
         const std::string v = to_lower(value_text(*surf));
@@ -207,10 +208,17 @@ ModCourses ModCourses::build(SpecDb& db, std::string_view list) {
         }
         def->mod = mod;
         def->file = file;
-        def->glb_path = resolve_glb_path(file, def->glb);
+        def->glb_path = resolve_mod_asset_path(file, def->glb);
         if (!gt3r::host_path_exists(def->glb_path)) {
             out.statuses_.push_back({mod, file, def->label, def->name, def->donor, "missing glb file: " + def->glb_path, std::move(warn)});
             continue;
+        }
+        if (!def->ai_line.empty()) {
+            def->ai_line_path = resolve_mod_asset_path(file, def->ai_line);
+            if (!gt3r::host_path_exists(def->ai_line_path)) {
+                warn.push_back("missing ai_line file: " + def->ai_line_path);
+                def->ai_line_path.clear();
+            }
         }
         defs.push_back(std::move(*def));
     }

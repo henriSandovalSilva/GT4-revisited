@@ -2,10 +2,13 @@
 
 #include "gt4r/formats/db/car_parts.h"
 #include "gt4r/formats/db/mod_cars.h"
+#include "gt4r/formats/db/mod_wheels.h"
 #include "gt4r/race/car_spec.h"
 
 #include "base/file.h"
 #include "base/log.h"
+#include "formats/model/wheel_model.h"
+#include "vfs/mod_wheels.h"
 
 #include <cmath>
 #include <cstdio>
@@ -50,6 +53,7 @@ std::string ModCarBody::key() const {
             k += t;
         }
     }
+    if (!wheel_key.empty()) k += "|w:" + wheel_key;
     if (cockpit_seat || hide_driver_in_vr || has_interior) {
         char c[64];
         std::snprintf(c, sizeof c, "|ck%d%d", int(hide_driver_in_vr), int(has_interior));
@@ -94,12 +98,57 @@ std::optional<ModCarBody> mod_car_body(db::SpecDb& db, const std::string& label,
             out.fit = f;
         }
     }
+    if (!d->wheel.empty()) {
+        if (const std::string wp = d->wheel_path(); !wp.empty()) {
+            if (std::optional<Bytes> f = gt3r::read_host_file(wp)) {
+                out.wheel = std::make_shared<const Bytes>(std::move(*f));
+                out.wheel_key = wp;
+            } else {
+                LOG_WARN("Mod car %s: its wheel %s is not read: the body car's wheels are kept", label.c_str(), wp.c_str());
+            }
+        } else {
+            // [model] wheel = <label>: look up a loaded mod wheel (.ini), else a local wheels/<label>.ini in the car's mod.
+            std::string ini_file, mod_id = d->mod;
+            for (const db::ModWheelStatus& s : db.mod_wheels().statuses()) {
+                if (s.loaded() && s.label == d->wheel) {
+                    ini_file = s.file, mod_id = s.mod;
+                    break;
+                }
+            }
+            if (ini_file.empty()) {
+                const std::string local = d->folder() + "wheels/" + d->wheel + ".ini";
+                if (gt3r::read_host_file(local)) ini_file = local;
+            }
+            if (!ini_file.empty()) {
+                const gt3r::ModWheelDef w = gt3r::load_mod_wheel(ini_file, mod_id, db::mod_folder_of(ini_file, "wheels"));
+                auto read_rim = [&](const std::string& p) -> std::shared_ptr<const Bytes> {
+                    if (p.empty() || !gt3r::disc_rim(p).empty()) return nullptr;
+                    std::optional<Bytes> bytes = gt3r::read_host_file(p);
+                    if (!bytes) return nullptr;
+                    if (w.shape.any() && gt3r::is_glb_rim(*bytes)) *bytes = gt3r::wrap_shaped_rim(*bytes, w.shape);
+                    return std::make_shared<const Bytes>(std::move(*bytes));
+                };
+                if (w.error.empty()) {
+                    const std::string& main_file = menu ? w.menu_file() : w.race_file();
+                    out.wheel = read_rim(main_file);
+                    if (!menu && w.menu_file() != w.race_file()) out.showroom_wheel = read_rim(w.menu_file());
+                    if (out.wheel) out.wheel_key = d->wheel + (menu ? ":m" : ":r");
+                } else {
+                    LOG_WARN("Mod car %s: wheel '%s': %s", label.c_str(), d->wheel.c_str(), w.error.c_str());
+                }
+            } else {
+                const db::Labels* cars = db.labels("GENERIC_CAR");
+                if (!cars || !cars->id(d->wheel))
+                    LOG_WARN("Mod car %s: [model] wheel '%s' not found as a .glb, mod wheel, or catalog car", label.c_str(), d->wheel.c_str());
+            }
+        }
+    }
     if (d->cockpit.any()) {
         out.cockpit_seat = d->cockpit.seat;
         out.hide_driver_in_vr = d->cockpit.hide_driver_in_vr;
         out.has_interior = d->cockpit.has_interior;
     }
-    if (!out.glb && !out.fit && !d->cockpit.any()) return std::nullopt;
+    if (!out.glb && !out.wheel && !out.fit && !d->cockpit.any()) return std::nullopt;
     return out;
 }
 

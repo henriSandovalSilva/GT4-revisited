@@ -13,6 +13,7 @@ mods/
     courses/
       spa_francorchamps.ini
       spa_francorchamps.glb
+      spa_francorchamps_ai.csv   # optional: AI racing line for 6-car races
 ```
 
 The `Vfs` automatically discovers every `courses/*.ini` file in enabled mods. When two mods define the same course label, the higher-priority mod wins. Labels cannot overwrite a disc course label.
@@ -25,6 +26,7 @@ label = spa_francorchamps
 name = Circuit de Spa-Francorchamps
 donor = tsukuba
 glb = courses/spa_francorchamps.glb
+ai_line = courses/spa_francorchamps_ai.csv
 surface = dry
 max_cars = 6
 
@@ -53,6 +55,7 @@ night = 0
 | `name` | No | `label` | Display name injected into `COURSE_NAME_<lang>` and `<lang>_StrDB`. |
 | `donor` | No | `tsukuba` | Disc course whose `COURSE` row is cloned. |
 | `glb` (or `model`) | Yes | - | Path to the `.glb`, resolved relative to the mod root (or the `.ini` folder). |
+| `ai_line` (or `ai_file`) | No | - | Optional path to an `ai_line.csv` or GT4 `.ad` binary file for computer opponents (resolved like `glb`). |
 | `surface` | No | donor's | Overrides `COURSE +0x10`: `dry` (`0`), `wet` (`1`), `dirt` (`2`), `snow` (`3`). |
 | `max_cars` | No | donor's | Overrides `COURSE +0x11` (`1` to `6`). |
 
@@ -90,8 +93,32 @@ Export as **glTF Binary (`.glb`)** with **+Y Up** enabled (Blender's default) an
 | `WALL_*` | Track barriers | No | Vertical ribbon meshes; face normals should point **toward the track**. Bottom edges are chained and indexed per nearby road triangle for GT4 wall physics. |
 | `START_0` .. `START_5` | Start grid slots | No | Empties (or meshes). Position snaps to road height; Blender local `+Y` (glTF `-Z`) is the car's forward direction. |
 | `CP_0`, `CP_1`, ... `CP_N` | Lap checkpoints | No | At least 3 required in lap order. Empties (local `X` scale = half-width, default `30 m`) or wide gate meshes spanning the track. |
+| `AI_LINE` / `AI_LINE_0..N` | AI racing line (optional) | No | Mesh/polyline vertices in lap order, or ordered Empties (`X` scale = half-width, default `3.5 m`). Used when `ai_line` is not set in `.ini`. |
 | `SKY_*` | Custom sky dome | Yes | Drawn around the camera without fog. If omitted, a gradient sky dome is generated from `[environment]`. |
 | *(anything else)* | Visual scenery | Yes | **Each glTF node stays a separate mesh** for per-node frustum culling on Quest 3. |
+
+### AI Opponents (`ai_line.csv`, `.ad`, or `.glb` `AI_LINE`)
+
+To race against up to 5 computer opponents on a custom track, supply AI driving data in any of three ways (checked in order; if none exist, the track falls back safely to solo driving):
+
+1. **`[course] ai_line = ...` (or `ai_file`)** in `courses/<label>.ini`, pointing to either an `ai_line.csv` file or a native GT4 binary `.ad` file.
+2. **VFS `crs/<label>.ad`** placed in the mod's `crs/` folder.
+3. **Embedded `AI_LINE` / `AI_LINE_0..N`** nodes inside the `.glb`.
+
+#### `ai_line.csv` format
+
+UTF-8 CSV with an optional header row (`#` and `;` comment lines and blank lines are ignored):
+
+```csv
+x,y,z,left_w,right_w,speed_mps
+12.40,0.00,-15.20,5.5,4.2,48.5
+12.65,0.00,-23.80,5.4,4.3,51.0
+```
+
+- **`x,y,z`** (required, metres): racing line point in the same glTF 2.0 / `Runway` world coordinate frame (`+Y` up) as the `.glb`.
+- **`left_w,right_w`** (optional, default `3.5,3.5`, metres): free drivable width to the left and right of the racing line. GT4 Revisited uses these to synthesize left (`line 2`) and right (`line 1`) passing lines safely inside the track.
+- **`speed_mps`** (optional, default `0`, m/s): reference speed (`0` lets GT4's native physics compute corner speeds per car from arc curvature, tire grip, and downforce).
+- **Order & density**: samples in forward lap order starting after `CP_0`, without duplicating the first point at the end (minimum 4 points; 3–15 m spacing works best).
 
 ### Practical Authoring Tips (Spa & Interlagos)
 

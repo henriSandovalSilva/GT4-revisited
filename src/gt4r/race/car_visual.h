@@ -182,8 +182,10 @@ public:
     // draw entries with the values, the parts' matrices and the blended shapes from its registers.
     void step_motion(Motion& m, float seconds, const MotionInput& in) const;
     // `motion`: this car's moving parts (null: at rest, as a still draw).
+    // `draw_interior`: override whether a .glb mod car's separated interior/cockpit and steering wheel are drawn (nullopt: auto, close/in-car only).
     void add_items(std::vector<render::DrawItem>& items, const CarState& s, const render::Vec3& eye, float step = 1.0f / 60,
-                   const LodView* view = nullptr, bool wheels = true, const Motion* motion = nullptr, bool draw_driver = true) const;
+                   const LodView* view = nullptr, bool wheels = true, const Motion* motion = nullptr, bool draw_driver = true,
+                   std::optional<bool> draw_interior = std::nullopt) const;
     // A wheel away from the car: in a hub's frame, made as a left one (its outer face at -x).
     void add_loose_wheel(std::vector<render::DrawItem>& items, int wheel, const render::Mat4& hub) const;
     // The shadow under the car: after the course, before any car.
@@ -347,6 +349,7 @@ private:
     std::unique_ptr<Moving> moving_;
     std::unique_ptr<render::GpuModel> glb_wheel_;
     render::Mat4 glb_wheel_rest_{};
+    std::unique_ptr<render::GpuModel> glb_interior_;
     ModCockpit mod_cockpit_;
     int lamp_level_ = 0;
     std::vector<std::pair<int, float>> lamp_flash_; // per lit-list lamp: its flashing pattern (0 none) and phase

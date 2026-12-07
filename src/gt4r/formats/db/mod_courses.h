@@ -26,6 +26,8 @@ struct ModCourseDef {
     std::string file;                   // host path of the .ini file
     std::string glb;                    // relative path from [course] glb/model
     std::string glb_path;               // resolved host path to the .glb file
+    std::string ai_line;                // relative path from [course] ai_line/ai_file (.csv or .ad, optional)
+    std::string ai_line_path;           // resolved host path to the AI file (empty if absent)
     std::optional<u8> surface;          // COURSE +0x10: 0 dry, 1 wet, 2 dirt, 3 snow
     std::optional<u8> max_cars;         // COURSE +0x11: max grid size (1..6)
 

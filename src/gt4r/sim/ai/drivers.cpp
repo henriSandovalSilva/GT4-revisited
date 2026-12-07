@@ -1,13 +1,17 @@
 #include "gt4r/sim/ai/drivers.h"
 
 #include "base/ee_math.h"
+#include "base/file.h"
+#include "base/log.h"
 #include "gt4r/sim/ai/drivers_prologue.h"
 #include "gt4r/sim/ai/ee_math.h"
 #include "gt4r/disc/disc.h"
 #include "gt4r/formats/course/ai_line_course.h"
+#include "gt4r/formats/db/mod_courses.h"
 #include "gt4r/sim/exact_bridge.h"
 #include "gt4r/sim/rules_build.h"
 #include "sim/exact/tick.h"
+#include "vfs/vfs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -120,9 +124,70 @@ std::optional<course::AiData> Field::read(Disc& disc, const std::string& course)
     return course::AiData::parse(data);
 }
 
+std::optional<course::AiData> Field::read(Disc& disc, gt3r::Vfs* vfs, const std::string& course,
+                                          const db::ModCourseDef* mod_course, const course::Runway* road,
+                                          const course::AiData* fallback) {
+    if (mod_course) {
+        // 1. Explicit ai_line / ai_file in courses/<label>.ini (.ad binary or .csv).
+        if (!mod_course->ai_line_path.empty()) {
+            if (const std::optional<Bytes> raw = gt3r::read_host_file(mod_course->ai_line_path)) {
+                if (course::AiData::looks_like(*raw)) {
+                    try {
+                        return course::AiData::parse(*raw);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("AI %s: failed to parse %s as .ad (%s)", course.c_str(), mod_course->ai_line_path.c_str(), e.what());
+                    }
+                } else {
+                    const std::string_view sv(reinterpret_cast<const char*>(raw->data()), raw->size());
+                    if (std::optional<course::AiData> csv = course::AiData::from_csv(sv, road)) {
+                        LOG_INFO("AI %s: loaded %zu main points (+ passing lines %zu/%zu) from %s", course.c_str(),
+                                 csv->lines[6].size(), csv->lines[2].size(), csv->lines[1].size(), mod_course->ai_line_path.c_str());
+                        return csv;
+                    }
+                    LOG_WARN("AI %s: failed to parse %s as ai_line.csv", course.c_str(), mod_course->ai_line_path.c_str());
+                }
+            } else {
+                LOG_WARN("AI %s: cannot read ai_line file %s", course.c_str(), mod_course->ai_line_path.c_str());
+            }
+        }
+        // 2. VFS crs/<label>.ad (mod overlay or packaged .ad).
+        if (vfs) {
+            if (const std::optional<Bytes> raw = vfs->read("crs/" + course + ".ad"); raw && course::AiData::looks_like(*raw)) {
+                try {
+                    return course::AiData::parse(*raw);
+                } catch (const std::exception& e) {
+                    LOG_WARN("AI %s: failed to parse VFS crs/%s.ad (%s)", course.c_str(), course.c_str(), e.what());
+                }
+            }
+        }
+        // 3. Embedded AI_LINE spline from the custom .glb (if present).
+        if (fallback && !fallback->lines[6].empty()) {
+            LOG_INFO("AI %s: using %zu points from embedded .glb AI_LINE", course.c_str(), fallback->lines[6].size());
+            return *fallback;
+        }
+        return std::nullopt;
+    }
+
+    // Disc course: check VFS first (allows mod overrides of crs/<course>.ad), then fall back to disc.
+    if (vfs) {
+        if (const std::optional<Bytes> raw = vfs->read("crs/" + course + ".ad"); raw && course::AiData::looks_like(*raw))
+            return course::AiData::parse(*raw);
+    }
+    return read(disc, course);
+}
+
 std::unique_ptr<Field> Field::open(Disc& disc, const std::string& course, const Session& session, std::span<const size_t> computer, const Pace& pace) {
     const std::optional<course::AiData> data = read(disc, course);
     if (!data) throw std::runtime_error("ai: no driver file crs/" + course + ".ad");
+    const Program program = Program::load(disc);
+    return std::make_unique<Field>(session, *data, program, computer, pace);
+}
+
+std::unique_ptr<Field> Field::open(Disc& disc, gt3r::Vfs* vfs, const std::string& course, const Session& session,
+                                   std::span<const size_t> computer, const Pace& pace,
+                                   const db::ModCourseDef* mod_course, const course::AiData* fallback) {
+    const std::optional<course::AiData> data = read(disc, vfs, course, mod_course, &session.ground().road(), fallback);
+    if (!data) throw std::runtime_error("ai: no driver file for " + course);
     const Program program = Program::load(disc);
     return std::make_unique<Field>(session, *data, program, computer, pace);
 }

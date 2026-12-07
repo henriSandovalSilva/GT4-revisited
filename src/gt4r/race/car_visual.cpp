@@ -321,10 +321,11 @@ scene::Model own_body(const ModCarBody& b, const CarSpec& spec, const std::strin
     gt3r::GlbOptions go;
     go.paint = b.paint;
     go.separate_steering_wheel = true;
+    go.separate_interior = true;
+    go.separate_lods = true;
     scene::Model m = gt3r::load_glb(*b.glb, go, name + "/own");
     const float down = 0.5f * (spec.ride_height[0] + spec.ride_height[1]) + b.lower;
     for (scene::Mesh& mesh : m.meshes) {
-        mesh.lod = 0;
         const bool is_wheel = mesh.name == "steering_wheel" || mesh.name == "steering_wheel_env";
         if (is_wheel) {
             // Preserve the steering wheel's local pivot at (0, 0, 0) for rotate_z; shift its rest pose instead.
@@ -474,7 +475,8 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
     const int kLevels = far_wheel_face_ ? kWheelLevels : std::clamp(lod_levels_, 1, 3);
     Bytes far_body;
     int far_set = -1;
-    // The wheel set: a fitted wheel's, else the car file's own.
+    const ModCarBody* mod = opt.mod_body.get();
+    // The wheel set: a fitted aftermarket wheel's, else a mod car's [model] wheel, else the car file's own.
     const auto glb_rim = [&](ByteSpan bytes) -> std::optional<scene::Model> {
         if (bytes.empty() || mdls::is_mdls(bytes)) return std::nullopt;
         try {
@@ -487,9 +489,11 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
             return std::nullopt;
         }
     };
-    const auto fitted_rim = glb_rim(opt.wheel);
+    const ByteSpan eff_wheel = !opt.wheel.empty() ? opt.wheel
+                             : (mod && mod->wheel) ? ByteSpan(*mod->wheel) : ByteSpan{};
+    const auto fitted_rim = glb_rim(eff_wheel);
     const ByteSpan stock_wheel = c.wheel ? file.subspan(c.wheel) : ByteSpan{};
-    const ByteSpan wheel_set = mdls::is_mdls(opt.wheel) ? opt.wheel : stock_wheel;
+    const ByteSpan wheel_set = mdls::is_mdls(eff_wheel) ? eff_wheel : stock_wheel;
     if (!fitted_rim && !wheel_set.empty()) {
         const mdls::Header wh = mdls::read_header(wheel_set);
         const u32 list = wh.texture_lists ? rd32(wheel_set, wh.texture_table) : 0;
@@ -567,7 +571,6 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
         }
         return m;
     };
-    const ModCarBody* mod = opt.mod_body.get();
     if (mod) {
         mod_cockpit_.seat = mod->cockpit_seat;
         mod_cockpit_.hide_driver_in_vr = mod->hide_driver_in_vr;
@@ -577,9 +580,11 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
     if (mod && mod->glb) try {
             own = own_body(*mod, spec, name);
             moving_.reset(); // (the model's moving parts are its body's)
-            // Extract separate steering_wheel / steering_wheel_env meshes so they rotate around their pivot in VR.
-            scene::Model wheel_m;
+            far_wheel_face_ = false; // (a .glb body's lod2 has no baked wheel cards; always draw the wheels)
+            // Extract separate steering_wheel (rotates around pivot) and interior/cockpit (drawn only up close/in-car).
+            scene::Model wheel_m, interior_m;
             wheel_m.name = name + "/steering_wheel";
+            interior_m.name = name + "/interior";
             bool have_rest = false;
             constexpr std::array<float, 16> kIdentity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             for (auto it = own->meshes.begin(); it != own->meshes.end();) {
@@ -587,6 +592,9 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                     if (!have_rest) glb_wheel_rest_ = render::Mat4::from(it->transform), have_rest = true;
                     it->transform = kIdentity;
                     wheel_m.meshes.push_back(std::move(*it));
+                    it = own->meshes.erase(it);
+                } else if (it->name == "interior" || it->name == "interior_env") {
+                    interior_m.meshes.push_back(std::move(*it));
                     it = own->meshes.erase(it);
                 } else {
                     ++it;
@@ -596,6 +604,12 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                 wheel_m.textures = own->textures;
                 wheel_m.compute_bounds();
                 to_gpu(glb_wheel_, std::move(wheel_m));
+            }
+            if (!interior_m.meshes.empty()) {
+                interior_m.textures = own->textures;
+                interior_m.compute_bounds();
+                to_gpu(glb_interior_, std::move(interior_m));
+                mod_cockpit_.has_interior = true;
             }
         } catch (const std::exception& e) {
             LOG_WARN("Car %s: its body of its own (%s): %s; the model's is drawn", name.c_str(), mod->glb_path.c_str(), e.what());
@@ -621,7 +635,7 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                 if (mod && mod->fit) gt3r::fit_body(pm, *mod->fit);
                 to_gpu(part.gpu[size_t(brake)], std::move(pm));
             }
-        if (m.meshes.empty()) throw FormatError("The car's body has nothing to draw.");
+        if (m.meshes.empty() && !glb_interior_) throw FormatError("The car's body has nothing to draw.");
         if (brake == 0) {
             m.compute_bounds();
             min_ = {m.bounds_min[0], m.bounds_min[1], m.bounds_min[2]};
@@ -631,7 +645,8 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
                 lods_ = std::max(lods_, mesh.lod + 1);
                 if (mesh.lod >= 0 && mesh.lod < int(triangles.size())) triangles[size_t(mesh.lod)] += mesh.indices.size() / 3;
             }
-            for (size_t l = 0; l < triangles.size(); ++l) body_shown_[l] = draws_body(int(triangles[l]), int(triangles[0]));
+            for (size_t l = 0; l < triangles.size(); ++l)
+                body_shown_[l] = own ? (triangles[l] > 0) : draws_body(int(triangles[l]), int(triangles[0]));
             occluder_.add(m);
             occluder_.build();
         }
@@ -746,11 +761,14 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
     if ((fitted_rim || !wheel_set.empty()) && car::CarFile::is_car(opt.showroom_car)) try {
             const ByteSpan menu = opt.showroom_car;
             const car::CarFile mc = car::CarFile::parse(menu);
-            // A fitted wheel: its showroom file, else the race's; the car's own: the showroom model's wheel set.
-            const auto menu_rim = glb_rim(opt.showroom_wheel);
+            // A fitted wheel (or mod [model] wheel): its showroom file, else the race's; the car's own: the showroom model's wheel set.
+            const ByteSpan eff_showroom_wheel = !opt.showroom_wheel.empty() ? opt.showroom_wheel
+                                              : !opt.wheel.empty() ? ByteSpan{}
+                                              : (mod && mod->showroom_wheel) ? ByteSpan(*mod->showroom_wheel) : ByteSpan{};
+            const auto menu_rim = glb_rim(eff_showroom_wheel);
             const scene::Model* near_rim = menu_rim ? &*menu_rim : fitted_rim ? &*fitted_rim : nullptr;
-            const ByteSpan near_set = mdls::is_mdls(opt.showroom_wheel) ? opt.showroom_wheel
-                                    : opt.wheel.empty() && mc.wheel ? menu.subspan(mc.wheel) : wheel_set;
+            const ByteSpan near_set = mdls::is_mdls(eff_showroom_wheel) ? eff_showroom_wheel
+                                    : eff_wheel.empty() && mc.wheel ? menu.subspan(mc.wheel) : wheel_set;
             const u32 wheel_models = near_rim ? 4 : near_set.empty() ? 0 : mdls::read_header(near_set).models;
             // (the menus' rim from the disc: the showroom wheel's file or the showroom model's own set; not a mod's GLB rim,
             // whose picture is its own, nor the race's set standing in)
@@ -1231,9 +1249,12 @@ int CarVisual::level(const CarState& s, const render::Vec3& eye, const LodView* 
 }
 
 void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& s, const render::Vec3& eye, float step, const LodView* view, bool wheels,
-                          const Motion* motion, bool draw_driver) const {
+                          const Motion* motion, bool draw_driver, std::optional<bool> draw_interior) const {
     const Mat4 body = body_matrix(s);
     const int lod = level(s, eye, view);
+    const render::Vec3 delta = v3(s.position) - eye;
+    const float dist_sq = render::dot(delta, delta);
+    const bool show_interior = draw_interior.value_or(lod == 0 && (!draw_driver || dist_sq < (view ? 49.0f : 64.0f)));
     std::optional<Mat4> to_body; // (for rim_hidden, made when a rim asks)
     if (wing_) {
         render::DrawItem it{wing_.get(), body * render::translate(wing_place_) * render::scale({wing_scale_, wing_scale_, wing_scale_}), std::min(lod, wing_lods_ - 1)};
@@ -1264,7 +1285,12 @@ void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& 
                     items.push_back(it);
                 }
         }
-        if (glb_wheel_ && glb_wheel_->valid()) {
+        if (show_interior && glb_interior_ && glb_interior_->valid()) {
+            render::DrawItem iit{glb_interior_.get(), body, 0};
+            iit.far_whole = true;
+            items.push_back(iit);
+        }
+        if (show_interior && glb_wheel_ && glb_wheel_->valid()) {
             float wheel_angle = motion ? motion->glb_steering_wheel : 0.0f;
             if (wheel_angle == 0.0f) {
                 constexpr float kMaxRad = 2.3561945f; // 135 deg each way (270 deg lock-to-lock)
@@ -1394,7 +1420,7 @@ bool CarVisual::add_mirror_items(std::vector<render::DrawItem>& items, const Car
     Mat4 m;
     if (!road_mirror(s, m)) return false;
     const size_t first = items.size();
-    add_items(items, s, eye, 1.0f / 60, nullptr, true, motion);
+    add_items(items, s, eye, 1.0f / 60, nullptr, true, motion, true, false);
     for (size_t i = first; i < items.size(); ++i) items[i].transform = m * items[i].transform;
     return true;
 }

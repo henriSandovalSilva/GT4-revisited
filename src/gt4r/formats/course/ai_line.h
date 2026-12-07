@@ -9,11 +9,23 @@
 
 #include <array>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <vector>
 
 namespace gt4r::course {
 
+struct Runway;
+
 using gt3r::s8;
+
+// One sample of a custom track's driving line in course world / glTF coordinates (+Y up, metres).
+struct AiSample {
+    float x = 0, y = 0, z = 0; // world position (metres)
+    float left_w = 3.5f;       // drivable width to the left of the line (metres, >= 0)
+    float right_w = 3.5f;      // drivable width to the right of the line (metres, >= 0)
+    float speed_mps = 0.0f;    // optional reference speed (m/s; 0 = curvature-driven)
+};
 
 struct AiLinePoint {
     u8 kind = 0;          // the stretch from this point: 0 straight, 1 an arc of `radius`
@@ -40,6 +52,15 @@ struct AiData {
     static bool looks_like(ByteSpan file);
     // Throws FormatError.
     static AiData parse(ByteSpan file);
+
+    // Builds AiData (main line 6 + optional left/right passing lines 2/1) from world-space (+Y up)
+    // samples in forward lap order. When `road` is provided, aligns the loop to start right after
+    // CP_0 with strictly increasing course distance. Returns nullopt if fewer than 4 valid points.
+    static std::optional<AiData> from_samples(std::span<const AiSample> samples, const Runway* road = nullptr);
+
+    // Parses an ai_line.csv file (`x,y,z[,left_w[,right_w[,speed_mps]]]`) into AiData.
+    // Returns nullopt if fewer than 4 valid points.
+    static std::optional<AiData> from_csv(std::string_view csv, const Runway* road = nullptr);
 };
 
 } // namespace gt4r::course
