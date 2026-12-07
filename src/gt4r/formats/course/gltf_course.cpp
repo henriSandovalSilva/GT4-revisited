@@ -4,7 +4,9 @@
 
 #include "base/log.h"
 #include "formats/json.h"
+#include "formats/ktx2.h"
 #include "formats/png_reader.h"
+#include "formats/texture_pack.h"
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <utility>
@@ -664,51 +667,90 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     out.scenery.name = name + "/scenery";
     out.sky.name = name + "/sky";
 
-    // Decode all embedded PNG textures once, shared by index with scenery/sky models.
+    // Decode all embedded PNG/KTX2 textures once, shared by index with scenery/sky models.
     const Value& j_textures = g.doc["textures"];
     const Value& j_images = g.doc["images"];
     const Value& j_samplers = g.doc["samplers"];
     std::vector<int> tex_to_scenery(j_textures.size(), -1);
     std::vector<int> tex_to_sky(j_textures.size(), -1);
 
-    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
-        if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
-        if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
-        const Value& jt = j_textures[size_t(gltf_tex)];
-        if (!jt.has("source")) return -1;
-        const int src = jt["source"].integer();
-        if (src < 0 || size_t(src) >= j_images.size()) return -1;
-        const Value& ji = j_images[size_t(src)];
-        if (!ji.has("bufferView")) return -1;
-        const std::string mime = ji["mimeType"].string();
-        if (!mime.empty() && mime != "image/png") {
-            LOG_WARN("Course %s: texture %d has unsupported mimeType '%s' (use PNG)", name.c_str(), gltf_tex, mime.c_str());
-            return -1;
+    auto basisu_source = [](const Value& jt) -> int {
+        const Value& ext = jt["extensions"];
+        if (!ext.is_object()) return -1;
+        const Value& b = ext["KHR_texture_basisu"];
+        if (!b.is_object() || !b.has("source")) return -1;
+        return b["source"].integer(-1);
+    };
+
+    auto apply_sampler = [&](const Value& jt, scene::Texture& t) {
+        if (!jt.has("sampler")) return;
+        const int si = jt["sampler"].integer();
+        if (si >= 0 && size_t(si) < j_samplers.size()) {
+            const Value& js = j_samplers[size_t(si)];
+            if (js.has("wrapS") && js["wrapS"].integer() == 33071) t.clamp_u = true;
+            if (js.has("wrapT") && js["wrapT"].integer() == 33071) t.clamp_v = true;
         }
+    };
+
+    auto decode_image = [&](int gltf_tex, int img_idx, bool allow_fallback_skip) -> std::optional<scene::Texture> {
+        if (img_idx < 0 || size_t(img_idx) >= j_images.size()) return std::nullopt;
+        const Value& ji = j_images[size_t(img_idx)];
+        if (!ji.has("bufferView")) return std::nullopt;
+        const std::string mime = ji["mimeType"].string();
         try {
             const ByteSpan img_bytes = g.view(ji["bufferView"].integer());
+            if (mime == "image/ktx2" || gt3r::is_ktx2(img_bytes)) {
+                gt3r::Ktx2Image ktx = gt3r::parse_ktx2(img_bytes, kMaxCourseTextureDim);
+                if (!gt3r::texture_pack::supports_ktx2_format(ktx.format)) {
+                    if (!allow_fallback_skip) {
+                        LOG_WARN("Course %s: texture %d uses KTX2 ASTC (vkFormat %u) not supported on this GPU; skipping",
+                                 name.c_str(), gltf_tex, static_cast<unsigned>(ktx.format));
+                    }
+                    return std::nullopt;
+                }
+                scene::Texture t;
+                t.name = ji["name"].string();
+                t.width = ktx.width;
+                t.height = ktx.height;
+                t.ktx2 = std::make_shared<const gt3r::Ktx2Image>(std::move(ktx));
+                return t;
+            }
+            if (!mime.empty() && mime != "image/png") {
+                LOG_WARN("Course %s: texture %d has unsupported mimeType '%s' (use PNG or KTX2)", name.c_str(),
+                         gltf_tex, mime.c_str());
+                return std::nullopt;
+            }
             gt3r::PngImage png = gt3r::decode_png(img_bytes, kMaxCourseTextureDim);
             scene::Texture t;
             t.name = ji["name"].string();
             t.width = png.width;
             t.height = png.height;
             t.rgba = std::move(png.rgba);
-            if (jt.has("sampler")) {
-                const int si = jt["sampler"].integer();
-                if (si >= 0 && size_t(si) < j_samplers.size()) {
-                    const Value& js = j_samplers[size_t(si)];
-                    if (js.has("wrapS") && js["wrapS"].integer() == 33071) t.clamp_u = true;
-                    if (js.has("wrapT") && js["wrapT"].integer() == 33071) t.clamp_v = true;
-                }
-            }
-            const int idx = int(target.textures.size());
-            target.textures.push_back(std::move(t));
-            cache[size_t(gltf_tex)] = idx;
-            return idx;
+            return t;
         } catch (const std::exception& e) {
-            LOG_WARN("Course %s: failed to decode PNG texture %d: %s", name.c_str(), gltf_tex, e.what());
-            return -1;
+            LOG_WARN("Course %s: failed to decode texture %d: %s", name.c_str(), gltf_tex, e.what());
+            return std::nullopt;
         }
+    };
+
+    auto get_texture = [&](int gltf_tex, scene::Model& target, std::vector<int>& cache) -> int {
+        if (gltf_tex < 0 || size_t(gltf_tex) >= j_textures.size()) return -1;
+        if (cache[size_t(gltf_tex)] >= 0) return cache[size_t(gltf_tex)];
+        const Value& jt = j_textures[size_t(gltf_tex)];
+        const int basisu_src = basisu_source(jt);
+        const int base_src = jt.has("source") ? jt["source"].integer(-1) : -1;
+        const bool has_separate_fallback = base_src >= 0 && base_src != basisu_src;
+
+        std::optional<scene::Texture> decoded;
+        if (basisu_src >= 0) decoded = decode_image(gltf_tex, basisu_src, has_separate_fallback);
+        if (!decoded && base_src >= 0) decoded = decode_image(gltf_tex, base_src, false);
+        if (!decoded) return -1;
+
+        apply_sampler(jt, *decoded);
+        const int idx = int(target.textures.size());
+        target.textures.push_back(std::move(*decoded));
+        cache[size_t(gltf_tex)] = idx;
+        return idx;
     };
 
     const Value& j_materials = g.doc["materials"];

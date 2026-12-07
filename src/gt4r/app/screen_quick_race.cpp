@@ -117,6 +117,7 @@ struct CustomRace {
     int laps = 2, place = -1; // the player's start place (0 the front; -1 the back)
     PickedCar car;
     std::vector<PickedCar> opponents;
+    bool opponents_explicit = false; // true once user or config explicitly set opponent count (allows 0 = Time Trial)
 
     static PickedCar parse(const std::string& t) {
         PickedCar c;
@@ -132,7 +133,9 @@ struct CustomRace {
         if (const std::string v = get("place"); !v.empty()) place = std::atoi(v.c_str());
         car = parse(get("car"));
         opponents.clear();
-        const int n = std::clamp(std::atoi(get("opponents").c_str()), 0, 63);
+        const std::string opp = get("opponents");
+        opponents_explicit = !opp.empty();
+        const int n = std::clamp(std::atoi(opp.c_str()), 0, 63);
         for (int k = 1; k <= n; ++k) opponents.push_back(parse(cfg.get(section, "opponent" + std::to_string(k)).value_or("")));
     }
     void write(gt3r::IniDocument& cfg, const std::string& section) const {
@@ -514,7 +517,7 @@ private:
         if (custom_.course.empty() && !course_list_.empty()) custom_.course = course_list_.front();
         if (!cars_->find(custom_.car.label)) custom_.car = car_;
         fit_field();
-        if (custom_.opponents.empty() && field_size(custom_.course) > 1) fill_like_arcade(std::min(5, field_size(custom_.course) - 1));
+        if (!custom_.opponents_explicit && custom_.opponents.empty() && field_size(custom_.course) > 1) fill_like_arcade(std::min(5, field_size(custom_.course) - 1));
         pages_.push_back({Page::Custom});
         keep_custom();
     }
@@ -586,7 +589,11 @@ private:
                 pages_.push_back(std::move(n));
             };
         });
-        {
+        const int most = std::max(0, field_size(custom_.course) - 1);
+        const bool time_trial = custom_.opponents.empty() || most <= 0;
+        if (time_trial) {
+            r.info("Laps", "Unlimited (Time Trial)");
+        } else {
             std::vector<std::string> laps;
             for (int n = 1; n <= kMaxLaps; ++n) laps.push_back(std::to_string(n));
             r.choice("Laps", laps, size_t(std::clamp(custom_.laps, 1, kMaxLaps) - 1), [this](size_t i) { custom_.laps = int(i) + 1, keep_custom(); });
@@ -595,36 +602,39 @@ private:
             go_ = [this] { pick(-1); };
         });
         r.choice("Transmission", {"Automatic", "Manual"}, manual_ ? 1 : 0, [this](size_t i) { manual_ = i == 1, keep(); });
-        const int most = field_size(custom_.course) - 1;
         if (most <= 0) {
-            r.info("Opponents", "none on this course");
+            r.info("Opponents", "0 (Time Trial)");
         } else {
-            std::vector<std::string> counts;
+            std::vector<std::string> counts{"0 (Time Trial)"};
             for (int n = 1; n <= most; ++n) counts.push_back(std::to_string(n));
-            const int now = std::clamp(int(custom_.opponents.size()), 1, most);
-            r.choice("Opponents", counts, size_t(now - 1), [this](size_t i) {
-                const int n = int(i) + 1;
-                if (n < int(custom_.opponents.size())) custom_.opponents.resize(size_t(n));
+            const int now = std::clamp(int(custom_.opponents.size()), 0, most);
+            r.choice("Opponents", counts, size_t(now), [this](size_t i) {
+                const int n = int(i);
+                custom_.opponents_explicit = true;
+                if (n == 0) custom_.opponents.clear();
+                else if (n < int(custom_.opponents.size())) custom_.opponents.resize(size_t(n));
                 else if (n > int(custom_.opponents.size())) fill_like_arcade(n);
                 fit_field(), keep_custom();
             });
-            std::vector<std::string> places;
-            const int cars = int(custom_.opponents.size()) + 1;
-            for (int k = 1; k <= cars; ++k) places.push_back(k == 1 ? std::string("1st (pole)") : k == 2 ? "2nd" : k == 3 ? "3rd" : std::to_string(k) + "th");
-            const int mine = custom_.place < 0 ? cars - 1 : std::min(custom_.place, cars - 1);
-            r.choice("Your place", places, size_t(mine), [this, cars](size_t i) { custom_.place = int(i) == cars - 1 ? -1 : int(i), keep_custom(); });
-            std::vector<std::string> levels;
-            for (int v = -10; v <= 10; ++v) levels.push_back(v > 0 ? "+" + std::to_string(v) : std::to_string(v));
-            PageRow& fill = r.choice("Fill the grid like Arcade", levels, size_t(std::clamp(fill_level_, -10, 10) + 10), [this](size_t i) { fill_level_ = int(i) - 10, keep(); });
-            fill.press = [this] { go_ = [this] { fill_like_arcade(int(custom_.opponents.size())), keep_custom(); }; };
-            fill.press_hint = "draw the opponents at this level";
-            for (size_t k = 0; k < custom_.opponents.size(); ++k) {
-                const PickedCar& o = custom_.opponents[k];
-                r.action("Opponent " + std::to_string(k + 1), cars_->name(o.label) + ", " + paint_name(o), "choose another", [this, k] { go_ = [this, k] { pick(int(k)); }; });
+            if (!custom_.opponents.empty()) {
+                std::vector<std::string> places;
+                const int cars = int(custom_.opponents.size()) + 1;
+                for (int k = 1; k <= cars; ++k) places.push_back(k == 1 ? std::string("1st (pole)") : k == 2 ? "2nd" : k == 3 ? "3rd" : std::to_string(k) + "th");
+                const int mine = custom_.place < 0 ? cars - 1 : std::min(custom_.place, cars - 1);
+                r.choice("Your place", places, size_t(mine), [this, cars](size_t i) { custom_.place = int(i) == cars - 1 ? -1 : int(i), keep_custom(); });
+                std::vector<std::string> levels;
+                for (int v = -10; v <= 10; ++v) levels.push_back(v > 0 ? "+" + std::to_string(v) : std::to_string(v));
+                PageRow& fill = r.choice("Fill the grid like Arcade", levels, size_t(std::clamp(fill_level_, -10, 10) + 10), [this](size_t i) { fill_level_ = int(i) - 10, keep(); });
+                fill.press = [this] { go_ = [this] { fill_like_arcade(int(custom_.opponents.size())), keep_custom(); }; };
+                fill.press_hint = "draw the opponents at this level";
+                for (size_t k = 0; k < custom_.opponents.size(); ++k) {
+                    const PickedCar& o = custom_.opponents[k];
+                    r.action("Opponent " + std::to_string(k + 1), cars_->name(o.label) + ", " + paint_name(o), "choose another", [this, k] { go_ = [this, k] { pick(int(k)); }; });
+                }
             }
         }
         r.action("Save as...", custom_.name, "keep it under a name", [this] { go_ = [this] { ask_name(); }; });
-        r.action("Start", "", "start the race", [this] { go_ = [this] { start_custom(app_); }; });
+        r.action("Start", "", time_trial ? "start time trial" : "start the race", [this] { go_ = [this] { start_custom(app_); }; });
     }
     std::string paint_name(const PickedCar& c) {
         const std::vector<CarCatalog::Paint>& p = cars_->paints(c.label);
@@ -707,10 +717,14 @@ private:
             menu::GameState& g = rt->game();
             menu::RaceRequest& q = g.race;
             q = menu::RaceRequest{};
-            q.sequence = "single_race", q.race = "sample_entry_6", q.course = custom_.course, q.laps = std::clamp(custom_.laps, 1, kMaxLaps);
+            const int most = std::max(0, field_size(custom_.course) - 1);
+            const int n = std::min(int(custom_.opponents.size()), most);
+            const bool time_trial = n == 0;
+            q.sequence = time_trial ? "time_trial" : "single_race";
+            q.race = "sample_entry_6", q.course = custom_.course;
+            q.laps = time_trial ? 0 : std::clamp(custom_.laps, 1, kMaxLaps);
             q.car = custom_.car.label, q.paint = custom_.car.paint, q.manual = manual_ ? 1 : 0, q.garage_slot = -1;
             q.assist_asm = g.option_int("assist_asm", 0), q.assist_tcs = g.option_int("assist_tcs", 0);
-            const int n = std::min(int(custom_.opponents.size()), field_size(custom_.course) - 1);
             q.max_entry = n + 1, q.overwrite_enemy_num = 0;
             script::Vm& vm = rt->vm();
             const Value game = vm.lookup("main::game");
@@ -718,23 +732,36 @@ private:
             // The entry table as Arcade's doGame leaves it: every entry through ShiftCarCode (the dirt and snow versions).
             for (int i = 0; i <= n; ++i) {
                 const PickedCar& c = i == 0 ? custom_.car : custom_.opponents[size_t(i - 1)];
-                const Value car = call(vm, shift, {Value::string(c.label), Value::string(custom_.course)});
+                Value car = Value::string(c.label);
+                try {
+                    const Value shifted = call(vm, shift, {Value::string(c.label), Value::string(custom_.course)});
+                    if (!shifted.as_string().empty()) car = shifted;
+                } catch (const std::exception&) {
+                }
                 call(vm, vm.attribute(game, "setEntryCarCode"), {Value::integer(i), car, Value::integer(c.paint)});
             }
             q.overwrite_enemy_num = n;
-            const Value type = call(vm, "main::menu::MCourseData::GetType", {Value::string(custom_.course)});
-            const bool loose = type.as_string() == "dirt" || type.as_string() == "snow";
-            const bool normal = call(vm, "main::menu::MCarData::IsTireNormal", {Value::string(custom_.car.label)}).truthy();
+            bool loose = false;
+            try {
+                const Value type = call(vm, "main::menu::MCourseData::GetType", {Value::string(custom_.course)});
+                loose = type.as_string() == "dirt" || type.as_string() == "snow";
+            } catch (const std::exception&) {
+            }
+            bool normal = true;
+            try {
+                normal = call(vm, "main::menu::MCarData::IsTireNormal", {Value::string(custom_.car.label)}).truthy();
+            } catch (const std::exception&) {
+            }
             q.tire = loose ? 11 : normal ? 4 : 1 + 6;
-            g.major_menu_project = "arcade", g.next_sequence = "single_race", g.next_menu_project = "arcade";
+            g.major_menu_project = "arcade", g.next_sequence = q.sequence, g.next_menu_project = "arcade";
             g.options["automatic_gear"] = s32(manual_ ? 0 : 1);
             menu::start_quick_work(*rt, q);
             RaceStart s;
             s.course = q.course, s.car = q.car, s.paint = q.paint, s.cars = n + 1, s.laps = q.laps;
-            s.menus = rt.get(), s.sequence = "single_race";
+            s.menus = rt.get(), s.sequence = q.sequence;
             custom_.place = std::min(custom_.place, n);
-            s.grid_slots = custom_.grid_slots();
-            LOG_INFO("Quick race: custom race at %s, %d laps, %s and %d opponents, the player %d", q.course.c_str(), q.laps, q.car.c_str(), n, s.grid_slots[0] + 1);
+            s.grid_slots = time_trial ? std::vector<int>{0} : custom_.grid_slots();
+            LOG_INFO("Quick race: custom %s at %s, %d laps, %s and %d opponents, the player %d", time_trial ? "time trial" : "race", q.course.c_str(), q.laps, q.car.c_str(), n, s.grid_slots[0] + 1);
             std::unique_ptr<Screen> race = make_race_screen(app, s);
             race_menus_ = std::move(rt);
             error_.clear();

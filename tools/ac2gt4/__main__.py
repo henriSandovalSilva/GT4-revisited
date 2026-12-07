@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .acd_parser import load_car_data
 from .ai_parser import generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
-from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb
+from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb, parse_surfaces_ini_text
 from .ini_gen import DEFAULT_CAR_DONOR, generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
 from .kn5_parser import EncryptedKn5Error, Kn5Error, Kn5File, Kn5Material, Kn5Node, Kn5Texture, parse_kn5
 
@@ -93,6 +93,8 @@ def _parse_models_ini(
     if layout:
         ini_candidates.append(track_dir / f"models_{layout}.ini")
     ini_candidates.append(track_dir / "models.ini")
+    if not layout:
+        ini_candidates.append(track_dir / "models_gp.ini")
     models_ini = next((p for p in ini_candidates if p.is_file()), None)
     if models_ini is None:
         return []
@@ -207,6 +209,8 @@ def _find_fast_lane(track_dir: Path, layout: Optional[str] = None) -> Optional[P
     if layout:
         search_paths.append(track_dir / layout / "ai" / "fast_lane.ai")
     search_paths.append(track_dir / "ai" / "fast_lane.ai")
+    if not layout:
+        search_paths.append(track_dir / "gp" / "ai" / "fast_lane.ai")
     for p in search_paths:
         if p.is_file():
             return p
@@ -214,6 +218,22 @@ def _find_fast_lane(track_dir: Path, layout: Optional[str] = None) -> Optional[P
         if p.is_file():
             return p
     return None
+
+
+def _load_surface_rules(track_dir: Path, layout: Optional[str] = None):
+    candidates: List[Path] = []
+    if layout:
+        candidates.append(track_dir / layout / "data" / "surfaces.ini")
+    candidates.append(track_dir / "data" / "surfaces.ini")
+    if not layout:
+        candidates.append(track_dir / "gp" / "data" / "surfaces.ini")
+    for p in candidates:
+        if p.is_file():
+            return parse_surfaces_ini_text(p.read_text(encoding="utf-8", errors="replace"))
+    for p in track_dir.glob("*/data/surfaces.ini"):
+        if p.is_file():
+            return parse_surfaces_ini_text(p.read_text(encoding="utf-8", errors="replace"))
+    return []
 
 
 def _read_track_name(track_dir: Path, fallback: str) -> str:
@@ -294,11 +314,13 @@ def convert_track_dir(
         ai_rel = f"courses/{track_label}_ai.csv"
         synth_cps = generate_checkpoints_from_ai_line(ai_points)
 
+    surface_rules = _load_surface_rules(track_dir, layout=layout)
     report = convert_track_kn5_to_glb(
         kn5,
         glb_path,
         max_tex_dim=max_tex,
         synthetic_checkpoints=synth_cps,
+        extra_col_rules=surface_rules,
     )
 
     ini_text = generate_course_ini(

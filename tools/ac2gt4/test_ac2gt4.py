@@ -25,7 +25,9 @@ from tools.ac2gt4.ai_parser import (
 )
 from tools.ac2gt4.glb_writer import (
     MAX_COL_VERTICES,
+    convert_car_kn5_to_glb,
     convert_track_kn5_to_glb,
+    parse_surfaces_ini_text,
 )
 from tools.ac2gt4.kn5_parser import (
     EncryptedKn5Error,
@@ -370,14 +372,84 @@ class TestAc2Gt4(unittest.TestCase):
             self.assertIn("ai_line = courses/spa_test_ai.csv", ini_text)
             self.assertIn("name = Spa Test Circuit", ini_text)
 
+    def test_car_inactive_cockpit_and_steer_hr_preserved(self) -> None:
+        # Regression test for mods like msf_2004_red_f04 where COCKPIT_HR has active=False in KN5
+        steer_dummy = Kn5Node(
+            node_class=1,
+            name="STEER_HR",
+            active=False,
+            matrix=_translation_mat4(0.0, 0.48, 0.28),
+            children=[_quad_mesh("steer_wheel_mesh", -1, size=0.28)],
+        )
+        cockpit_dummy = Kn5Node(
+            node_class=1,
+            name="COCKPIT_HR",
+            active=False,
+            children=[_quad_mesh("cockpit_tub", -1, size=1.0), steer_dummy],
+        )
+        root = Kn5Node(
+            node_class=1,
+            name="CAR_ROOT",
+            children=[_quad_mesh("BODY", -1, size=4.0), cockpit_dummy],
+        )
+        kn5 = Kn5File(version=5, textures=[], materials=[], root=root)
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "f2004.glb"
+            rep = convert_car_kn5_to_glb(kn5, glb_path)
+            self.assertTrue(rep.has_steering_wheel)
+            self.assertTrue(rep.has_interior)
+            doc, _ = _parse_glb_chunks(glb_path.read_bytes())
+            names = {n["name"] for n in doc["nodes"]}
+            self.assertIn("steering_wheel", names)
+            self.assertIn("interior", names)
+
+    def test_surfaces_ini_captures_kunos_custom_asphalt_keys(self) -> None:
+        surf_ini = (
+            "[SURFACE_0]\nKEY=ASPH-SPA_BLACK\nFRICTION=0.98\nIS_VALID_TRACK=1\nIS_PITLANE=0\n"
+            "[SURFACE_1]\nKEY=PITSPA\nFRICTION=0.96\nIS_VALID_TRACK=1\nIS_PITLANE=1\n"
+            "[SURFACE_2]\nKEY=TARMSIL_A_\nFRICTION=0.97\nIS_VALID_TRACK=1\nIS_PITLANE=0\n"
+            "[SURFACE_3]\nKEY=GRS-CUT-A\nFRICTION=0.60\nIS_VALID_TRACK=0\nDIRT_ADDITIVE=0.5\n"
+        )
+        rules = parse_surfaces_ini_text(surf_ini)
+        root = Kn5Node(
+            node_class=1,
+            name="ROOT",
+            children=[
+                _quad_mesh("01ASPH-SPA_BLACK_01", -1, y=0.0, size=20.0),
+                _quad_mesh("1PITSPA_01", -1, y=0.0, size=10.0),
+                _quad_mesh("05TARMSIL_A_01", -1, y=0.0, size=20.0),
+                _quad_mesh("1GRS-CUT-A_01", -1, y=0.0, size=20.0),
+            ],
+        )
+        kn5 = Kn5File(version=5, textures=[], materials=[], root=root)
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "kunos.glb"
+            rep = convert_track_kn5_to_glb(kn5, glb_path, extra_col_rules=rules)
+            self.assertEqual(rep.col_triangles_after, 8)
+            doc, _ = _parse_glb_chunks(glb_path.read_bytes())
+            names = {n["name"] for n in doc["nodes"]}
+            self.assertIn("COL_ASPHALT_01ASPH-SPA_BLACK_01", names)
+            self.assertIn("COL_PIT_1PITSPA_01", names)
+            self.assertIn("COL_ASPHALT_05TARMSIL_A_01", names)
+            self.assertIn("COL_GRASS_1GRS-CUT-A_01", names)
+
     def test_col_decimation_enforces_65535_vertex_ceiling(self) -> None:
-        # Build a track with 24,000 collision triangles (72,000 unshared vertices > 65,535)
-        n_tris = 24_000
-        positions = [(float(i % 100), 0.0, float(i // 100)) for i in range(400)]
+        # Build a continuous 120x120 flat road grid = 28,800 non-degenerate triangles (> 21,845 ceiling)
+        nx, nz = 120, 120
+        positions: List[Tuple[float, float, float]] = []
+        for iz in range(nz + 1):
+            for ix in range(nx + 1):
+                positions.append((float(ix), 0.0, float(iz)))
         indices: List[int] = []
-        for i in range(n_tris):
-            a = i % 397
-            indices.extend((a, a + 1, a + 2))
+        stride = nx + 1
+        for iz in range(nz):
+            for ix in range(nx):
+                v0 = iz * stride + ix
+                v1 = v0 + 1
+                v2 = v0 + stride
+                v3 = v2 + 1
+                indices.extend((v0, v2, v1, v1, v2, v3))
+
         heavy_road = Kn5Node(
             node_class=2,
             name="1ROAD_HEAVY",
@@ -395,10 +467,56 @@ class TestAc2Gt4(unittest.TestCase):
         )
         kn5 = Kn5File(version=5, textures=[], materials=[], root=root)
         with tempfile.TemporaryDirectory() as tmp:
-            rep = convert_track_kn5_to_glb(kn5, Path(tmp) / "heavy.glb")
+            glb_path = Path(tmp) / "heavy.glb"
+            rep = convert_track_kn5_to_glb(kn5, glb_path)
             self.assertTrue(rep.col_decimated)
+            self.assertGreater(rep.col_triangles_after, 1000)
             self.assertLessEqual(rep.col_triangles_after * 3, MAX_COL_VERTICES)
             self.assertTrue(any("65535" in w for w in rep.warnings))
+
+            # Verify watertight topological coverage: sample interior points must hit COL_ASPHALT with 0 holes
+            doc, bin_chunk = _parse_glb_chunks(glb_path.read_bytes())
+            col_nodes = [n for n in doc["nodes"] if n["name"].startswith("COL_") and "mesh" in n]
+            self.assertGreaterEqual(len(col_nodes), 1)
+            tris: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+            for cn in col_nodes:
+                pr = doc["meshes"][cn["mesh"]]["primitives"][0]
+                pa = doc["accessors"][pr["attributes"]["POSITION"]]
+                pbv = doc["bufferViews"][pa["bufferView"]]
+                poff = pbv.get("byteOffset", 0) + pa.get("byteOffset", 0)
+                verts = [
+                    struct.unpack_from("<3f", bin_chunk, poff + i * 12)
+                    for i in range(pa["count"])
+                ]
+                ia = doc["accessors"][pr["indices"]]
+                ibv = doc["bufferViews"][ia["bufferView"]]
+                ioff = ibv.get("byteOffset", 0) + ia.get("byteOffset", 0)
+                fmt = "<H" if ia["componentType"] == 5123 else "<I"
+                step = 2 if ia["componentType"] == 5123 else 4
+                idxs = [struct.unpack_from(fmt, bin_chunk, ioff + i * step)[0] for i in range(ia["count"])]
+                for k in range(0, len(idxs), 3):
+                    a, b, c = verts[idxs[k]], verts[idxs[k + 1]], verts[idxs[k + 2]]
+                    tris.append(((a[0], a[2]), (b[0], b[2]), (c[0], c[2])))
+
+            def _hit_xz(px: float, pz: float) -> bool:
+                for (ax, az), (bx, bz), (cx, cz) in tris:
+                    d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz)
+                    d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz)
+                    d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az)
+                    has_neg = (d1 < -1e-4) or (d2 < -1e-4) or (d3 < -1e-4)
+                    has_pos = (d1 > 1e-4) or (d2 > 1e-4) or (d3 > 1e-4)
+                    if not (has_neg and has_pos):
+                        return True
+                return False
+
+            hits = 0
+            total = 0
+            for gx in range(5, 116, 10):
+                for gz in range(5, 116, 10):
+                    total += 1
+                    if _hit_xz(float(gx) + 0.37, float(gz) + 0.61):
+                        hits += 1
+            self.assertEqual(hits, total, f"Expected 100% watertight coverage, got {hits}/{total}")
 
 
 if __name__ == "__main__":

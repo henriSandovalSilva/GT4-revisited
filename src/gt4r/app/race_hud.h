@@ -111,6 +111,21 @@ struct HudState {
     bool event_gap_lead = false; // the gap is a lead (blue), not behind (red)
     // The display's parts the options leave on (race_display_*).
     bool show_map = true, show_time = true, show_lap = true, show_position = true, show_meter = true, show_car_name = true;
+    // Granular HUD controls & Time Trial VR telemetry.
+    bool show_telemetry = true;       // secondary panel parts (G-meter, pedals, tires, fuel, nitrous, boost, odometer, signs)
+    bool compact_meter = false;       // slim digital speed + gear + shift lamp + RPM bar in place of full panel
+    bool show_alerts = true;          // false in Clean VR: hides routine splits/notices while keeping START/FINISH/Penalty
+    bool show_mirror = true;          // true when the virtual rear-view mirror is active (guides Live Delta placement)
+    bool time_trial_hud = false;      // true in time_trial / freerun (non-replay)
+    bool has_live_delta = false;      // true when a reference lap exists for continuous delta
+    s64 live_delta_ms = 0;            // negative = ahead (green), positive = behind (red)
+    struct SectorSplit {
+        s64 current_ms = -1;          // individual sector time on current lap (-1 = pending)
+        s64 best_ms = -1;             // session best for this sector (-1 = none)
+        int state = 0;                // 0 = neutral, 1 = session best (purple), 2 = ahead of ref (green), 3 = behind (amber)
+    };
+    std::vector<SectorSplit> sectors; // S1, S2, S3
+    s64 optimal_ms = -1;              // theoretical best lap (sum of best sectors, -1 if incomplete)
     // Ours, touch screens: the on-screen controls showing (UI units of the game's picture); the meters at the bottom right move
     // left just clear of them (App::touch_control_bounds).
     std::vector<SDL_FRect> touch_controls;

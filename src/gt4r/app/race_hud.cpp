@@ -335,6 +335,8 @@ struct RaceHud::Impl {
     }
     void draw_chase_panel(const HudState& s);
     void draw_driver_panel(const HudState& s);
+    void draw_compact_meter(const HudState& s);
+    void draw_time_trial(const HudState& s);
     void draw_bars(const HudState& s, float x, float y);
     void draw_suggested_gear(const DisplayRect& box, const HudState& s);
     // A round meter's shape (RaceRoundMeterBase): the pivot's offset from the rectangle's middle, the radius, the needle's
@@ -853,6 +855,7 @@ void RaceHud::Impl::draw_top(const HudState& s) {
         if (const DisplayPlace* p = cur->find(element::kLastTime); p && s.show_time)
             draw_text(times, race::place_x(*p, true), float(p->y), kCentered | kPlain, kTextGray, o, race::format_lap_time(s.last_ms));
     }
+    if (s.time_trial_hud && s.show_time && !s.replay && !s.split) draw_time_trial(s);
     {
         const EdgeScope middle(0); // (the lines in the middle stay there)
         draw_words(s);
@@ -879,7 +882,7 @@ void RaceHud::Impl::draw_top(const HudState& s) {
         f.shift_y = 240;
         shifted.emplace(f);
     }
-    if (!s.status.empty() && s.status_opacity > 0)
+    if (!s.status.empty() && s.status_opacity > 0 && (s.show_alerts || s.status_red))
         draw_text(font("hn_20R"), s.split == 2 ? 203.0f - race::anchor_push(game_area::side()) : 320.0f, s.split == 1 ? 430.0f - 240 : s.split == 2 ? 380.0f : s.driver_view ? 348.0f : 430.0f, kCentered, s.status_red ? 0x800000C8u : kTextGray, o * s.status_opacity, s.status);
 }
 
@@ -889,16 +892,19 @@ void RaceHud::Impl::draw_top(const HudState& s) {
 void RaceHud::Impl::draw_words(const HudState& s) {
     const float o = s.split ? s.opacity : 1.0f;
     const FontSpec times = font("hn_20R");
-    if (const DisplayPlace* p = cur->find(element::kEventLine)) {
-        draw_text(times, race::place_x(*p, true), float(p->y), kCentered, kTextGray, o * s.event_opacity, s.event);
-        // A gap to another car (the event line's offset (32, 25); ❓ its red judged from the original's chase race).
-        if (!s.event_gap.empty() && s.event_gap_opacity > 0)
-            draw_text(times, race::place_x(*p, true) + 32, float(p->y) + 25, kCentered, s.event_gap_lead ? kMeterBlue : s.split ? 0x800000C8u : 0x800000E6u, o * s.event_gap_opacity, s.event_gap);
+    if (s.show_alerts) {
+        if (const DisplayPlace* p = cur->find(element::kEventLine)) {
+            draw_text(times, race::place_x(*p, true), float(p->y), kCentered, kTextGray, o * s.event_opacity, s.event);
+            // A gap to another car (the event line's offset (32, 25); ❓ its red judged from the original's chase race).
+            if (!s.event_gap.empty() && s.event_gap_opacity > 0)
+                draw_text(times, race::place_x(*p, true) + 32, float(p->y) + 25, kCentered, s.event_gap_lead ? kMeterBlue : s.split ? 0x800000C8u : 0x800000E6u, o * s.event_gap_opacity, s.event_gap);
+        }
     }
+    // Critical race messages (3-2-1, START, FINISH) always show, even in Clean VR mode.
     if (const DisplayPlace* p = cur->find(element::kMessage))
         draw_text(font("FC_48", s.split ? 75 : 100), race::place_x(*p, true), float(p->y), kCentered, kTextGray, s.message_opacity, s.message);
     // The A-spec points (members 0x267C and 0x27CC): at their rows where the tables have them (Japan's), else 320, 264 and 304.
-    if (s.points_opacity > 0) {
+    if (s.show_alerts && s.points_opacity > 0) {
         const DisplayPlace* title = cur->find(element::kPointsTitle);
         const DisplayPlace* line = cur->find(element::kPointsLine);
         draw_text(font("hb_24", 100, 1), title ? race::place_x(*title, true) : 320, title ? float(title->y) : 264, kCentered, kTextGray, o * s.points_opacity, s.points_title);
@@ -1049,7 +1055,8 @@ void RaceHud::Impl::draw_chase_panel(const HudState& s) {
     triangles({vertex(x0, y0, 0x99, 0, 0, a), vertex(x1, y0, 0x99, 0, 0, a), vertex(x1, y1, 0x99, 0, 0, a), vertex(x0, y0, 0x99, 0, 0, a),
                vertex(x1, y1, 0x99, 0, 0, a), vertex(x0, y1, 0x99, 0, 0, a)});
     group.reset();
-    draw_small_parts(s, false);
+    if (s.show_telemetry) draw_small_parts(s, false);
+    else draw_shift_lamp(s, false);
 }
 
 // The panels' smaller parts at the places the panels give them (docs/formats/race_display.md
@@ -1214,7 +1221,7 @@ void RaceHud::Impl::draw_driver_panel(const HudState& s) {
     const float o = s.opacity;
     draw_at("panel_base", {0, C, B, 336, 102, 2, 1}, kNeutral, o);
     // Under the dials, so the speedometer's needle passes over the odometer.
-    draw_odometer(s);
+    if (s.show_telemetry) draw_odometer(s);
     draw_shift_lamp(s, true);
     const float unit = mph ? 2.2369363f : 3.6f;
     // The speedometer's face: by the car's top speed, in steps of 80 km/h or 50 mph, two to four.
@@ -1228,7 +1235,7 @@ void RaceHud::Impl::draw_driver_panel(const HudState& s) {
     // The boost gauge (RaceBoostmeter, the panel's flag +0x1A: a car with a turbocharger), right of the rev counter, 8 further
     // right while the nitrous arc is shown there (the flag +0x1C); 0 .. 2.4 of the intake's pressure over 216 degrees from
     // straight down, the pivot in the middle.
-    if (s.turbo) {
+    if (s.turbo && s.show_telemetry) {
         const DialShape boost{.ox = 0, .oy = 0, .radius = 27, .tail = -0.5f, .tip = 0.85f, .base_width = 0.044f, .tip_width = 0.02752f};
         draw_dial(race::place_rect(race::boost_gauge_place(s.nitrous.has_value()), 54, 54, true), "boost", boost, s.boost, 0, 2.4f, 0, 216, 1e30f,
                   needle_from[2], o);
@@ -1240,8 +1247,149 @@ void RaceHud::Impl::draw_driver_panel(const HudState& s) {
     const float width = text_width(meter, "000");
     draw_text(meter, float(C - 2) + width / 2, float(B - 41), kEndsAtPen, kMeterBlue, o, speed_text(s));
     draw_at(mph ? "mph" : "kmph", {0, C, B - 24, 28, 9, 2, 1}, kNeutral, o);
-    draw_small_parts(s, true);
-    draw_bars(s, float(C - 168), float(B - 100));
+    if (s.show_telemetry) {
+        draw_small_parts(s, true);
+        draw_bars(s, float(C - 168), float(B - 100));
+    }
+}
+
+// Compact VR/minimal meter: digital speed, gear, suggested gear, slim RPM bar and shift lamp.
+void RaceHud::Impl::draw_compact_meter(const HudState& s) {
+    const float o = s.opacity;
+    if (o <= 0) return;
+    const float w = 176.0f, h = 48.0f;
+    const float x = 320.0f - w * 0.5f, y = 458.0f - h;
+    // Single dark translucent surface + 1px hairline border.
+    fill({x, y, w, h}, 12, 14, 18, o * 0.78f);
+    fill({x, y, w, 1}, 255, 255, 255, o * 0.14f);
+    fill({x, y + h - 1, w, 1}, 255, 255, 255, o * 0.10f);
+    fill({x, y, 1, h}, 255, 255, 255, o * 0.12f);
+    fill({x + w - 1, y, 1, h}, 255, 255, 255, o * 0.12f);
+
+    // Slim RPM bar across top edge with redline zone.
+    const float bx = x + 8.0f, by = y + 6.0f, bw = w - 16.0f, bh = 5.0f;
+    fill({bx, by, bw, bh}, 255, 255, 255, o * 0.12f);
+    const float red_frac = s.rev_limit > 100.0f ? std::clamp(s.red_line / s.rev_limit, 0.55f, 0.95f) : 0.82f;
+    const float rpm_frac = s.rev_limit > 100.0f ? std::clamp(s.rpm / s.rev_limit, 0.0f, 1.0f) : race::rev_bar_fraction(s.rpm, s.red_line);
+    // Subtle redline zone indicator on track.
+    fill({bx + bw * red_frac, by, bw * (1.0f - red_frac), bh}, 210, 50, 50, o * 0.35f);
+    if (rpm_frac > 0.005f) {
+        const bool in_red = rpm_frac >= red_frac;
+        const bool near_red = rpm_frac >= red_frac * 0.90f;
+        const u8 r = in_red ? 242 : near_red ? 245 : 150;
+        const u8 g = in_red ? 72 : near_red ? 185 : 204;
+        const u8 b = in_red ? 72 : near_red ? 66 : 240;
+        fill({bx, by, bw * rpm_frac, bh}, r, g, b, o * 0.95f);
+    }
+
+    // Shift lamp indicator (blinking dot at top-right of bar).
+    const int half = s.half & 1;
+    race::Blinker& blink = lamp_blinkers[half];
+    blink.step(since(s.time, lamp_time[half]));
+    blink.set(s.shift_lamp ? -1 : 0, false);
+    if (blink.level > 0.02f) {
+        const float lv = std::clamp(blink.level * 1.5f, 0.0f, 1.0f);
+        fill({x + w - 16.0f, y + 16.0f, 6.0f, 6.0f}, 248, 64, 64, o * lv);
+    }
+
+    // Gear digit on left, suggested gear beside it when active.
+    draw_gear({x + 12.0f, y + 16.0f, 24.0f, 26.0f}, s);
+    draw_suggested_gear({x + 38.0f, y + 14.0f, 30.0f, 28.0f}, s);
+
+    // Digital speed + unit on right.
+    const FontSpec meter = font("GT4meter", 100, 1);
+    draw_text(meter, x + w - 38.0f, y + 39.0f, kEndsAtPen, kMeterBlue, o, speed_text(s));
+    draw_text(font("hm_16", 68, 1), x + w - 34.0f, y + 38.0f, 0, 0x809AA0AAu, o, mph ? "mph" : "km/h");
+}
+
+// Time Trial VR telemetry: continuous Live Delta badge + S1/S2/S3 sectors & Optimal Lap.
+void RaceHud::Impl::draw_time_trial(const HudState& s) {
+    const float o = s.opacity;
+    if (o <= 0) return;
+
+    auto draw_border = [&](const DisplayRect& r, float alpha) {
+        fill({r.x, r.y, r.w, 1}, 255, 255, 255, alpha);
+        fill({r.x, r.y + r.h - 1, r.w, 1}, 255, 255, 255, alpha * 0.8f);
+        fill({r.x, r.y, 1, r.h}, 255, 255, 255, alpha * 0.9f);
+        fill({r.x + r.w - 1, r.y, 1, r.h}, 255, 255, 255, alpha * 0.9f);
+    };
+
+    // 1) Continuous Live Delta badge (top-center, clear of mirror when mirror is enabled).
+    if (s.has_live_delta) {
+        const float y0 = s.show_mirror ? 86.0f : 22.0f;
+        const float bw = 136.0f, bh = 30.0f, bx = 320.0f - bw * 0.5f;
+        fill({bx, y0, bw, bh}, 12, 14, 18, o * 0.80f);
+        draw_border({bx, y0, bw, bh}, o * 0.14f);
+
+        const double sec = std::clamp(double(s.live_delta_ms) / 1000.0, -99.999, 99.999);
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "%+.3f", sec);
+        const bool ahead = s.live_delta_ms <= 0;
+        const u32 col = ahead ? 0x8091E350u : 0x805C5FF2u; // emerald green / coral red (GS BGR)
+        draw_text(font("hn_20R", 92), 320.0f, y0 + 18.0f, kCentered | kPlain, col, o, buf);
+
+        // Center-anchored delta bar (-2.0s .. +2.0s).
+        const float tx = bx + 12.0f, tw = bw - 24.0f, ty = y0 + bh - 6.0f, th = 3.0f;
+        fill({tx, ty, tw, th}, 255, 255, 255, o * 0.12f);
+        const float half_w = tw * 0.5f;
+        const float frac = std::clamp(float(std::fabs(double(s.live_delta_ms))) / 2000.0f, 0.0f, 1.0f);
+        const float fill_w = half_w * frac;
+        if (fill_w > 0.5f) {
+            if (ahead) fill({320.0f - fill_w, ty, fill_w, th}, 80, 227, 145, o * 0.95f);
+            else fill({320.0f, ty, fill_w, th}, 242, 95, 92, o * 0.95f);
+        }
+        fill({319.5f, ty - 1.0f, 1.0f, th + 2.0f}, 255, 255, 255, o * 0.55f);
+    }
+
+    // 2) Sectors (S1/S2/S3) + Optimal Lap on top-right below Best/Last lap.
+    if (!s.sectors.empty()) {
+        const size_t count = std::min<size_t>(s.sectors.size(), 3);
+        const bool has_opt = s.optimal_ms > 0;
+        const float sw = 114.0f;
+        const float row_h = 15.0f;
+        const float sh = float(count) * row_h + (has_opt ? 22.0f : 8.0f);
+        const float right_edge = race::place_x({0, 616, 0, 0, 0, 13, 0}, true);
+        const float sx = right_edge - sw, sy = 104.0f;
+        fill({sx, sy, sw, sh}, 12, 14, 18, o * 0.76f);
+        draw_border({sx, sy, sw, sh}, o * 0.12f);
+
+        auto format_sector = [](s64 ms) -> std::string {
+            if (ms < 0) return "-";
+            const s64 total = std::max<s64>(0, ms);
+            const int mins = int(total / 60000);
+            const int secs = int((total / 1000) % 60);
+            const int rem = int(total % 1000);
+            char b[24];
+            if (mins > 0) std::snprintf(b, sizeof b, "%d'%02d.%03d", mins, secs, rem);
+            else std::snprintf(b, sizeof b, "%d.%03d", secs, rem);
+            return b;
+        };
+
+        const FontSpec f_lbl = font("hm_16", 72, 1);
+        const FontSpec f_val = font("hn_20R", 72);
+        for (size_t k = 0; k < count; ++k) {
+            const auto& sec = s.sectors[k];
+            const float ry = sy + 4.0f + float(k) * row_h;
+            u8 dr = 115, dg = 120, db = 132;
+            u32 val_col = 0x80C8C8C8u;
+            if (sec.state == 1) dr = 192, dg = 116, db = 255, val_col = 0x80FF74C0u;      // purple: session best
+            else if (sec.state == 2) dr = 80, dg = 227, db = 145, val_col = 0x8091E350u; // green: faster than ref
+            else if (sec.state == 3) dr = 242, dg = 184, db = 75, val_col = 0x804BB8F2u; // amber: slower
+            fill({sx + 8.0f, ry + 5.0f, 5.0f, 5.0f}, dr, dg, db, o * (sec.current_ms >= 0 ? 0.95f : 0.45f));
+            char lbl[8];
+            std::snprintf(lbl, sizeof lbl, "S%zu", k + 1);
+            draw_text(f_lbl, sx + 18.0f, ry + 11.0f, 0, 0x809AA0AAu, o, lbl);
+            draw_text(f_val, sx + sw - 8.0f, ry + 11.0f, kEndsAtPen | kPlain, sec.current_ms >= 0 ? val_col : 0x807A808Au, o, format_sector(sec.current_ms));
+        }
+
+        if (has_opt) {
+            const float div_y = sy + 4.0f + float(count) * row_h + 2.0f;
+            fill({sx + 8.0f, div_y, sw - 16.0f, 1.0f}, 255, 255, 255, o * 0.12f);
+            const float oy = div_y + 13.0f;
+            draw_text(f_lbl, sx + 8.0f, oy, 0, 0x809AA0AAu, o, "OPT");
+            draw_text(f_val, sx + sw - 8.0f, oy, kEndsAtPen | kPlain, 0x80F0E6C8u, o, race::format_lap_time(s.optimal_ms));
+        }
+    }
 }
 
 // The driver's panel's bars (0x3A8968, from the speedometer's corner x, y): the brake (red, 0x800000F0) at
@@ -1449,7 +1597,8 @@ void RaceHud::draw(Ui& ui, const HudState& s) {
     }
     if (!s.tooltip.empty() && !s.replay) impl_->draw_tooltip(s.tooltip, s.opacity);
     if (!s.show_meter) return;
-    if (s.driver_view) impl_->draw_driver_panel(s);
+    if (s.compact_meter) impl_->draw_compact_meter(s);
+    else if (s.driver_view) impl_->draw_driver_panel(s);
     else impl_->draw_chase_panel(s);
 }
 

@@ -95,6 +95,8 @@
 #include "gt4r/race/car_pose.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <deque>
 #include <bit>
 #include <cmath>
@@ -919,11 +921,22 @@ public:
         if (road_section.empty()) road_section = world_->course().section(course::kSlotRoadGtrw); // (Prologue's)
         splits_ = race::road_list(road_section, 0);
         if (splits_.size() > 3 && gt3_road_) splits_.resize(3); // (0x3B5FF8: four sectors at most)
+        // Custom .glb tracks without kSlotRunway: synthesize 2 splits (1/3 and 2/3) so sectors & partial delta work.
+        if (splits_.empty() && world_->lap_length() > 300.0f) {
+            const float len = world_->lap_length();
+            splits_ = {len / 3.0f, len * 2.0f / 3.0f};
+        }
+        const size_t n_sec = splits_.size() + 1;
+        sector_cur_ms_.assign(n_sec, -1);
+        sector_best_ms_.assign(n_sec, -1);
+        sector_ref_ms_.assign(n_sec, -1);
+        sector_state_.assign(n_sec, 0);
         judge_ = race::LicenseJudge(setup.rules);
         if (setup.rules.section >= 0)
             LOG_INFO("Drive: the test's section %d: from %.1f m to the goal at %.1f m", setup.rules.section, double(world_->start_race().section_start),
                      double(world_->start_race().goal));
         mount_ = gt3_road_ ? race::DriveCamera::prologue_view(setup.view) : setup.view;
+        auto_load_ghost();
         begin_run(setup.bspec);
         built_ = true;
         // A scripted run that skips ahead: those steps unseen.
@@ -959,6 +972,10 @@ public:
         race::FlowSetup fs;
         fs.start = setup_.skip > 0 ? race::StartType::None : setup_.start;
         fs.start_seconds = setup_.start_seconds;
+        if (is_time_trial_mode() && fs.start == race::StartType::Ten) {
+            fs.start = race::StartType::Given;
+            fs.start_seconds = 3;
+        }
         fs.laps = setup_.laps;
         fs.limit_ms = setup_.online || setup_.conductor != race::Conductor::Other ? 0 : race::row_time_limit_ms(setup_.event_row);
         if (setup_.limit_seconds > 0) fs.limit_ms = s64(setup_.limit_seconds) * 1000;
@@ -1054,6 +1071,11 @@ public:
             license_sounded_ = false;
         }
         split_prev_.clear(), split_first_.clear(), split_through_.clear(), split_steps_ = -1;
+        cur_delta_table_.assign(delta_bins(), -1);
+        sector_cur_ms_.assign(splits_.size() + 1, -1);
+        sector_state_.assign(splits_.size() + 1, 0);
+        sector_prev_split_ms_ = 0;
+        last_delta_lap_counter_ = -1;
         pace_lists_.reset(int(splits_.size()) + 1), pace_prev_.clear();
         lap_first_.clear(), laps_seen_.clear(), lap_through_.clear(), event_gap_ms_ = 0, event_gap_car_ = -1, event_to_best_ = false, split_to_best_ = false;
         lead_gap_steps_ = gap_line_steps_ = -1;
@@ -1479,6 +1501,7 @@ public:
         // The lap's line is the display's car's (RaceDisplayGeneralTimeEvent with the display's target, +0x2E).
         if (ev.lap_done(display_car())) event_steps_ = 0, event_lap_ = flow_.car(display_car()).laps_done, split_steps_ = -1, license_line_ms_ = -1;
         step_splits(flow_, world_->cars());
+        step_time_trial_delta(ev);
         step_pace_lists();
         if (const int mark = world_->pit_mark(0), stage = world_->pit_stage(0); mark != logged_mark_ || stage != logged_stage_) {
             LOG_INFO("Drive: the player's pit mark %d, pit stage %d at %.1f m, %.2f s", mark, stage, double(world_->cars()[0].course_v), double(flow_.time_ms()) / 1000);
@@ -1617,6 +1640,27 @@ public:
                 if (i == 0 && ghost_lap_open_ && !replaying_) {
                     if (ghost_sections_.size() <= k) ghost_sections_.resize(k + 1, -1);
                     ghost_sections_[k] = flow.lap_ms(0);
+                }
+                if (i == 0 && is_time_trial_mode() && !replaying_ && k < sector_cur_ms_.size()) {
+                    const s64 split_ms = flow.lap_ms(0);
+                    if (k == 0) {
+                        sector_cur_ms_.assign(splits_.size() + 1, -1);
+                        sector_state_.assign(splits_.size() + 1, 0);
+                        sector_prev_split_ms_ = 0;
+                    }
+                    const s64 sec_ms = split_ms - sector_prev_split_ms_;
+                    sector_prev_split_ms_ = split_ms;
+                    if (sec_ms > 0) {
+                        sector_cur_ms_[k] = sec_ms;
+                        if (sector_best_ms_[k] < 0 || sec_ms < sector_best_ms_[k]) {
+                            sector_best_ms_[k] = sec_ms;
+                            sector_state_[k] = 1; // purple: session best
+                        } else if (k < sector_ref_ms_.size() && sector_ref_ms_[k] > 0 && sec_ms <= sector_ref_ms_[k]) {
+                            sector_state_[k] = 2; // green: ahead of reference
+                        } else {
+                            sector_state_[k] = 3; // amber: slower
+                        }
+                    }
                 }
                 if (i == display_car()) {
                     split_index_ = int(k), split_ms_ = flow.lap_ms(i), split_steps_ = 0, lead_gap_steps_ = -1, split_timed_ = !mission;
@@ -1785,6 +1829,7 @@ public:
         ghost_best_ = std::move(lap);
         ghost_frames_.clear();
         note_best(ms);
+        save_auto_ghost();
         const race::CarState& c = world_->cars()[0];
         LOG_INFO("Drive: the ghost: a lap of %lld ms, %zu records, over at (%.3f, %.3f, %.3f), %.2f km/h", (long long)ms, ghost_best_->frames.size(), double(c.position.x),
                  double(c.position.y), double(c.position.z), double(c.speed) * 3.6);
@@ -1845,7 +1890,208 @@ public:
                 ghost_run_ = {}; // (its lap over: gone until the next crossing)
             }
         }
-        world_->set_ghost(ghost_car() ? std::optional<race::CarState>(*ghost_car()) : std::nullopt, kGhostAlpha);
+        float ghost_alpha = kGhostAlpha;
+        if (const race::CarState* gc = ghost_car()) {
+            bool fade_on = true;
+            if (app_) {
+#if GT3R_XR
+                if (const gt3r::xr::Session* xr = app_->xr()) fade_on = xr->settings().ghost_fade;
+                else
+#endif
+                {
+                    const std::string v = app_->config().get("vr", "ghost_fade").value_or("on");
+                    fade_on = (v != "off" && v != "0" && v != "false");
+                }
+            }
+            if (fade_on) {
+                const race::CarState& me = world_->cars()[0];
+                const float dx = me.position.x - gc->position.x, dy = me.position.y - gc->position.y, dz = me.position.z - gc->position.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist >= 20.0f) ghost_alpha = 0.45f;
+                else if (dist > 6.0f) ghost_alpha = 0.08f + (0.45f - 0.08f) * ((dist - 6.0f) / 14.0f);
+                else if (dist > 3.0f) ghost_alpha = 0.08f * ((dist - 3.0f) / 3.0f);
+                else ghost_alpha = 0.0f;
+            }
+            world_->set_ghost(std::optional<race::CarState>(*gc), ghost_alpha);
+        } else {
+            world_->set_ghost(std::nullopt, kGhostAlpha);
+        }
+    }
+
+    bool is_time_trial_mode() const { return setup_.sequence == "time_trial" || setup_.sequence == "freerun"; }
+    void set_show_mirror(bool on) { show_mirror_ = on; }
+
+    static constexpr float kDeltaStepM = 10.0f;
+    size_t delta_bins() const {
+        const float len = world_ ? world_->lap_length() : 0.0f;
+        return std::max<size_t>(2, size_t(std::ceil(std::max(len, 100.0f) / kDeltaStepM)) + 1);
+    }
+    void step_time_trial_delta(const race::RaceFlow::Events& ev) {
+        if (!is_time_trial_mode() || replaying_ || watched_ || flow_.holding()) return;
+        const race::RaceFlow::CarRecord& c = flow_.car(0);
+        if (c.counter < 1) return;
+        if (cur_delta_table_.size() != delta_bins()) cur_delta_table_.assign(delta_bins(), -1);
+        if (c.counter != last_delta_lap_counter_) {
+            if (ev.lap_done(0) && c.last_lap_ms > 0) {
+                const size_t last_k = splits_.size();
+                if (last_k < sector_cur_ms_.size()) {
+                    const s64 sec_ms = c.last_lap_ms - sector_prev_split_ms_;
+                    if (sec_ms > 0) {
+                        sector_cur_ms_[last_k] = sec_ms;
+                        if (sector_best_ms_[last_k] < 0 || sec_ms < sector_best_ms_[last_k]) {
+                            sector_best_ms_[last_k] = sec_ms;
+                            sector_state_[last_k] = 1;
+                        } else if (last_k < sector_ref_ms_.size() && sector_ref_ms_[last_k] > 0 && sec_ms <= sector_ref_ms_[last_k]) {
+                            sector_state_[last_k] = 2;
+                        } else {
+                            sector_state_[last_k] = 3;
+                        }
+                    }
+                }
+                if (best_delta_table_.empty() || best_ms_ <= 0 || c.last_lap_ms <= best_ms_) {
+                    best_delta_table_ = cur_delta_table_;
+                    sector_ref_ms_ = sector_cur_ms_;
+                }
+            }
+            cur_delta_table_.assign(delta_bins(), -1);
+            sector_prev_split_ms_ = 0;
+            last_delta_lap_counter_ = c.counter;
+        }
+        const float v = std::max(0.0f, world_->cars()[0].course_v);
+        const size_t bin = std::min(cur_delta_table_.size() - 1, size_t(v / kDeltaStepM));
+        const s64 lms = flow_.lap_ms(0);
+        if (lms >= 0 && cur_delta_table_[bin] < 0) cur_delta_table_[bin] = lms;
+    }
+    std::optional<s64> live_delta_ms() const {
+        if (!is_time_trial_mode() || replaying_ || best_delta_table_.size() < 2 || flow_.car(0).counter < 1) return std::nullopt;
+        const s64 lms = flow_.lap_ms(0);
+        if (lms <= 0) return std::nullopt;
+        const float pos = std::max(0.0f, world_->cars()[0].course_v) / kDeltaStepM;
+        const int idx = std::clamp(int(std::floor(pos)), 0, int(best_delta_table_.size()) - 1);
+        int lo = -1, hi = -1;
+        for (int d = 0; d <= 6 && idx - d >= 0; ++d)
+            if (best_delta_table_[size_t(idx - d)] >= 0) { lo = idx - d; break; }
+        for (int d = 1; d <= 6 && idx + d < int(best_delta_table_.size()); ++d)
+            if (best_delta_table_[size_t(idx + d)] >= 0) { hi = idx + d; break; }
+        if (lo < 0 && hi < 0) return std::nullopt;
+        s64 ref_ms = 0;
+        if (lo >= 0 && hi >= 0 && hi > lo) {
+            const float t = std::clamp((pos - float(lo)) / float(hi - lo), 0.0f, 1.0f);
+            ref_ms = s64(std::llround(double(best_delta_table_[size_t(lo)]) + (double(best_delta_table_[size_t(hi)]) - double(best_delta_table_[size_t(lo)])) * double(t)));
+        } else {
+            ref_ms = best_delta_table_[size_t(lo >= 0 ? lo : hi)];
+        }
+        return lms - ref_ms;
+    }
+
+    std::filesystem::path ghost_file_path() const {
+        if (!app_ || setup_.course.empty() || setup_.car.empty()) return {};
+        auto clean = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size());
+            for (unsigned char c : s) out.push_back((std::isalnum(c) || c == '_' || c == '-') ? char(c) : '_');
+            return out;
+        };
+        return std::filesystem::path(app_->data_dir()) / "ghosts" / (clean(setup_.course) + "__" + clean(setup_.car) + ".gt4g");
+    }
+    void save_auto_ghost() const {
+        if (!is_time_trial_mode() || !app_ || !ghost_best_ || !ghost_best_->seed) return;
+        const std::filesystem::path path = ghost_file_path();
+        if (path.empty()) return;
+        try {
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            auto wr = [&](const void* p, size_t n) { f.write(reinterpret_cast<const char*>(p), std::streamsize(n)); };
+            const char magic[4] = {'G', 'T', '4', 'G'};
+            const u32 ver = 1;
+            wr(magic, 4);
+            wr(&ver, sizeof ver);
+            wr(&ghost_best_->ms, sizeof ghost_best_->ms);
+            wr(&ghost_best_->moment.units, 1);
+            wr(&ghost_best_->moment.remainder, 1);
+            wr(&ghost_best_->moment.share, sizeof ghost_best_->moment.share);
+            std::vector<u8> car_rec(0x10A0, 0);
+            sim::Record r;
+            r.car = ghost_best_->seed->record(0), r.x = ghost_best_->seed->gt4_record(0), r.layout = ghost_best_->seed->wheel_layout(0);
+            sim::store_car_record(r, std::span<u8>(car_rec.data(), car_rec.size()));
+            wr(car_rec.data(), car_rec.size());
+            const u32 sec_n = u32(ghost_best_->sections.size());
+            wr(&sec_n, sizeof sec_n);
+            if (sec_n) wr(ghost_best_->sections.data(), sec_n * sizeof(s64));
+            const u32 delta_n = u32(best_delta_table_.size());
+            wr(&delta_n, sizeof delta_n);
+            if (delta_n) wr(best_delta_table_.data(), delta_n * sizeof(s64));
+            const u32 frame_n = u32(ghost_best_->frames.size());
+            wr(&frame_n, sizeof frame_n);
+            for (const race::PadRecord& pr : ghost_best_->frames) wr(pr.bytes.data(), pr.bytes.size());
+            wr(&ghost_best_->release_at, sizeof ghost_best_->release_at);
+            LOG_INFO("Drive: auto-saved ghost %s (%lld ms, %u frames)", path.filename().string().c_str(), (long long)ghost_best_->ms, frame_n);
+        } catch (const std::exception& e) {
+            LOG_WARN("Drive: auto-save ghost failed: %s", e.what());
+        }
+    }
+    void auto_load_ghost() {
+        if (!is_time_trial_mode() || !app_ || ghost_best_ || !world_->session()) return;
+        const std::filesystem::path path = ghost_file_path();
+        if (path.empty() || !std::filesystem::exists(path)) return;
+        try {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return;
+            auto rd = [&](void* p, size_t n) -> bool { return bool(f.read(reinterpret_cast<char*>(p), std::streamsize(n))); };
+            char magic[4]{};
+            u32 ver = 0;
+            if (!rd(magic, 4) || std::memcmp(magic, "GT4G", 4) != 0 || !rd(&ver, sizeof ver) || ver != 1) return;
+            s64 ms = -1;
+            replay::RecorderState moment{};
+            if (!rd(&ms, sizeof ms) || ms <= 0 || !rd(&moment.units, 1) || !rd(&moment.remainder, 1) || !rd(&moment.share, sizeof moment.share)) return;
+            std::vector<u8> car_rec(0x10A0, 0);
+            if (!rd(car_rec.data(), car_rec.size())) return;
+            u32 sec_n = 0;
+            if (!rd(&sec_n, sizeof sec_n) || sec_n > 64) return;
+            std::vector<s64> sections(sec_n, -1);
+            if (sec_n && !rd(sections.data(), sec_n * sizeof(s64))) return;
+            u32 delta_n = 0;
+            if (!rd(&delta_n, sizeof delta_n) || delta_n > 20000) return;
+            std::vector<s64> delta_tbl(delta_n, -1);
+            if (delta_n && !rd(delta_tbl.data(), delta_n * sizeof(s64))) return;
+            u32 frame_n = 0;
+            if (!rd(&frame_n, sizeof frame_n) || frame_n == 0 || frame_n > 60 * 60 * 20) return;
+            std::vector<race::PadRecord> frames(frame_n);
+            for (u32 k = 0; k < frame_n; ++k)
+                if (!rd(frames[k].bytes.data(), frames[k].bytes.size())) return;
+            s64 release_at = -1;
+            rd(&release_at, sizeof release_at);
+            std::unique_ptr<sim::Session> seed = world_->session()->solo(0);
+            if (!seed) return;
+            sim::Record r;
+            r.car = seed->record(0), r.x = seed->gt4_record(0), r.layout = seed->wheel_layout(0);
+            sim::load_car_record(r, std::span<const u8>(car_rec.data(), car_rec.size()));
+            seed->load_moment(0, r.car, r.x);
+            auto lap = std::make_shared<GhostLap>();
+            lap->seed = std::move(seed), lap->ms = ms, lap->moment = moment;
+            lap->sections = std::move(sections), lap->frames = std::move(frames), lap->release_at = release_at;
+            ghost_best_ = std::move(lap);
+            best_ms_ = ms;
+            best_delta_table_ = std::move(delta_tbl);
+            // Derive reference individual sectors from loaded cumulative sections + lap time.
+            const size_t n_sec = splits_.size() + 1;
+            sector_ref_ms_.assign(n_sec, -1);
+            s64 prev = 0;
+            size_t valid_splits = 0;
+            for (size_t k = 0; k < splits_.size() && k < ghost_best_->sections.size(); ++k) {
+                if (ghost_best_->sections[k] > prev) {
+                    sector_ref_ms_[k] = ghost_best_->sections[k] - prev;
+                    prev = ghost_best_->sections[k];
+                    ++valid_splits;
+                }
+            }
+            if (ms > prev && n_sec > 0 && (splits_.empty() || valid_splits == splits_.size())) sector_ref_ms_[n_sec - 1] = ms - prev;
+            LOG_INFO("Drive: auto-loaded ghost %s (%lld ms, %u frames)", path.filename().string().c_str(), (long long)ms, frame_n);
+        } catch (const std::exception& e) {
+            LOG_WARN("Drive: auto-load ghost failed: %s", e.what());
+        }
     }
     // The ghost's lap as the program saves it (Serialize::GhostData through the race's virtuals 60 .. 62, RaceSolitaire's 61:
     // the race's header with one entry, +0x958 1; then the best lap's recorder: its header of 0x14F4 bytes, the moment it
@@ -2483,6 +2729,28 @@ public:
             const std::string& q = setup_.sequence;
             if (q == "time_trial" || q == "freerun" || is_license(q)) h.best_ms = best_ms_;
         }
+        h.time_trial_hud = is_time_trial_mode() && !replaying_ && !demo && !watched_;
+        h.show_mirror = show_mirror_;
+        h.has_live_delta = false;
+        h.live_delta_ms = 0;
+        h.sectors.clear();
+        h.optimal_ms = -1;
+        if (h.time_trial_hud) {
+            if (const std::optional<s64> d = live_delta_ms()) h.has_live_delta = true, h.live_delta_ms = *d;
+            const size_t n_sec = std::min<size_t>(sector_cur_ms_.size(), 3);
+            bool all_best = n_sec > 0;
+            s64 opt_sum = 0;
+            for (size_t k = 0; k < n_sec; ++k) {
+                HudState::SectorSplit sp;
+                sp.current_ms = sector_cur_ms_[k];
+                sp.best_ms = k < sector_best_ms_.size() ? sector_best_ms_[k] : -1;
+                sp.state = k < sector_state_.size() ? sector_state_[k] : 0;
+                h.sectors.push_back(sp);
+                if (sp.best_ms > 0) opt_sum += sp.best_ms;
+                else all_best = false;
+            }
+            if (all_best) h.optimal_ms = opt_sum;
+        }
         h.time = double(flow.time_ms()) / 1000;
         // B-spec: the commands' bar and the race's time (display mode 1).
         h.bspec = watched_ && !replaying_ && !menu_scene_;
@@ -2813,7 +3081,7 @@ public:
         // 640 x 480 picture, measured on the original's in-car view): not in replays, demonstrations, under the results pages, the opening
         // shots (a standing start's or a rolling start's TV cameras), B-spec or looking back.
         race::ViewPose pit;
-        if (mount_ == race::DriveCamera::kInCar && !camera_.aside() && !world_->pit_camera(focus(), pit) && !finish_view() && !replaying_ && !demonstrating() && !flow_.player_finished() && !menu_scene_ && !watched_ && !start_camera_.active() && !opening_tv() && !look_back && !setup_.look_back) {
+        if (show_mirror_ && mount_ == race::DriveCamera::kInCar && !camera_.aside() && !world_->pit_camera(focus(), pit) && !finish_view() && !replaying_ && !demonstrating() && !flow_.player_finished() && !menu_scene_ && !watched_ && !start_camera_.active() && !opening_tv() && !look_back && !setup_.look_back) {
             const SDL_FRect c = RaceHud::canvas(-1); // (at the top of a picture narrower than 4:3)
             const float k = c.h / 480.0f;
             world_->render_mirror(ui, {c.x + 190 * k, c.y + 18 * k, 259 * k, 63 * k}, cars, pose, 0, -1, race::kMirrorZoom);
@@ -3616,6 +3884,12 @@ private:
     int ghost_counter_ = 0, ghost_counter_at_start_ = 0;
     float ghost_v0_ = 0;
     size_t ghost_at_ = 0;
+    bool show_mirror_ = true;
+    std::vector<s64> cur_delta_table_, best_delta_table_;
+    std::vector<s64> sector_cur_ms_, sector_best_ms_, sector_ref_ms_;
+    std::vector<int> sector_state_;
+    s64 sector_prev_split_ms_ = 0;
+    int last_delta_lap_counter_ = -1;
     bool recording_ = false;
     std::optional<std::array<u8, 0x40>> bspec_start_; // the B-spec driver's record at the run's start
     race::PadRecord player_frame_; // the player's frame of this step (inputs_[0].pad)
@@ -3839,6 +4113,7 @@ class RaceScreen : public Screen {
 public:
     explicit RaceScreen(App& app, const RaceStart* chosen = nullptr) : setup_(chosen ? Setup{} : setup_from_env()), app_(app) {
         wheel_ = input::WheelSettings::load(app.config());
+        load_hud_preset(app);
         if (chosen) {
             setup_.course = chosen->course, setup_.car = chosen->car;
             setup_.paint = u32(std::max(0, chosen->paint));
@@ -4335,6 +4610,28 @@ public:
             LOG_INFO("Drive: the view now %d%s%s", race_->mount(), app.touch_camera() ? " (the on-screen CAM)" : "", race_->opening_tv() ? ", the opening shots on" : "");
         }
         if (playing()) {
+            hud_toast_time_ = std::max(0.0, hud_toast_time_ - dt);
+            // Right Grip (R1) while driving: live-cycle HUD presets (Full -> Time Trial -> Minimal -> Clean VR).
+            // Guard against keyboard E (which is both menu R1 and race R2 Shift Up).
+            const gt3r::PadState& rp = app.input().race_pad(0);
+            if (m.pressed(PadButton::R1) && !rp.down(PadButton::R2) && !rp.down(PadButton::R1)) {
+                apply_hud_preset(app, (hud_preset_ + 1) % 4, true, true);
+            }
+            // Hold Select 0.6s in Time Trial / Free Run: instant lap restart preserving best lap & ghost.
+            if ((sequence_ == "time_trial" || sequence_ == "freerun") && m.held(PadButton::Select)) {
+                quick_restart_hold_ += dt;
+                if (quick_restart_hold_ >= 0.6) {
+                    quick_restart_hold_ = 0;
+                    race_->set_player(player_choice());
+                    race_->begin_run(spectator_);
+                    result_tried_ = false, result_.reset(), reported_ = false;
+                    clock_ = 0;
+                    hud_toast_ = "Volta reiniciada", hud_toast_time_ = 1.2;
+                    return;
+                }
+            } else {
+                quick_restart_hold_ = 0;
+            }
             // (the player's pad or wheel unplugged: the race waits)
             const std::string device = app.input().kind(0) == gt3r::DeviceKind::Keyboard ? std::string() : app.input().device_name(0);
             const bool lost = !device_.empty() && device != device_ && !online_;
@@ -4508,6 +4805,7 @@ public:
             // recorded run.)
             ui.fill(0, 0, ui.width(), Ui::kHeight, Color{0, 0, 0, 255});
         } else {
+            race_->set_show_mirror(hud_mirror_);
             race_->render(ui, {0, 0, ui.width(), float(Ui::kHeight)}, look_back_, !quick_);
             // (As the menus come up after a run, before they are drawn: the picture a saved replay shows.)
             if (menus_ && replay_picture_.empty() && quick_ && race_->has_run() && !race_->replaying())
@@ -4549,8 +4847,12 @@ public:
                 }
                 // The display's parts the options switch off; a replay's display as they say.
                 const menu::GameSettings::Display& d = settings_.display;
-                hud_state_.show_map = d.map, hud_state_.show_time = d.time, hud_state_.show_lap = d.lap;
-                hud_state_.show_position = d.position, hud_state_.show_meter = d.meter, hud_state_.show_car_name = d.car_name;
+                hud_state_.show_map = d.map && hud_map_, hud_state_.show_time = d.time && hud_time_, hud_state_.show_lap = d.lap && hud_lap_;
+                hud_state_.show_position = d.position && hud_position_, hud_state_.show_meter = d.meter && hud_meter_, hud_state_.show_car_name = d.car_name;
+                hud_state_.show_telemetry = hud_telemetry_;
+                hud_state_.compact_meter = hud_compact_;
+                hud_state_.show_alerts = hud_alerts_;
+                hud_state_.show_mirror = hud_mirror_;
                 hud_state_.replay_display = race_->viewing() && race_->view().style() == race::ReplayStyle::Display;
                 hud_state_.replay_paused = replay_paused_;
                 hud_state_.touch_controls = app.touch_control_bounds(); // (the meters clear of them)
@@ -4696,10 +4998,14 @@ public:
                 ui.text_center(Ui::kHeight / 2 - 10, "PAUSED", colors::kText);
                 ui.text_center(Ui::kHeight / 2 + 6, Ui::expand_prompts("{Start}: go on   {Triangle}: leave the race"), colors::kDim);
             }
-            if (!online_) draw_song(app, ui, true);
+            if (!online_) {
+                draw_song(app, ui, true);
+                draw_pause_hud_panel(app, ui);
+            }
             if (free_photo_allowed()) draw_free_photo_hint(app, ui);
-        } else if (song_shown_ > 0) {
-            draw_song(app, ui, false);
+        } else {
+            if (song_shown_ > 0) draw_song(app, ui, false);
+            draw_hud_toast(ui);
         }
         if (!paused_ && replay_paused_ && free_photo_allowed()) draw_free_photo_hint(app, ui); // (a replay held still)
         // Frame times: the work of this frame, and the time from the last frame to this one.
@@ -5260,7 +5566,7 @@ private:
         const float text_w = std::max(Ui::text_width(title), Ui::text_width(artist));
         const float pw = std::min(W - 24, std::max(controls ? 300.0f : 160.0f, std::ceil(text_w) + 2 * side + 32));
         const float ph = artist.empty() ? 22.0f : 32.0f, px = std::floor((W - pw) / 2);
-        const float py = std::floor(controls ? Ui::kHeight * 0.78f : Ui::kHeight * 0.2f);
+        const float py = std::floor(controls ? (free_photo_allowed() ? 30.0f : 12.0f) : Ui::kHeight * 0.2f);
         ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 215});
         ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, 40});
         const float ty = std::floor(py + ph / 2 - Ui::kChar / 2.0f);
@@ -5303,7 +5609,7 @@ private:
         // The entries by the race's class (docs/formats/strobe.md "Entries per mode"): a retry in the
         // license tests, missions and machine tests; Exit asks first in Gran Turismo mode's races (RaceGTmode: the events' 0x113B48
         // and the photo drive's 0x11ABE0; the championship's).
-        const bool retry = is_license(sequence_) || sequence_ == "mission" || sequence_ == "machinetest";
+        const bool retry = is_license(sequence_) || sequence_ == "mission" || sequence_ == "machinetest" || sequence_ == "time_trial" || sequence_ == "freerun";
         const bool confirm = sequence_ == "solo_event" || sequence_ == "championship" || sequence_ == "photo_drive";
         auto host = [this, &app, retry, confirm](const std::string& name, const std::vector<race::StrobePlayer::Value>& args) {
             using V = race::StrobePlayer::Value;
@@ -5361,6 +5667,7 @@ private:
             const int held = pressed ? pressed : m.held(PadButton::R1) ? 1 : m.held(PadButton::L1) ? -1 : 0;
             if (const int dir = pause_song_hold_.update(pressed, held, dt)) skip_song(dir);
         }
+        if (handle_pause_hud_click(app)) return;
         if (!pause_) {
             // No movie: Start goes on, Triangle leaves.
             if (m.pressed(PadButton::Start)) close_pause("continue");
@@ -6888,6 +7195,239 @@ private:
             trophy_motion_.step(d), dt -= d;
         }
     }
+    // ---- Wave 9: HUD Presets, Live Pause HUD/VR Panel (ui-ux-guard) & Toast ----
+
+    static const char* hud_preset_label(int p) {
+        switch (p) {
+            case 1: return "Time Trial";
+            case 2: return "Minimalista";
+            case 3: return "Tela Limpa";
+            default: return "Completo";
+        }
+    }
+    static const char* hud_preset_key(int p) {
+        switch (p) {
+            case 1: return "time_trial";
+            case 2: return "minimal";
+            case 3: return "clean_vr";
+            default: return "full";
+        }
+    }
+    void load_hud_preset(App& app) {
+        int p = 0;
+#if GT3R_XR
+        if (const gt3r::xr::Session* xr = app.xr()) {
+            p = std::clamp(xr->settings().hud_preset, 0, 3);
+        } else
+#endif
+        if (const auto v = app.config().get("vr", "hud_preset")) {
+            if (*v == "1" || *v == "time_trial" || *v == "timetrial") p = 1;
+            else if (*v == "2" || *v == "minimal") p = 2;
+            else if (*v == "3" || *v == "clean_vr" || *v == "cleanvr") p = 3;
+            else p = 0;
+        }
+        apply_hud_preset(app, p, false, false);
+    }
+    void apply_hud_preset(App& app, int preset, bool save, bool show_toast) {
+        hud_preset_ = std::clamp(preset, 0, 3);
+        switch (hud_preset_) {
+            case 0: // Full
+                hud_map_ = true; hud_time_ = true; hud_lap_ = true; hud_position_ = true;
+                hud_meter_ = true; hud_mirror_ = true; hud_telemetry_ = true; hud_compact_ = false; hud_alerts_ = true;
+                break;
+            case 1: // Time Trial
+                hud_map_ = false; hud_time_ = true; hud_lap_ = true; hud_position_ = false;
+                hud_meter_ = true; hud_mirror_ = false; hud_telemetry_ = false; hud_compact_ = true; hud_alerts_ = true;
+                break;
+            case 2: // Minimal
+                hud_map_ = false; hud_time_ = true; hud_lap_ = false; hud_position_ = false;
+                hud_meter_ = true; hud_mirror_ = false; hud_telemetry_ = false; hud_compact_ = true; hud_alerts_ = true;
+                break;
+            case 3: // Clean VR
+                hud_map_ = false; hud_time_ = false; hud_lap_ = false; hud_position_ = false;
+                hud_meter_ = false; hud_mirror_ = false; hud_telemetry_ = false; hud_compact_ = false; hud_alerts_ = false;
+                break;
+        }
+        if (race_) race_->set_show_mirror(hud_mirror_);
+        if (save) {
+#if GT3R_XR
+            if (gt3r::xr::Session* xr = app.xr()) {
+                gt3r::xr::Settings s = xr->settings();
+                s.hud_preset = hud_preset_;
+                app.set_xr_settings(s);
+            } else
+#endif
+            {
+                app.config().set("vr", "hud_preset", hud_preset_key(hud_preset_));
+                app.save_config();
+            }
+        }
+        if (show_toast) {
+            hud_toast_ = std::string("HUD: ") + hud_preset_label(hud_preset_);
+            hud_toast_time_ = 1.5;
+        }
+    }
+
+    void draw_hud_toast(Ui& ui) {
+        const bool restarting = quick_restart_hold_ > 0.12;
+        if (hud_toast_time_ <= 0 && !restarting) return;
+        const std::string msg = restarting ? "Segure Select para reiniciar..." : hud_toast_;
+        const float alpha = restarting ? 1.0f : float(std::clamp(hud_toast_time_ / 0.25, 0.0, 1.0));
+        const float tw = std::ceil(Ui::text_width(msg));
+        const float pw = std::max(140.0f, tw + 28.0f), ph = restarting ? 24.0f : 20.0f;
+        const float px = std::floor((ui.width() - pw) * 0.5f), py = 12.0f;
+        ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, u8(std::lround(215 * alpha))});
+        ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, u8(std::lround(38 * alpha))});
+        ui.text_center_in(px, pw, py + (restarting ? 5.0f : 6.0f), msg, Color{232, 234, 240, u8(std::lround(255 * alpha))});
+        if (restarting) {
+            const float prog = float(std::clamp(quick_restart_hold_ / 0.6, 0.0, 1.0));
+            ui.fill(px + 10.0f, py + ph - 5.0f, (pw - 20.0f) * prog, 2.0f, colors::kAccent);
+        }
+    }
+
+    struct PauseHudButton {
+        gt3r::UiRect rect;
+        enum class Kind : u8 { Preset, Toggle, VrDelta } kind = Kind::Preset;
+        int id = 0;      // preset 0..3 | toggle 0..4 | vr field 0..3
+        float delta = 0; // for VrDelta
+    };
+
+    bool handle_pause_hud_click(App& app) {
+        if (pause_hud_buttons_.empty()) return false;
+        using Kind = gt3r::PointerInput::Action::Kind;
+        for (const gt3r::PointerInput::Action& a : app.pointer()) {
+            if (a.kind != Kind::Click) continue;
+            for (const PauseHudButton& b : pause_hud_buttons_) {
+                if (!b.rect.contains(a.x, a.y)) continue;
+                if (b.kind == PauseHudButton::Kind::Preset) {
+                    apply_hud_preset(app, b.id, true, false);
+                } else if (b.kind == PauseHudButton::Kind::Toggle) {
+                    if (b.id == 0) hud_map_ = !hud_map_;
+                    else if (b.id == 1) hud_time_ = !hud_time_;
+                    else if (b.id == 2) hud_meter_ = !hud_meter_;
+                    else if (b.id == 3) { hud_mirror_ = !hud_mirror_; if (race_) race_->set_show_mirror(hud_mirror_); }
+                    else if (b.id == 4) { hud_telemetry_ = !hud_telemetry_; if (hud_telemetry_) hud_compact_ = false; }
+                } else if (b.kind == PauseHudButton::Kind::VrDelta) {
+#if GT3R_XR
+                    if (gt3r::xr::Session* xr = app.xr()) {
+                        gt3r::xr::Settings s = xr->settings();
+                        if (b.id == 0) s.hud_distance = std::clamp(std::round((s.hud_distance + b.delta) * 10.0f) / 10.0f, 0.8f, 3.5f);
+                        else if (b.id == 1) s.hud_width = std::clamp(std::round((s.hud_width + b.delta) * 10.0f) / 10.0f, 0.6f, 2.4f);
+                        else if (b.id == 2) s.hud_drop = std::clamp(std::round((s.hud_drop - b.delta) * 25.0f) / 25.0f, -0.40f, 0.40f);
+                        else if (b.id == 3) s.hud_offset_x = std::clamp(std::round((s.hud_offset_x + b.delta) * 20.0f) / 20.0f, -0.60f, 0.60f);
+                        app.set_xr_settings(s);
+                    }
+#endif
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void draw_pause_hud_panel(App& app, Ui& ui) {
+        pause_hud_buttons_.clear();
+#if GT3R_XR
+        const bool has_vr = app.xr() != nullptr;
+#else
+        const bool has_vr = false;
+#endif
+        const float W = ui.width();
+        const float pw = std::min(W - 24.0f, 476.0f);
+        const float ph = has_vr ? 96.0f : 60.0f;
+        const float px = std::floor((W - pw) * 0.5f);
+        const float py = std::floor(Ui::kHeight - ph - 12.0f);
+
+        // Single translucent dark surface, 6px radius, 1px hairline border (ui-ux-guard).
+        ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 224});
+        ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, 34});
+
+        float mx = -1, my = -1;
+        bool hovering = app.mouse_at(mx, my);
+        for (const gt3r::PointerInput::Action& a : app.pointer()) {
+            if (a.kind == gt3r::PointerInput::Action::Kind::Hover || a.kind == gt3r::PointerInput::Action::Kind::Click) {
+                mx = a.x, my = a.y, hovering = true;
+            }
+        }
+
+        // Row 1: 4 HUD Presets segmented strip.
+        const float pad = 10.0f, gap = 6.0f;
+        const float r1y = py + 8.0f, r1h = 20.0f;
+        const float seg_w = std::floor((pw - pad * 2.0f - gap * 3.0f) / 4.0f);
+        for (int i = 0; i < 4; ++i) {
+            const gt3r::UiRect r{px + pad + float(i) * (seg_w + gap), r1y, seg_w, r1h};
+            const bool active = hud_preset_ == i;
+            const bool hov = hovering && r.contains(mx, my);
+            if (active) {
+                ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 196, 40, 34});
+                ui.frame_round(r.x, r.y, r.w, r.h, 4, 1, Color{255, 196, 40, 150});
+            } else if (hov) {
+                ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 255, 255, 18});
+            }
+            ui.text_center_in(r.x, r.w, r.y + 6.0f, hud_preset_label(i), active ? colors::kAccent : hov ? colors::kText : Color{186, 190, 200, 255});
+            pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Preset, i, 0});
+        }
+
+        // Row 2: 5 direct toggles (dot + clean label).
+        static const char* const kToggleNames[5] = {"Mapa", "Tempos", "Painel", "Espelho", "Telemetria"};
+        const bool toggle_vals[5] = {hud_map_, hud_time_, hud_meter_, hud_mirror_, hud_telemetry_};
+        const float r2y = r1y + r1h + 6.0f, r2h = 18.0f;
+        const float tog_w = std::floor((pw - pad * 2.0f - gap * 4.0f) / 5.0f);
+        for (int i = 0; i < 5; ++i) {
+            const gt3r::UiRect r{px + pad + float(i) * (tog_w + gap), r2y, tog_w, r2h};
+            const bool on = toggle_vals[i];
+            const bool hov = hovering && r.contains(mx, my);
+            if (hov) ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 255, 255, 16});
+            const float dot_x = r.x + 8.0f, dot_y = r.y + r.h * 0.5f;
+            ui.fill_circle(dot_x, dot_y, 2.8f, on ? Color{80, 227, 145, 255} : Color{95, 100, 114, 180});
+            ui.text(dot_x + 7.0f, r.y + 5.0f, kToggleNames[i], on ? colors::kText : colors::kDim);
+            pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Toggle, i, 0});
+        }
+
+#if GT3R_XR
+        // Row 3 (VR only): 4 live HUD quad controls (Distância, Tamanho, Altura, Lateral).
+        if (has_vr) {
+            const gt3r::xr::Settings& st = app.xr()->settings();
+            const float div_y = r2y + r2h + 5.0f;
+            ui.fill(px + pad, div_y, pw - pad * 2.0f, 1.0f, Color{255, 255, 255, 24});
+            const float r3y = div_y + 5.0f, r3h = 26.0f;
+            const float col_w = std::floor((pw - pad * 2.0f - gap * 3.0f) / 4.0f);
+            struct VrCtrl { const char* name; float val; float step; const char* fmt; };
+            const VrCtrl ctrls[4] = {
+                {"Distância", st.hud_distance, 0.10f, "%.1fm"},
+                {"Tamanho",   st.hud_width,    0.10f, "%.1fm"},
+                {"Altura",   -st.hud_drop,     0.04f, "%+.2fm"},
+                {"Lateral",   st.hud_offset_x, 0.05f, "%+.2fm"},
+            };
+            for (int i = 0; i < 4; ++i) {
+                const float cx = px + pad + float(i) * (col_w + gap);
+                ui.text_center_in(cx, col_w, r3y, ctrls[i].name, colors::kDim);
+                const float by = r3y + 11.0f, bh = 15.0f, bw = 18.0f;
+                const gt3r::UiRect minus_r{cx, by, bw, bh};
+                const gt3r::UiRect plus_r{cx + col_w - bw, by, bw, bh};
+                const bool hov_m = hovering && minus_r.contains(mx, my);
+                const bool hov_p = hovering && plus_r.contains(mx, my);
+                ui.fill_round(minus_r.x, minus_r.y, minus_r.w, minus_r.h, 3, hov_m ? Color{255, 255, 255, 36} : Color{255, 255, 255, 16});
+                ui.fill_round(plus_r.x, plus_r.y, plus_r.w, plus_r.h, 3, hov_p ? Color{255, 255, 255, 36} : Color{255, 255, 255, 16});
+                ui.text_center_in(minus_r.x, minus_r.w, by + 3.0f, "-", colors::kText);
+                ui.text_center_in(plus_r.x, plus_r.w, by + 3.0f, "+", colors::kText);
+                char vbuf[20];
+                std::snprintf(vbuf, sizeof vbuf, ctrls[i].fmt, double(ctrls[i].val));
+                ui.text_center_in(cx + bw, col_w - bw * 2.0f, by + 3.0f, vbuf, colors::kText);
+                pause_hud_buttons_.push_back({minus_r, PauseHudButton::Kind::VrDelta, i, -ctrls[i].step});
+                pause_hud_buttons_.push_back({plus_r, PauseHudButton::Kind::VrDelta, i, +ctrls[i].step});
+            }
+        }
+#endif
+    }
+
+    int hud_preset_ = 0;
+    bool hud_map_ = true, hud_time_ = true, hud_lap_ = true, hud_position_ = true;
+    bool hud_meter_ = true, hud_mirror_ = true, hud_telemetry_ = true, hud_compact_ = false, hud_alerts_ = true;
+    std::string hud_toast_;
+    double hud_toast_time_ = 0;
+    double quick_restart_hold_ = 0;
+    std::vector<PauseHudButton> pause_hud_buttons_;
     menu::Runtime* menus_ = nullptr;    // the race's menus run on these (from the menus that asked)
     OptionsTiles options_tiles_;        // the Options' Screen and Settings tiles there
     std::unique_ptr<menu::Runtime> own_menus_; // a scripted run's

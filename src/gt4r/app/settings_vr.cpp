@@ -198,10 +198,23 @@ void vr_display_rows(App& app, PageRows& rows) {
                   [set](float v) { set([&](Settings& n) { n.screen_width = v; }); });
         vr.slider(tr(pt, "Distância da tela", "Screen distance"), s.screen_distance, 1.0f, 6.0f, 0.2f, [](float v) { return metres(v); },
                   [set](float v) { set([&](Settings& n) { n.screen_distance = v; }); });
-        vr.slider(tr(pt, "Tamanho do HUD", "Race HUD size"), s.hud_width, 0.6f, 3.0f, 0.1f, [](float v) { return metres(v); },
+
+        vr.heading(tr(pt, "HUD e Time Trial VR", "VR HUD & Time Trial"));
+        vr.choice(tr(pt, "Preset do HUD", "HUD preset"),
+                  {tr(pt, "Completo", "Full"), "Time Trial", tr(pt, "Minimalista", "Minimal"), tr(pt, "Tela Limpa", "Clean VR")},
+                  size_t(std::clamp(s.hud_preset, 0, 3)),
+                  [set](size_t i) { set([&](Settings& n) { n.hud_preset = int(i); }); });
+        vr.slider(tr(pt, "Tamanho do HUD", "HUD size"), s.hud_width, 0.6f, 3.0f, 0.1f, [](float v) { return metres(v); },
                   [set](float v) { set([&](Settings& n) { n.hud_width = v; }); });
-        vr.slider(tr(pt, "Distância do HUD", "Race HUD distance"), s.hud_distance, 0.6f, 3.0f, 0.1f, [](float v) { return metres(v); },
+        vr.slider(tr(pt, "Distância do HUD", "HUD distance"), s.hud_distance, 0.6f, 3.0f, 0.1f, [](float v) { return metres(v); },
                   [set](float v) { set([&](Settings& n) { n.hud_distance = v; }); });
+        vr.slider(tr(pt, "Altura do HUD", "HUD height"), -s.hud_drop, -1.0f, 1.0f, 0.05f,
+                  [](float v) { return metres(v, "%+.2f m"); }, [set](float v) { set([&](Settings& n) { n.hud_drop = -v; }); });
+        vr.slider(tr(pt, "Posição lateral do HUD", "HUD horizontal offset"), s.hud_offset_x, -1.0f, 1.0f, 0.05f,
+                  [](float v) { return metres(v, "%+.2f m"); }, [set](float v) { set([&](Settings& n) { n.hud_offset_x = v; }); });
+        vr.choice(tr(pt, "Ghost transparente de perto", "Ghost proximity fade"),
+                  {tr(pt, "Desligado", "Off"), tr(pt, "Ligado", "On")}, s.ghost_fade ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.ghost_fade = i == 1; }); });
     }
     vr.heading(tr(pt, "Tela e Gráficos", "Display & Graphics"));
     // The rows of a screen the headset decides itself.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import json
 import math
 import re
@@ -9,6 +10,8 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from .ai_parser import SyntheticCheckpoint
 from .kn5_parser import Kn5File, Kn5Material, Kn5Node
@@ -403,11 +406,12 @@ def convert_car_kn5_to_glb(
     interior_nodes: List[Tuple[Kn5Node, Tuple[float, ...]]] = []
 
     def walk_body(node: Kn5Node, parent_world: Tuple[float, ...]) -> None:
-        if not node.active or _should_strip_car_node(node.name):
+        if _should_strip_car_node(node.name):
             return
         world = _mat4_mul(parent_world, node.matrix) if node.node_class == 1 else parent_world
 
         uname = node.name.strip()
+        # AC routinely stores COCKPIT_HR / STEER_HR with active=False (toggled at runtime in cockpit view).
         if _CAR_STEER_RE.match(uname):
             steer_nodes.append((node, world))
             return
@@ -415,6 +419,9 @@ def convert_car_kn5_to_glb(
             interior_nodes.append((node, world))
             # Also scan inside COCKPIT_HR for a nested STEER_HR so the steering wheel stays separate!
             _find_nested_steer(node, world, steer_nodes)
+            return
+
+        if not node.active:
             return
 
         if node.node_class in (2, 3) and node.is_visible and node.is_renderable and node.positions and len(node.indices) >= 3:
@@ -438,15 +445,17 @@ def convert_car_kn5_to_glb(
         found: List[Tuple[Kn5Node, Tuple[float, ...]]],
     ) -> None:
         for ch in node.children:
-            if not ch.active:
-                continue
             ch_world = _mat4_mul(node_world, ch.matrix) if ch.node_class == 1 else node_world
             if _CAR_STEER_RE.match(ch.name.strip()):
                 found.append((ch, ch_world))
-            else:
+            elif ch.active:
                 _find_nested_steer(ch, ch_world, found)
 
     walk_body(kn5.root, IDENTITY_MAT4)
+
+    # Prefer HR over LR when both exist
+    steer_nodes.sort(key=lambda pair: (0 if pair[0].name.strip().upper().endswith("_HR") else 1))
+    interior_nodes.sort(key=lambda pair: (0 if pair[0].name.strip().upper().endswith("_HR") else 1))
 
     # Emit steering_wheel with pivot preserved at local (0,0,0)
     if steer_nodes:
@@ -501,15 +510,15 @@ def convert_car_kn5_to_glb(
 # ---- Track conversion --------------------------------------------------------------
 
 _TRACK_COL_RULES: List[Tuple[re.Pattern, str, int]] = [
-    # (pattern, gt4_prefix, priority: lower = higher priority kept during decimation)
-    (re.compile(r"^[0-9]*ROAD", re.IGNORECASE), "COL_ASPHALT_", 0),
-    (re.compile(r"^[0-9]*PIT", re.IGNORECASE), "COL_PIT_", 0),
-    (re.compile(r"^[0-9]*(KERB|CURB)", re.IGNORECASE), "COL_CURB_", 1),
-    (re.compile(r"^[0-9]*CONC", re.IGNORECASE), "COL_CONCRETE_", 1),
-    (re.compile(r"^[0-9]*(SAND|GRAVEL)", re.IGNORECASE), "COL_GRAVEL_", 2),
-    (re.compile(r"^[0-9]*DIRT", re.IGNORECASE), "COL_DIRT_", 2),
-    (re.compile(r"^[0-9]*GRASS", re.IGNORECASE), "COL_GRASS_", 3),
-    (re.compile(r"^[0-9]*SNOW", re.IGNORECASE), "COL_SNOW_", 2),
+    # (pattern, gt4_prefix, priority: lower = higher priority kept during simplification)
+    (re.compile(r"^[0-9]+(ROAD|ASPH|TARM|TRM)", re.IGNORECASE), "COL_ASPHALT_", 0),
+    (re.compile(r"^[0-9]+PIT", re.IGNORECASE), "COL_PIT_", 0),
+    (re.compile(r"^[0-9]+(KERB|CURB|KRB|CRB)", re.IGNORECASE), "COL_CURB_", 1),
+    (re.compile(r"^[0-9]+(CONC|CNC)", re.IGNORECASE), "COL_CONCRETE_", 1),
+    (re.compile(r"^[0-9]+(SAND|GRAVEL|GRV)", re.IGNORECASE), "COL_GRAVEL_", 2),
+    (re.compile(r"^[0-9]+DIRT", re.IGNORECASE), "COL_DIRT_", 2),
+    (re.compile(r"^[0-9]+(GRASS|GRS|TURF)", re.IGNORECASE), "COL_GRASS_", 3),
+    (re.compile(r"^[0-9]+(SNOW|ICE)", re.IGNORECASE), "COL_SNOW_", 2),
 ]
 
 _TRACK_WALL_RE = re.compile(r"^[0-9]*WALL", re.IGNORECASE)
@@ -518,7 +527,86 @@ _AC_TIME_LR_RE = re.compile(r"^AC_TIME_(\d+)_(L|R)$", re.IGNORECASE)
 _AC_TIME_SINGLE_RE = re.compile(r"^AC_TIME_(\d+)$", re.IGNORECASE)
 
 
-def _classify_track_col(name: str) -> Optional[Tuple[str, int]]:
+def _classify_surface_ini_entry(
+    key: str,
+    is_pitlane: bool,
+    is_valid_track: bool,
+    friction: float,
+    dirt_additive: float,
+    wav: str,
+) -> Tuple[str, int]:
+    """Map an AC surfaces.ini [SURFACE_N] entry to (gt4_prefix, priority)."""
+    ku = key.upper()
+    wl = wav.lower()
+    if is_pitlane or "PIT" in ku:
+        return ("COL_PIT_", 0)
+    if any(tok in ku for tok in ("KERB", "CURB", "KRB", "CRB")) or "kerb" in wl:
+        return ("COL_CURB_", 1)
+    if any(tok in ku for tok in ("SAND", "GRAVEL", "GRV")) or "sand" in wl or "gravel" in wl:
+        return ("COL_GRAVEL_", 2)
+    if "DIRT" in ku or "dirt" in wl:
+        return ("COL_DIRT_", 2)
+    if any(tok in ku for tok in ("GRASS", "GRS", "TURF", "CARPET", "CRP")) or "grass" in wl or "turf" in wl:
+        return ("COL_GRASS_", 3)
+    if any(tok in ku for tok in ("SNOW", "ICE")):
+        return ("COL_SNOW_", 2)
+    if any(tok in ku for tok in ("CONC", "CNC")):
+        return ("COL_CONCRETE_", 1)
+    if is_valid_track or friction >= 0.90:
+        return ("COL_ASPHALT_", 0)
+    if dirt_additive >= 0.3 or friction < 0.70:
+        return ("COL_GRASS_", 3)
+    return ("COL_ASPHALT_", 1)
+
+
+def parse_surfaces_ini_text(text: str) -> List[Tuple[re.Pattern, str, int]]:
+    """Parse AC surfaces.ini content into (pattern, gt4_prefix, priority) collision rules."""
+    cfg = configparser.ConfigParser(strict=False, interpolation=None)
+    cfg.read_string(text)
+    raw_rules: List[Tuple[str, str, int]] = []
+    seen_keys: set[str] = set()
+    for section in cfg.sections():
+        if not section.upper().startswith("SURFACE_"):
+            continue
+        key = cfg.get(section, "KEY", fallback="").strip()
+        if not key or key.upper() in seen_keys:
+            continue
+        seen_keys.add(key.upper())
+        try:
+            is_pit = int(float(cfg.get(section, "IS_PITLANE", fallback="0").strip() or "0")) != 0
+        except ValueError:
+            is_pit = False
+        try:
+            is_valid = int(float(cfg.get(section, "IS_VALID_TRACK", fallback="1").strip() or "1")) != 0
+        except ValueError:
+            is_valid = True
+        try:
+            friction = float(cfg.get(section, "FRICTION", fallback="0.96").strip() or "0.96")
+        except ValueError:
+            friction = 0.96
+        try:
+            dirt = float(cfg.get(section, "DIRT_ADDITIVE", fallback="0").strip() or "0")
+        except ValueError:
+            dirt = 0.0
+        wav = cfg.get(section, "WAV", fallback="").strip()
+        prefix, prio = _classify_surface_ini_entry(key, is_pit, is_valid, friction, dirt, wav)
+        raw_rules.append((key, prefix, prio))
+
+    # Match longest KEY first (e.g. ASPH-SPA_BLACK before ASPH)
+    raw_rules.sort(key=lambda r: len(r[0]), reverse=True)
+    return [
+        (re.compile(rf"^[0-9]+{re.escape(key)}", re.IGNORECASE), prefix, prio)
+        for key, prefix, prio in raw_rules
+    ]
+
+
+def _classify_track_col(
+    name: str,
+    extra_rules: Sequence[Tuple[re.Pattern, str, int]] = (),
+) -> Optional[Tuple[str, int]]:
+    for pat, prefix, prio in extra_rules:
+        if pat.match(name):
+            return (prefix, prio)
     for pat, prefix, prio in _TRACK_COL_RULES:
         if pat.match(name):
             return (prefix, prio)
@@ -528,6 +616,7 @@ def _classify_track_col(name: str) -> Optional[Tuple[str, int]]:
 @dataclass
 class _ColEntry:
     gt4_name: str
+    prefix: str
     priority: int
     world: Tuple[float, ...]
     positions: List[Tuple[float, float, float]]
@@ -538,19 +627,325 @@ class _ColEntry:
         return len(self.indices) // 3
 
 
-def _decimate_triangles_stride(indices: List[int], keep_ratio: float) -> List[int]:
-    """Deterministic uniform triangle decimation when COL_* exceeds GT4's 65535-vertex budget."""
-    tri_count = len(indices) // 3
-    if tri_count <= 2 or keep_ratio >= 0.999:
-        return indices
-    target = max(1, int(math.floor(tri_count * keep_ratio)))
-    step = tri_count / float(target)
-    out: List[int] = []
-    for k in range(target):
-        ti = min(tri_count - 1, int(k * step))
-        base = ti * 3
-        out.extend((indices[base], indices[base + 1], indices[base + 2]))
-    return out
+def _transform_points_world(positions: Sequence[Tuple[float, float, float]], world: Sequence[float]) -> np.ndarray:
+    """Transform local positions to world space using column-major 4x4 matrix."""
+    pts = np.asarray(positions, dtype=np.float64)
+    if _mat4_is_identity(world):
+        return pts
+    m = np.asarray(world, dtype=np.float64).reshape(4, 4)
+    # Column-major m: row k is column k of the mathematical matrix -> pts @ m[:3, :3] + m[3, :3]
+    return pts @ m[:3, :3] + m[3, :3]
+
+
+def _filter_walkable_faces(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Drop degenerate and near-vertical triangles (matches gltf_course.cpp |ny/nl| < 0.05)."""
+    if len(faces) == 0:
+        return np.zeros(0, dtype=bool)
+    p0 = verts[faces[:, 0]]
+    p1 = verts[faces[:, 1]]
+    p2 = verts[faces[:, 2]]
+    u = p1 - p0
+    v = p2 - p0
+    n = np.cross(u, v)
+    nl = np.linalg.norm(n, axis=1)
+    return (nl >= 1e-6) & (np.abs(n[:, 1]) >= 0.05 * nl)
+
+
+def _cluster_tier_meshes(
+    entries: List[_ColEntry],
+    budget_tris: int,
+) -> Tuple[List[_ColEntry], int]:
+    """Topologically simplify a tier of collision meshes via 3D vertex clustering without holes."""
+    if not entries or budget_tris <= 0:
+        return ([], 0)
+
+    # Order surface types by priority so higher-priority surfaces win duplicate-face ties
+    prefix_prio: Dict[str, int] = {}
+    for e in entries:
+        if e.prefix not in prefix_prio or e.priority < prefix_prio[e.prefix]:
+            prefix_prio[e.prefix] = e.priority
+    ordered_prefixes = sorted(prefix_prio.keys(), key=lambda p: (prefix_prio[p], p))
+    prefix_to_id = {p: i for i, p in enumerate(ordered_prefixes)}
+
+    v_chunks: List[np.ndarray] = []
+    f_chunks: List[np.ndarray] = []
+    s_chunks: List[np.ndarray] = []
+    v_offset = 0
+    for e in entries:
+        if len(e.indices) < 3 or not e.positions:
+            continue
+        wv = _transform_points_world(e.positions, e.world)
+        fi = np.asarray(e.indices, dtype=np.int64).reshape(-1, 3)
+        mask = _filter_walkable_faces(wv, fi)
+        fi = fi[mask]
+        if len(fi) == 0:
+            continue
+        v_chunks.append(wv)
+        f_chunks.append(fi + v_offset)
+        s_chunks.append(np.full(len(fi), prefix_to_id[e.prefix], dtype=np.int32))
+        v_offset += len(wv)
+
+    if not f_chunks:
+        return ([], 0)
+
+    verts = np.vstack(v_chunks)
+    faces = np.vstack(f_chunks)
+    surfs = np.concatenate(s_chunks)
+    total_valid = len(faces)
+
+    def run_cluster(cell_size: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        q = np.floor(verts / cell_size).astype(np.int64)
+        q -= q.min(axis=0)
+        # Pack (qx, qy, qz) into a single int64 key if ranges fit, else structured view
+        max_q = q.max(axis=0)
+        use_pack = int(max_q[0]) < (1 << 20) and int(max_q[1]) < (1 << 20) and int(max_q[2]) < (1 << 20)
+        if use_pack:
+            keys = (q[:, 0] << 40) | (q[:, 1] << 20) | q[:, 2]
+            uniq_keys, first_idx, inv = np.unique(keys, return_index=True, return_inverse=True)
+        else:
+            q_contig = np.ascontiguousarray(q)
+            view = q_contig.view([("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
+            _, first_idx, inv = np.unique(view, return_index=True, return_inverse=True)
+
+        k = len(first_idx)
+        cell_q = q[first_idx]  # (k, 3) integer grid coords per cluster
+        counts = np.bincount(inv, minlength=k).astype(np.float64)
+        new_v = np.empty((k, 3), dtype=np.float64)
+        new_v[:, 0] = np.bincount(inv, weights=verts[:, 0], minlength=k) / counts
+        new_v[:, 1] = np.bincount(inv, weights=verts[:, 1], minlength=k) / counts
+        new_v[:, 2] = np.bincount(inv, weights=verts[:, 2], minlength=k) / counts
+
+        # Track highest-priority surface (lowest surf_id) per cluster cell
+        cell_surf = np.full(k, len(ordered_prefixes), dtype=np.int32)
+        np.minimum.at(cell_surf, inv[faces[:, 0]], surfs)
+        np.minimum.at(cell_surf, inv[faces[:, 1]], surfs)
+        np.minimum.at(cell_surf, inv[faces[:, 2]], surfs)
+
+        nf = inv[faces]
+        non_deg = (nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 2] != nf[:, 0])
+        nf = nf[non_deg]
+        ns = surfs[non_deg]
+
+        # Fill 4-cell grid-corner quads so vertex clustering never leaves diamond/corner holes
+        # where 4 adjacent grid cells meet (a single small triangle can touch at most 3 of 4 cells).
+        # Build (qx, qz) -> list/lookup of cell indices; for 2.5D tracks most (qx, qz) have 1 cell,
+        # while overpasses/bridges have distinct qy separated by > max_step_y.
+        max_step_y = max(2.5, cell_size * 1.25)
+        if use_pack:
+            # Map (qx, qy, qz) -> cluster id via binary search on sorted uniq_keys
+            def lookup_cells(qx_arr: np.ndarray, qy_arr: np.ndarray, qz_arr: np.ndarray) -> np.ndarray:
+                out = np.full(len(qx_arr), -1, dtype=np.int64)
+                in_bounds = (qx_arr >= 0) & (qy_arr >= 0) & (qz_arr >= 0) & (qx_arr <= max_q[0]) & (qy_arr <= max_q[1]) & (qz_arr <= max_q[2])
+                if not np.any(in_bounds):
+                    return out
+                probe = (qx_arr[in_bounds] << 40) | (qy_arr[in_bounds] << 20) | qz_arr[in_bounds]
+                pos = np.searchsorted(uniq_keys, probe)
+                valid = (pos < k) & (uniq_keys[np.minimum(pos, k - 1)] == probe)
+                idx_in = np.nonzero(in_bounds)[0]
+                out[idx_in[valid]] = pos[valid]
+                return out
+
+            def find_neighbor(dx: int, dz: int) -> np.ndarray:
+                qx_t = cell_q[:, 0] + dx
+                qz_t = cell_q[:, 2] + dz
+                best_id = np.full(k, -1, dtype=np.int64)
+                best_dy = np.full(k, max_step_y + 1.0, dtype=np.float64)
+                for dy_q in (0, -1, 1):
+                    cand = lookup_cells(qx_t, cell_q[:, 1] + dy_q, qz_t)
+                    found = cand >= 0
+                    if not np.any(found):
+                        continue
+                    dy_abs = np.abs(new_v[cand[found], 1] - new_v[found, 1])
+                    better = dy_abs < best_dy[found]
+                    f_idx = np.nonzero(found)[0]
+                    upd = f_idx[better]
+                    best_id[upd] = cand[upd]
+                    best_dy[upd] = dy_abs[better]
+                return best_id
+
+            c00 = np.arange(k, dtype=np.int64)
+            c10 = find_neighbor(1, 0)
+            c01 = find_neighbor(0, 1)
+            c11 = find_neighbor(1, 1)
+            cm10 = find_neighbor(-1, 0)
+            c0m1 = find_neighbor(0, -1)
+
+            # Prevent boundary shrinkage: on outer perimeter cells (missing a neighbor on one side),
+            # snap X/Z toward the true outer extent of the original vertices in that cell instead of
+            # pulling the road edge inward by up to cell_size/2.
+            min_x = np.full(k, np.inf, dtype=np.float64)
+            max_x = np.full(k, -np.inf, dtype=np.float64)
+            min_z = np.full(k, np.inf, dtype=np.float64)
+            max_z = np.full(k, -np.inf, dtype=np.float64)
+            np.minimum.at(min_x, inv, verts[:, 0])
+            np.maximum.at(max_x, inv, verts[:, 0])
+            np.minimum.at(min_z, inv, verts[:, 2])
+            np.maximum.at(max_z, inv, verts[:, 2])
+
+            snap_pos_x = (c10 < 0) & (cm10 >= 0)
+            snap_neg_x = (cm10 < 0) & (c10 >= 0)
+            snap_pos_z = (c01 < 0) & (c0m1 >= 0)
+            snap_neg_z = (c0m1 < 0) & (c01 >= 0)
+            new_v[snap_pos_x, 0] = max_x[snap_pos_x]
+            new_v[snap_neg_x, 0] = min_x[snap_neg_x]
+            new_v[snap_pos_z, 2] = max_z[snap_pos_z]
+            new_v[snap_neg_z, 2] = min_z[snap_neg_z]
+
+            q4 = (c10 >= 0) & (c01 >= 0) & (c11 >= 0)
+            fill_f_list: List[np.ndarray] = []
+            fill_s_list: List[np.ndarray] = []
+            if np.any(q4):
+                a, b, c, d = c00[q4], c10[q4], c01[q4], c11[q4]
+                s_quad = np.minimum(np.minimum(cell_surf[a], cell_surf[b]), np.minimum(cell_surf[c], cell_surf[d]))
+                fill_f_list.append(np.column_stack((a, c, d)))
+                fill_s_list.append(s_quad)
+                fill_f_list.append(np.column_stack((a, d, b)))
+                fill_s_list.append(s_quad)
+
+            # Keep original clustered triangles that span >1 cell (coarse meshes) or sit on partial boundaries
+            if len(nf) > 0:
+                tri_q = cell_q[nf]  # (T, 3, 3)
+                span_x = tri_q[:, :, 0].max(axis=1) - tri_q[:, :, 0].min(axis=1)
+                span_z = tri_q[:, :, 2].max(axis=1) - tri_q[:, :, 2].min(axis=1)
+                # Keep coarse triangles (>1 cell) plus any triangle whose min-(qx,qz) anchor is NOT a filled q4 quad
+                min_qx = tri_q[:, :, 0].min(axis=1)
+                min_qz = tri_q[:, :, 2].min(axis=1)
+                min_qy = tri_q[:, :, 1].min(axis=1)
+                anchor = lookup_cells(min_qx, min_qy, min_qz)
+                in_q4 = (anchor >= 0) & q4[np.maximum(anchor, 0)]
+                keep_orig = (span_x > 1) | (span_z > 1) | (~in_q4)
+                if np.any(keep_orig):
+                    fill_f_list.append(nf[keep_orig])
+                    fill_s_list.append(ns[keep_orig])
+
+            if fill_f_list:
+                nf = np.vstack(fill_f_list)
+                ns = np.concatenate(fill_s_list)
+            else:
+                nf = np.zeros((0, 3), dtype=np.int64)
+                ns = np.zeros(0, dtype=np.int32)
+
+        if len(nf) == 0:
+            return (new_v, nf, ns)
+
+        # Deduplicate unordered vertex triples, keeping highest-priority surface (lowest ns)
+        sf = np.sort(nf, axis=1)
+        if k < (1 << 20):
+            tkeys = (sf[:, 0].astype(np.int64) << 40) | (sf[:, 1].astype(np.int64) << 20) | sf[:, 2].astype(np.int64)
+            order = np.lexsort((ns, tkeys))
+            tkeys_s = tkeys[order]
+            keep_first = np.empty(len(tkeys_s), dtype=bool)
+            keep_first[0] = True
+            keep_first[1:] = tkeys_s[1:] != tkeys_s[:-1]
+            sel = order[keep_first]
+        else:
+            order = np.lexsort((ns, sf[:, 2], sf[:, 1], sf[:, 0]))
+            sf_s = sf[order]
+            keep_first = np.empty(len(sf_s), dtype=bool)
+            keep_first[0] = True
+            keep_first[1:] = np.any(sf_s[1:] != sf_s[:-1], axis=1)
+            sel = order[keep_first]
+
+        nf = nf[sel]
+        ns = ns[sel]
+        walk_mask = _filter_walkable_faces(new_v, nf)
+        return (new_v, nf[walk_mask], ns[walk_mask])
+
+    if total_valid <= budget_tris:
+        out_v, out_f, out_s = verts, faces, surfs
+    else:
+        lo = 0.05
+        hi = 0.5
+        best = run_cluster(hi)
+        while len(best[1]) > budget_tris and hi < 256.0:
+            lo = hi
+            hi *= 2.0
+            best = run_cluster(hi)
+
+        if len(best[1]) <= budget_tris:
+            for _ in range(14):
+                mid = 0.5 * (lo + hi)
+                cand = run_cluster(mid)
+                if len(cand[1]) <= budget_tris:
+                    hi = mid
+                    best = cand
+                else:
+                    lo = mid
+        out_v, out_f, out_s = best
+
+    # Emit one compact mesh per surface prefix (world space -> IDENTITY_MAT4)
+    result: List[_ColEntry] = []
+    for sid, prefix in enumerate(ordered_prefixes):
+        f_sub = out_f[out_s == sid]
+        if len(f_sub) == 0:
+            continue
+        uniq_v, remap = np.unique(f_sub.ravel(), return_inverse=True)
+        sub_v = out_v[uniq_v]
+        positions = [tuple(map(float, row)) for row in sub_v]
+        indices = [int(i) for i in remap]
+        result.append(
+            _ColEntry(
+                gt4_name=prefix.rstrip("_"),
+                prefix=prefix,
+                priority=prefix_prio[prefix],
+                world=IDENTITY_MAT4,
+                positions=positions,
+                indices=indices,
+            )
+        )
+    return (result, len(out_f))
+
+
+def _simplify_col_entries_topological(
+    col_entries: List[_ColEntry],
+    max_triangles: int = MAX_COL_TRIANGLES,
+) -> Tuple[List[_ColEntry], int, int, bool]:
+    """Simplify COL_* meshes topologically without holes to fit GT4 Runway's 21,845-tri ceiling."""
+    if not col_entries:
+        return ([], 0, 0, False)
+
+    # Count valid walkable triangles before simplification
+    tier0: List[_ColEntry] = []
+    tier1: List[_ColEntry] = []
+    t0_valid = 0
+    t1_valid = 0
+    for e in col_entries:
+        if len(e.indices) < 3 or not e.positions:
+            continue
+        wv = _transform_points_world(e.positions, e.world)
+        fi = np.asarray(e.indices, dtype=np.int64).reshape(-1, 3)
+        n_valid = int(_filter_walkable_faces(wv, fi).sum())
+        if n_valid == 0:
+            continue
+        if e.priority <= 1:
+            tier0.append(e)
+            t0_valid += n_valid
+        else:
+            tier1.append(e)
+            t1_valid += n_valid
+
+    total_before = t0_valid + t1_valid
+    if total_before <= max_triangles:
+        return (col_entries, total_before, total_before, False)
+
+    target_total = max(1, max_triangles - 64)
+    if tier0 and tier1:
+        budget_t0 = min(t0_valid, max(int(target_total * 0.80), target_total - t1_valid))
+    elif tier0:
+        budget_t0 = target_total
+    else:
+        budget_t0 = 0
+
+    out_entries: List[_ColEntry] = []
+    res_t0, used_t0 = _cluster_tier_meshes(tier0, budget_t0)
+    out_entries.extend(res_t0)
+
+    budget_t1 = max(0, target_total - used_t0)
+    res_t1, used_t1 = _cluster_tier_meshes(tier1, budget_t1)
+    out_entries.extend(res_t1)
+
+    total_after = used_t0 + used_t1
+    return (out_entries, total_before, total_after, True)
 
 
 def convert_track_kn5_to_glb(
@@ -558,6 +953,7 @@ def convert_track_kn5_to_glb(
     out_path: Path | str,
     max_tex_dim: int = 2048,
     synthetic_checkpoints: Optional[Sequence[SyntheticCheckpoint]] = None,
+    extra_col_rules: Sequence[Tuple[re.Pattern, str, int]] = (),
 ) -> ConversionReport:
     """Convert an Assetto Corsa track .kn5 to a GT4 Revisited .glb."""
     report = ConversionReport()
@@ -601,14 +997,15 @@ def convert_track_kn5_to_glb(
             return
 
         if node.node_class in (2, 3) and node.positions and len(node.indices) >= 3:
-            col_info = _classify_track_col(raw_name)
             is_wall = bool(_TRACK_WALL_RE.match(raw_name))
+            col_info = None if is_wall else _classify_track_col(raw_name, extra_col_rules)
 
             if col_info is not None:
                 prefix, prio = col_info
                 col_entries.append(
                     _ColEntry(
                         gt4_name=f"{prefix}{raw_name}",
+                        prefix=prefix,
                         priority=prio,
                         world=world,
                         positions=node.positions,
@@ -647,28 +1044,20 @@ def convert_track_kn5_to_glb(
 
     walk_track(kn5.root, IDENTITY_MAT4)
 
-    # Enforce GT4 Runway 65,535-vertex (21,845-triangle) limit on COL_* meshes
-    total_col_tris = sum(e.tri_count for e in col_entries)
-    report.col_triangles_before = total_col_tris
-    if total_col_tris > MAX_COL_TRIANGLES:
-        report.col_decimated = True
-        keep_ratio = (MAX_COL_TRIANGLES * 0.95) / float(total_col_tris)
+    # Enforce GT4 Runway 65,535-vertex (21,845-triangle) limit on COL_* meshes via
+    # watertight 3D spatial vertex clustering (preserves surface continuity without holes).
+    col_entries, total_before, total_after, was_simplified = _simplify_col_entries_topological(
+        col_entries, max_triangles=MAX_COL_TRIANGLES
+    )
+    report.col_triangles_before = total_before
+    report.col_triangles_after = total_after
+    report.col_decimated = was_simplified
+    if was_simplified:
         report.warnings.append(
-            f"COL_* collision meshes total {total_col_tris} triangles ({total_col_tris * 3} unshared verts), "
-            f"exceeding GT4 Runway 65535-vertex limit; decimating to ~{int(total_col_tris * keep_ratio)} triangles."
+            f"COL_* collision meshes total {total_before} triangles ({total_before * 3} unshared verts), "
+            f"exceeding GT4 Runway 65535-vertex limit; topologically simplified to {total_after} triangles."
         )
-        for entry in col_entries:
-            # Give slight preference to asphalt/curbs (prio 0-1) over grass/gravel runoff (prio 2-3)
-            prio_factor = min(1.0, keep_ratio * (1.15 if entry.priority <= 1 else 0.75))
-            entry.indices = _decimate_triangles_stride(entry.indices, prio_factor)
-        # Final safety clamp if still over budget
-        after = sum(e.tri_count for e in col_entries)
-        if after > MAX_COL_TRIANGLES:
-            hard_ratio = (MAX_COL_TRIANGLES - len(col_entries)) / float(after)
-            for entry in col_entries:
-                entry.indices = _decimate_triangles_stride(entry.indices, max(0.05, hard_ratio))
 
-    report.col_triangles_after = sum(e.tri_count for e in col_entries)
     for entry in col_entries:
         if len(entry.indices) < 3:
             continue
