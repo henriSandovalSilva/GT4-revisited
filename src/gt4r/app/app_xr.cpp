@@ -137,9 +137,13 @@ void App::xr_pointer() {
     ui_->set_pointer(true, x, y); // (buttons and tabs under it light up)
 }
 
-// The pointer's dot on the virtual screen, over everything.
+// The pointer's dot on the virtual screen or stereo HUD panel, over everything.
 void App::xr_draw_pointer() {
     if (!xr_ || !xr_pointer_on_) return;
+    const Screen* top = screens_.empty() ? nullptr : screens_.back().get();
+    const bool allowed = updates().modal() || (top && top->touch_layout() != gt3r::TouchLayout::Driving);
+    if (!allowed) return;
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 230);
     const SDL_FRect dot{xr_pointer_x_ - 2, xr_pointer_y_ - 2, 4, 4};
     SDL_RenderFillRect(renderer_, &dot);

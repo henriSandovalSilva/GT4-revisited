@@ -415,8 +415,14 @@ public:
         SDL_Texture* canvas = nullptr;
         int w = 0, h = 0;
     };
+    struct VrCockpit {
+        bool inside_own_car = false;  // own car drawn around the in-car view (single_sided + hide_glass)
+        bool clear_windows = false;   // [vr] car_windows = clear: omit scene::kGlass on own car
+        bool draw_default = false;    // [vr] default_cockpit: draw DefaultCockpit for closed cars without mod interior
+        gt3r::render::Mat4 seat_world{}; // vr_seat_place matrix (nominal eye -> course space, without HMD pose or look-back)
+    };
     void render_eyes(Ui& ui, std::span<const race::CarState> cars, const race::ViewPose& head, const gt3r::render::Mat4& reflection_view,
-                     std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver = -1);
+                     std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver = -1, const VrCockpit* vr_cockpit = nullptr);
     // The picture's correction (the screen settings, race/picture_settings.h) from the next frame.
     void set_grade(const gt3r::render::DrawOptions::PostGrade& g) { grade_ = g; }
     // The next frame's passes of a replay (race/replay_effects.h), and the player's choices about them.
@@ -497,6 +503,7 @@ public:
     // The short name the results show ("VW Beetle 1100 Standard (Type-11) `49").
     const std::string& car_short_name(size_t i) const { return short_names_[i]; }
     const std::string& car_label(size_t i) const { return setup_.entries[i].label; }
+    bool is_open_top(size_t i) const { return i < open_top_.size() && open_top_[i]; }
     size_t car_count() const { return car_visuals_.size(); }
     // The road's line for the simple driver, made on a thread of its own from the race's set-up (it walks
     // the road across every checkpoint: seconds on the long test course); asking waits for it.
@@ -603,7 +610,7 @@ private:
         bool split = false;
     };
     Scene collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines,
-                  int hidden_driver = -1);
+                  int hidden_driver = -1, const VrCockpit* vr_cockpit = nullptr);
     void draw_view(Ui& ui, gt3r::render::View3D& view3d, const SDL_FRect& rect, std::span<const race::CarState> cars, const race::ViewPose& pose,
                    const gt3r::render::Mat4& proj, const gt3r::render::Frustum& frustum, const Scene& scene);
     void build_simulation();
@@ -613,6 +620,7 @@ private:
     WorldSetup setup_;
     std::unique_ptr<race::CourseScene> course_;
     std::vector<race::CarVisual*> car_visuals_;
+    std::vector<bool> open_top_;
     std::vector<std::string> names_, short_names_;
     mutable std::optional<race::RailLine> line_; // the road's line: the simple driver's guide
     mutable std::future<race::RailLine> line_job_;

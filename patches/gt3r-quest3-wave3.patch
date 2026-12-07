@@ -1,0 +1,920 @@
+diff --git a/src/formats/model/gltf.cpp b/src/formats/model/gltf.cpp
+index 10752fa..3ccfa05 100644
+--- a/src/formats/model/gltf.cpp
++++ b/src/formats/model/gltf.cpp
+@@ -273,11 +273,23 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+         return idx;
+     };
+ 
+-    scene::Mesh body, env;
++    scene::Mesh body, env, wheel, wheel_env;
+     body.name = "body";
+     env.name = "body_env";
++    wheel.name = "steering_wheel";
++    wheel_env.name = "steering_wheel_env";
++    bool has_wheel = false;
++    Mat4 wheel_world_gt3;
++    auto to_gt3_transform = [](const Mat4& w) {
++        // R_y180 * w * R_y180 where R_y180 = diag(-1, 1, -1, 1).
++        static constexpr float kSign[4] = {-1.0f, 1.0f, -1.0f, 1.0f};
++        Mat4 out;
++        for (int c = 0; c < 4; ++c)
++            for (int r = 0; r < 4; ++r) out.m[c * 4 + r] = w.m[c * 4 + r] * kSign[r] * kSign[c];
++        return out;
++    };
+     // One primitive per (material) run; vertices transformed into GT3 axes.
+-    auto add_primitive = [&](const Value& prim, const Mat4& world) {
++    auto add_primitive = [&](const Value& prim, const Mat4& world, scene::Mesh& dst, scene::Mesh& dst_env, bool record_livery) {
+         int mode = prim.has("mode") ? prim["mode"].integer() : 4;
+         if (mode != 4) return; // triangles only
+         const Value& attrs = prim["attributes"];
+@@ -320,7 +332,7 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+         // Normal matrix: inverse transpose of the upper 3x3 (uniform scale: the matrix itself).
+         Mat4 nm = world;
+         nm.m[12] = nm.m[13] = nm.m[14] = 0;
+-        u32 first = u32(body.vertices.size());
++        u32 first = u32(dst.vertices.size());
+         for (size_t i = 0; i < pos.count; ++i) {
+             scene::Vertex v;
+             float p[3] = {pos.get(i, 0), pos.get(i, 1), pos.get(i, 2)}, q[3];
+@@ -337,8 +349,8 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+             if (col)
+                 for (size_t k = 0; k < std::min<size_t>(col->comps, 4); ++k) c[k] *= col->get(i, k);
+             v.color = rgba8(c[0], c[1], c[2], c[3]);
+-            body.vertices.push_back(v);
+-            if (parts) {
++            dst.vertices.push_back(v);
++            if (record_livery && parts) {
+                 float w[3] = {1, 1, 1};
+                 if (col)
+                     for (size_t k = 0; k < std::min<size_t>(col->comps, 3); ++k) w[k] = col->get(i, k);
+@@ -347,16 +359,16 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+         }
+         if (!nrm) { // smooth normals from the faces
+             for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+-                float* a = body.vertices[first + idx[t]].pos;
+-                float* b = body.vertices[first + idx[t + 1]].pos;
+-                float* c = body.vertices[first + idx[t + 2]].pos;
++                float* a = dst.vertices[first + idx[t]].pos;
++                float* b = dst.vertices[first + idx[t + 1]].pos;
++                float* c = dst.vertices[first + idx[t + 2]].pos;
+                 float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+                 float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+                 for (int k = 0; k < 3; ++k)
+-                    for (u32 j : {idx[t], idx[t + 1], idx[t + 2]}) body.vertices[first + j].normal[k] += n[k];
++                    for (u32 j : {idx[t], idx[t + 1], idx[t + 2]}) dst.vertices[first + j].normal[k] += n[k];
+             }
+-            for (u32 i = first; i < body.vertices.size(); ++i) {
+-                float* n = body.vertices[i].normal;
++            for (u32 i = first; i < dst.vertices.size(); ++i) {
++                float* n = dst.vertices[i].normal;
+                 float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                 if (l > 0) n[0] /= l, n[1] /= l, n[2] /= l;
+             }
+@@ -366,13 +378,13 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+                     world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
+                     world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
+         scene::Primitive p;
+-        p.first_index = u32(body.indices.size());
++        p.first_index = u32(dst.indices.size());
+         for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+             u32 a = first + idx[t], b = first + idx[t + 1], c = first + idx[t + 2];
+             if (det < 0) std::swap(b, c);
+-            body.indices.insert(body.indices.end(), {a, b, c});
++            dst.indices.insert(dst.indices.end(), {a, b, c});
+         }
+-        p.index_count = u32(body.indices.size()) - p.first_index;
++        p.index_count = u32(dst.indices.size()) - p.first_index;
+         p.texture = tex;
+         if (blend) p.flags |= scene::kAlphaBlend | scene::kNoDepthWrite;
+         if (mask) p.flags |= scene::kAlphaTest, p.alpha_ref = std::clamp(cutoff, 0.0f, 1.0f);
+@@ -393,10 +405,10 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+         }
+         if (role == Role::BrakeLamp) p.material.lamp_emission[0] = 1.2f, p.material.lamp_emission[1] = 0.25f;
+         p.material.shininess = role == Role::Paint ? 24 : role == Role::Glass || role == Role::Metal ? 48 : 8 + 40 * (1 - rough);
+-        if (p.index_count) body.primitives.push_back(p);
+-        if (parts && p.index_count) {
+-            part.primitive = body.primitives.size() - 1;
+-            part.first = first, part.count = u32(body.vertices.size()) - first;
++        if (p.index_count) dst.primitives.push_back(p);
++        if (record_livery && parts && p.index_count) {
++            part.primitive = dst.primitives.size() - 1;
++            part.first = first, part.count = u32(dst.vertices.size()) - first;
+             part.role = role;
+             part.material = mat["name"].string();
+             std::copy(base, base + 3, part.base);
+@@ -408,43 +420,60 @@ scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, st
+         // (Not over a cut-out: the pass would fill its holes.)
+         if (opt.reflections && (role == Role::Paint || role == Role::Glass || role == Role::Metal) && !mask &&
+             p.index_count) {
+-            u32 efirst = u32(env.vertices.size());
++            u32 efirst = u32(dst_env.vertices.size());
+             float w = role == Role::Glass ? 0.55f : role == Role::Metal ? 0.45f : 0.32f;
+-            for (u32 i = first; i < body.vertices.size(); ++i) {
+-                scene::Vertex v = body.vertices[i];
++            for (u32 i = first; i < dst.vertices.size(); ++i) {
++                scene::Vertex v = dst.vertices[i];
+                 v.color = rgba8(w, w, w, 1);
+-                env.vertices.push_back(v);
++                dst_env.vertices.push_back(v);
+             }
+             scene::Primitive e;
+-            e.first_index = u32(env.indices.size());
+-            for (u32 k = p.first_index; k < p.first_index + p.index_count; ++k) env.indices.push_back(body.indices[k] - first + efirst);
++            e.first_index = u32(dst_env.indices.size());
++            for (u32 k = p.first_index; k < p.first_index + p.index_count; ++k) dst_env.indices.push_back(dst.indices[k] - first + efirst);
+             e.index_count = p.index_count;
+             e.flags = scene::kAdditive | scene::kEnvironmentMap | scene::kUnlit | scene::kNoDepthWrite |
+                       (role == Role::Glass ? scene::kGlass : 0u);
+             e.env_rows = true;
+             for (int k = 0; k < 3; ++k) e.env_c0[k] = 1.0f, e.env_c1[k] = 0.8f; // 1 - 0.8 cos: Fresnel-like
+-            env.primitives.push_back(e);
++            dst_env.primitives.push_back(e);
+         }
+     };
+ 
+-    std::function<void(int, const Mat4&, int)> visit = [&](int n, const Mat4& parent, int depth) {
++    std::function<void(int, const Mat4&, int, bool)> visit = [&](int n, const Mat4& parent, int depth, bool in_wheel) {
+         if (depth > 64) throw FormatError("glTF: node hierarchy too deep");
+         const Value& node = g.doc["nodes"][size_t(n)];
+         Mat4 world = parent * node_matrix(node);
++        const bool starts_wheel = opt.separate_steering_wheel && !in_wheel && !has_wheel &&
++                                  lower(node["name"].string()) == "steering_wheel";
++        if (starts_wheel) {
++            has_wheel = true;
++            wheel_world_gt3 = to_gt3_transform(world);
++            world = Mat4{};
++            in_wheel = true;
++        }
+         if (node.has("mesh"))
+-            for (const Value& prim : g.doc["meshes"][size_t(node["mesh"].integer())]["primitives"].items()) add_primitive(prim, world);
+-        for (const Value& c : node["children"].items()) visit(c.integer(), world, depth + 1);
++            for (const Value& prim : g.doc["meshes"][size_t(node["mesh"].integer())]["primitives"].items())
++                add_primitive(prim, world, in_wheel ? wheel : body, in_wheel ? wheel_env : env, !in_wheel);
++        for (const Value& c : node["children"].items()) visit(c.integer(), world, depth + 1, in_wheel);
+     };
+     const Value& scenes = g.doc["scenes"];
+     if (scenes.size()) {
+-        for (const Value& n : scenes[size_t(g.doc["scene"].integer(0))]["nodes"].items()) visit(n.integer(), Mat4{}, 0);
++        for (const Value& n : scenes[size_t(g.doc["scene"].integer(0))]["nodes"].items()) visit(n.integer(), Mat4{}, 0, false);
+     } else {
+-        for (size_t i = 0; i < g.doc["nodes"].size(); ++i) visit(int(i), Mat4{}, 0);
++        for (size_t i = 0; i < g.doc["nodes"].size(); ++i) visit(int(i), Mat4{}, 0, false);
+     }
+-    if (body.indices.empty()) throw FormatError("glTF: no triangles");
++    if (body.indices.empty() && wheel.indices.empty()) throw FormatError("glTF: no triangles");
+     if (opt.livery && parts) apply_livery(model, body, *parts, opt);
+     model.meshes.push_back(std::move(body));
+     if (!env.indices.empty()) model.meshes.push_back(std::move(env));
++    if (!wheel.indices.empty()) {
++        std::copy(wheel_world_gt3.m, wheel_world_gt3.m + 16, wheel.transform.begin());
++        model.meshes.push_back(std::move(wheel));
++        if (!wheel_env.indices.empty()) {
++            std::copy(wheel_world_gt3.m, wheel_world_gt3.m + 16, wheel_env.transform.begin());
++            model.meshes.push_back(std::move(wheel_env));
++        }
++    }
+     model.compute_bounds();
+     return model;
+ }
+@@ -461,6 +490,7 @@ std::vector<GlbLiveryTexture> glb_livery_textures(ByteSpan d, const std::optiona
+     opt.paint = paint;
+     opt.reflections = false;
+     opt.max_texture_dim = max_texture_dim;
++    opt.separate_steering_wheel = false;
+     std::vector<LiveryPart> parts;
+     const scene::Model m = load(d, opt, {}, &parts);
+     const scene::Mesh& body = m.meshes.front();
+diff --git a/src/formats/model/gltf.h b/src/formats/model/gltf.h
+index 5a46804..e30fd93 100644
+--- a/src/formats/model/gltf.h
++++ b/src/formats/model/gltf.h
+@@ -42,6 +42,10 @@ struct GlbOptions {
+     const texture_pack::Pack* livery = nullptr;
+     // The paint colour the pictures were painted over (the livery's paint; unset: the materials' own).
+     std::optional<std::array<float, 3>> livery_paint;
++    // If a glTF node is named "steering_wheel" (case-insensitive), emit it (and its children) as a
++    // separate mesh "steering_wheel" (and "steering_wheel_env" when reflective) with local vertices
++    // around its pivot (0, 0, 0) in GT3 axes and mesh.transform holding its GT3-space rest pose.
++    bool separate_steering_wheel = true;
+ };
+ 
+ // Mesh "body" (all materials), plus "body_env" (reflection passes) when
+diff --git a/src/formats/texture_pack.cpp b/src/formats/texture_pack.cpp
+index 3e6bdad..2be8abc 100644
+--- a/src/formats/texture_pack.cpp
++++ b/src/formats/texture_pack.cpp
+@@ -13,6 +13,7 @@
+ #include <SDL3/SDL.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+@@ -68,6 +69,45 @@ std::string Pack::source_of(u64 key) const {
+ 
+ namespace {
+ 
++#if defined(__ANDROID__)
++constexpr u32 kDefaultMaxSide = 2048;
++#else
++constexpr u32 kDefaultMaxSide = Pack::kMaxSide;
++#endif
++std::atomic<u64> g_cache_bytes{512ull << 20};
++std::atomic<u32> g_max_side{kDefaultMaxSide};
++
++std::vector<u32> downscale_box(u32 src_w, u32 src_h, const std::vector<u32>& src, u32 dst_w, u32 dst_h) {
++    if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.size() < size_t(src_w) * src_h) return {};
++    std::vector<u32> out(size_t(dst_w) * dst_h);
++    for (u32 dy = 0; dy < dst_h; ++dy) {
++        const u32 y0 = std::min<u32>(src_h - 1, u32((u64(dy) * src_h) / dst_h));
++        const u32 y1 = std::min<u32>(src_h, std::max<u32>(y0 + 1, u32((u64(dy + 1) * src_h) / dst_h)));
++        for (u32 dx = 0; dx < dst_w; ++dx) {
++            const u32 x0 = std::min<u32>(src_w - 1, u32((u64(dx) * src_w) / dst_w));
++            const u32 x1 = std::min<u32>(src_w, std::max<u32>(x0 + 1, u32((u64(dx + 1) * src_w) / dst_w)));
++            u64 sr = 0, sg = 0, sb = 0, sa = 0;
++            for (u32 sy = y0; sy < y1; ++sy) {
++                const u32* row = src.data() + size_t(sy) * src_w;
++                for (u32 sx = x0; sx < x1; ++sx) {
++                    const u32 c = row[sx];
++                    sr += c & 0xFFu;
++                    sg += (c >> 8) & 0xFFu;
++                    sb += (c >> 16) & 0xFFu;
++                    sa += (c >> 24) & 0xFFu;
++                }
++            }
++            const u64 n = u64(x1 - x0) * u64(y1 - y0);
++            const u32 r = u32((sr + n / 2) / n);
++            const u32 g = u32((sg + n / 2) / n);
++            const u32 b = u32((sb + n / 2) / n);
++            const u32 a = u32((sa + n / 2) / n);
++            out[size_t(dy) * dst_w + dx] = r | (g << 8) | (b << 16) | (a << 24);
++        }
++    }
++    return out;
++}
++
+ void collect_pngs(const std::string& dir, int depth, std::vector<std::pair<u64, std::string>>& out) {
+     if (depth > 16) return;
+     struct Ctx {
+@@ -152,6 +192,18 @@ std::shared_ptr<const Image> Pack::load(const File& file, bool pcsx2) const {
+             const auto dims = pcsx2 ? png_size(*data) : std::nullopt;
+             const bool bounded = dims && u64(dims->first) * dims->second <= u64(kMaxSide) * kMaxSide;
+             PngImage png = decode_png(*data, bounded ? 2 * kMaxSide : kMaxSide);
++            const u32 limit = max_side();
++            if (limit > 0 && (png.width > limit || png.height > limit)) {
++                const double scale = double(limit) / double(std::max(png.width, png.height));
++                const u32 dst_w = std::max<u32>(1, u32(std::lround(double(png.width) * scale)));
++                const u32 dst_h = std::max<u32>(1, u32(std::lround(double(png.height) * scale)));
++                std::vector<u32> scaled = downscale_box(png.width, png.height, png.rgba, dst_w, dst_h);
++                if (!scaled.empty()) {
++                    png.rgba = std::move(scaled);
++                    png.width = dst_w;
++                    png.height = dst_h;
++                }
++            }
+             img = std::make_shared<Image>();
+             img->width = png.width, img->height = png.height, img->rgba = std::move(png.rgba);
+         } catch (const std::exception& e) {
+@@ -169,7 +221,8 @@ std::shared_ptr<const Image> Pack::load(const File& file, bool pcsx2) const {
+     uses_.push_front(key);
+     cache_[key] = {img, uses_.begin()};
+     cache_bytes_ += img->rgba.size() * 4;
+-    while (cache_bytes_ > kCacheBytes && uses_.size() > 1) {
++    const u64 budget = g_cache_bytes.load(std::memory_order_relaxed);
++    while (cache_bytes_ > budget && uses_.size() > 1) {
+         auto old = cache_.find(uses_.back());
+         cache_bytes_ -= old->second.image->rgba.size() * 4;
+         cache_.erase(old);
+@@ -198,6 +251,23 @@ std::shared_ptr<const Pack> current_pack() {
+     return g_pack;
+ }
+ 
++void set_cache_mb(u32 mb) {
++    g_cache_bytes.store(u64(std::max<u32>(mb, 16u)) << 20, std::memory_order_relaxed);
++}
++
++u32 cache_mb() {
++    return u32(g_cache_bytes.load(std::memory_order_relaxed) >> 20);
++}
++
++void set_max_side(u32 max_side) {
++    const u32 clamped = max_side == 0 ? Pack::kMaxSide : std::clamp<u32>(max_side, 256u, Pack::kMaxSide);
++    g_max_side.store(clamped, std::memory_order_relaxed);
++}
++
++u32 max_side() {
++    return g_max_side.load(std::memory_order_relaxed);
++}
++
+ std::shared_ptr<const Image> replacement(u32 width, u32 height, const u32* rgba) {
+     std::shared_ptr<const Pack> pack = current_pack();
+     if (!pack || width == 0 || height == 0) return nullptr;
+diff --git a/src/formats/texture_pack.h b/src/formats/texture_pack.h
+index 7bc582b..55eb199 100644
+--- a/src/formats/texture_pack.h
++++ b/src/formats/texture_pack.h
+@@ -75,8 +75,8 @@ private:
+     std::unordered_map<u64, File> files_;
+     std::unordered_map<std::string, File> pcsx2_files_;
+     std::shared_ptr<const Image> load(const File& file, bool pcsx2 = false) const;
+-    // Decoded pictures, most recently used first, up to kCacheBytes (one always stays).
+-    static constexpr u64 kCacheBytes = 128ull << 20;
++    // Decoded pictures, most recently used first, up to the configured cache budget (one always stays).
++    static constexpr u64 kCacheBytes = 512ull << 20;
+     struct Cached {
+         std::shared_ptr<const Image> image;
+         std::list<const File*>::iterator use;
+@@ -96,6 +96,15 @@ std::vector<std::pair<u64, std::string>> pictures_in(const std::string& dir);
+ void set_pack(std::shared_ptr<const Pack> pack);
+ std::shared_ptr<const Pack> current_pack();
+ 
++// LRU decoded-texture cache budget in MiB (default 512 MiB; clamped to >= 16 MiB).
++void set_cache_mb(u32 mb);
++u32 cache_mb();
++// Maximum decoded texture dimension (width or height) in pixels; larger PNGs are downscaled
++// with a box filter preserving aspect ratio instead of being rejected (default 2048 on Android,
++// 4096 on desktop; 0 restores Pack::kMaxSide).
++void set_max_side(u32 max_side);
++u32 max_side();
++
+ // The replacement for a texture decoded in full (see above), or null.
+ std::shared_ptr<const Image> replacement(u32 width, u32 height, const u32* rgba);
+ // The replacement for texture `index` of Tex1 set `tex1` (data from its header on), cut to the
+diff --git a/src/render/gpu_context.cpp b/src/render/gpu_context.cpp
+index d13190d..02eef2c 100644
+--- a/src/render/gpu_context.cpp
++++ b/src/render/gpu_context.cpp
+@@ -65,6 +65,8 @@ bool GpuContext::open_sdl_gpu(SDL_Window* window, const GpuOptions& options) {
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true);
++        if (!options.pipeline_cache.empty())
++            SDL_SetStringProperty(props, "SDL.gpu.device.create.vulkan.pipeline_cache_file", options.pipeline_cache.c_str());
+         const bool prepared = xr::Session::prepare_device(props, xr_request_);
+         if (prepared) device_ = SDL_CreateGPUDeviceWithProperties(props);
+         SDL_DestroyProperties(props);
+@@ -308,6 +310,7 @@ bool GpuContext::create_samplers() {
+         si.address_mode_u = (i & 1) ? SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE : SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+         si.address_mode_v = (i & 2) ? SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE : SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+         si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
++        si.mip_lod_bias = no_mips ? 0.0f : -0.25f;
+         si.max_lod = no_mips ? 0.0f : 1000.0f;
+         si.enable_anisotropy = aniso;
+         si.max_anisotropy = aniso ? float(aniso_level_) : 1.0f;
+diff --git a/src/render/gpu_model.cpp b/src/render/gpu_model.cpp
+index 263bd71..c0581bb 100644
+--- a/src/render/gpu_model.cpp
++++ b/src/render/gpu_model.cpp
+@@ -129,11 +129,11 @@ bool ensure_buffer(SDL_GPUDevice* device, SDL_GPUBufferUsageFlags usage, SDL_GPU
+ 
+ } // namespace
+ 
+-GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry)
++GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry, bool build_wireframe)
+     : ctx_(&ctx), device_(ctx.device()), keep_(keep_geometry) {
+     std::vector<scene::Vertex> vertices;
+     std::vector<u32> indices;
+-    assemble(model.meshes, model.textures.size(), true, vertices, indices, meshes_);
++    assemble(model.meshes, model.textures.size(), build_wireframe, vertices, indices, meshes_);
+     index_nodes();
+     vertex_count_ = vertices.size();
+     for (const scene::Texture& t : model.textures) {
+diff --git a/src/render/gpu_model.h b/src/render/gpu_model.h
+index 5eff1a3..ad19684 100644
+--- a/src/render/gpu_model.h
++++ b/src/render/gpu_model.h
+@@ -25,7 +25,9 @@ class GpuModel {
+ public:
+     // `keep_geometry`: also keep the vertices and indices on the CPU (geometry()), for the
+     // triangles GT3 clips at the guard band (DrawItem::guard_band).
+-    GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry = false);
++    // `build_wireframe`: also build unique-edge line indices for WireMode (off by default to save
++    // RAM and load time in normal gameplay).
++    GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry = false, bool build_wireframe = false);
+     // A model whose geometry changes (update_geometry), drawn with `textures`' textures (shared:
+     // that model must outlive this one; texture indices are its). Empty until the first update.
+     GpuModel(GpuContext& ctx, const GpuModel& textures);
+diff --git a/src/render/shaders/model.frag b/src/render/shaders/model.frag
+index 59c31ae..a8dc62c 100644
+--- a/src/render/shaders/model.frag
++++ b/src/render/shaders/model.frag
+@@ -480,8 +480,5 @@ void main() {
+     v_fog = v_fog_w.x * gl_FragCoord.w;
+     shade();
+     o_color.rgb = o_color.rgb + o_color.rgb * u.picture.x - u.picture.y;
+-    // GT3's reflection map is a PSMCT16 frame buffer: each write keeps c8 >> 3 (read back as
+-    // c5 << 3).
+-    if (u.output_mode.x > 0.5) o_color.rgb = floor(clamp(o_color.rgb, 0.0, 1.0) * (255.0 / 8.0) + 1e-4) * (8.0 / 255.0);
+ #endif
+ }
+diff --git a/src/render/view3d.cpp b/src/render/view3d.cpp
+index ce36570..67a8748 100644
+--- a/src/render/view3d.cpp
++++ b/src/render/view3d.cpp
+@@ -580,6 +580,28 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
+     const SDL_GPUViewport used_viewport{0, 0, float(pw), float(ph), 0, 1};
+     const SDL_Rect used_rect{0, 0, pw, ph};
+ 
++    // VR stereo eyes (xr::Session marks e.canvas with "gt3r.view3d.direct"): write the final
++    // stage straight into the eye's GPU texture instead of color_ + SDL_RenderTexture, eliminating
++    // a fullscreen read+write per eye while keeping guard-band, glow, haze, overlay and post-grade.
++    SDL_GPUTexture* direct_color = nullptr;
++    if (opt.fixed_width <= 0 && opt.clear[3] >= 1.0f && opt.composite_alpha >= 1.0f && !opt.transmission &&
++        !opt.keep_last && opt.accumulate == DrawOptions::Accumulate::Off && capture_.count == 0 &&
++        rect.x == 0.0f && rect.y == 0.0f && pw == width_ && ph == height_ &&
++        px(out_w) == pw && px(out_h) == ph) {
++        if (SDL_Texture* target_tex = SDL_GetRenderTarget(renderer)) {
++            const SDL_PropertiesID tp = SDL_GetTextureProperties(target_tex);
++            if (SDL_GetBooleanProperty(tp, "gt3r.view3d.direct", false)) {
++                float tw = 0, th = 0;
++                if (SDL_GetTextureSize(target_tex, &tw, &th) && int(std::lround(tw)) == pw && int(std::lround(th)) == ph) {
++                    direct_color = static_cast<SDL_GPUTexture*>(
++                        SDL_GetPointerProperty(tp, SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, nullptr));
++                }
++            }
++        }
++    }
++    if (direct_color) SDL_FlushRenderer(renderer);
++    SDL_GPUTexture* final_color = direct_color ? direct_color : color_;
++
+     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx_.device());
+     if (!cmd) return;
+ 
+@@ -589,7 +611,11 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
+         if (accum_count_ > 0 && accum_w_ == pw && accum_h_ == ph) {
+             flush_last(cmd); // (show_accumulated overwrites color_)
+             if (show_accumulated(cmd, pw, ph)) {
+-                present(renderer, rect, opt, cmd, pw, ph, out_w, out_h, cycle);
++                if (direct_color) {
++        SDL_SubmitGPUCommandBuffer(cmd);
++        return;
++    }
++    present(renderer, rect, opt, cmd, pw, ph, out_w, out_h, cycle);
+                 return;
+             }
+         }
+@@ -618,10 +644,10 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
+     const float aspect = out_w / std::max(out_h, 1.0f);
+     const bool dof = dof_wanted(opt) && ensure_post(&scene_) && ensure_dof_levels(aspect, pw, ph, opt.dof.pyramid) && ensure_quad() &&
+                      (!post || ensure_post(&dof_));
+-    SDL_GPUTexture* scene_target = post || dof ? scene_ : color_;
++    SDL_GPUTexture* scene_target = post || dof ? scene_ : final_color;
+     // The picture after the scene and the depth of field: the passes after them draw into it, the
+     // post-process passes start from it.
+-    SDL_GPUTexture* staged = !dof ? scene_target : post ? dof_ : color_;
++    SDL_GPUTexture* staged = !dof ? scene_target : post ? dof_ : final_color;
+     // The heat haze samples the picture as the scene (or the depth of field) left it: that pass
+     // keeps its picture and depth, a copy is taken, and a second pass draws the lenses, the late
+     // items and the overlay. Depth-of-field frames get the second pass too (the smoke and the glare
+@@ -796,10 +822,10 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
+         if (msaa_ && !single) {
+             pt.texture = msaa_;
+             pt.store_op = SDL_GPU_STOREOP_RESOLVE;
+-            pt.resolve_texture = color_;
++            pt.resolve_texture = final_color;
+             pt.cycle_resolve_texture = cycle;
+         } else {
+-            pt.texture = color_;
++            pt.texture = final_color;
+             pt.store_op = SDL_GPU_STOREOP_STORE;
+         }
+         pt.cycle = cycle;
+@@ -833,6 +859,10 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
+         last_pending_ = false;
+         last_valid_ = false;
+     }
++    if (direct_color) {
++        SDL_SubmitGPUCommandBuffer(cmd);
++        return;
++    }
+     present(renderer, rect, opt, cmd, pw, ph, out_w, out_h, cycle);
+ }
+ 
+@@ -1738,7 +1768,8 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
+     fu.env_ground[3] = opt.env_sphere ? 3.0f : opt.env_cube ? (opt.env_gt3_lookup ? 2.0f : 1.0f) : 0.0f;
+     SDL_GPUTextureSamplerBinding sphere_sb{opt.env_sphere ? opt.env_sphere : ctx_.white_texture(),
+                                            ctx_.sampler(true, true)};
+-    fu.output[0] = opt.quantize_rgb5 ? 1.0f : 0.0f;
++    // 5-bit PSMCT16 reflection quantisation disabled for smooth car reflections.
++    fu.output[0] = 0.0f;
+     for (float& t : fu.tint) t = 1.0f;
+     // The view-dependent lookups' orientation (DrawOptions::reflection_view).
+     const Mat4& rview = opt.reflection_view ? *opt.reflection_view : view;
+diff --git a/src/xr/xr_input.cpp b/src/xr/xr_input.cpp
+index 77090d3..794b607 100644
+--- a/src/xr/xr_input.cpp
++++ b/src/xr/xr_input.cpp
+@@ -219,10 +219,10 @@ void Session::Impl::destroy_input() {
+ }
+ 
+ void Session::update_input(double dt, bool pointer_allowed) {
+-    (void)dt;
+     Impl& x = *impl_;
+     Input& in = x.input;
+     if (!in.set || !in.pad) return;
++    const float fdt = (std::isfinite(dt) && dt > 0.0) ? std::clamp(float(dt), 0.0f, 0.1f) : 0.0f;
+     // Out of focus (system menu) the actions read as idle: release everything.
+     const bool live = x.running && x.state == XR_SESSION_STATE_FOCUSED;
+     if (live) {
+@@ -294,6 +294,23 @@ void Session::update_input(double dt, bool pointer_allowed) {
+         in.wheel_held = false;
+     }
+ 
++    if (!live) {
++        in.steer_smooth = 0.0f;
++        in.brake_smooth = 0.0f;
++        in.throttle_smooth = 0.0f;
++    } else if (!settings_.wheel && settings_.steer_smooth_ms > 0) {
++        const float raw = std::clamp(steer, -1.0f, 1.0f);
++        const float mag = std::fabs(raw);
++        const float target = (raw < 0.0f ? -1.0f : 1.0f) * std::pow(mag, 1.6f);
++        const float base_rate = 1000.0f / float(settings_.steer_smooth_ms);
++        const bool returning = (target * in.steer_smooth < 0.0f) || (std::fabs(target) < std::fabs(in.steer_smooth));
++        const float max_step = base_rate * (returning ? 2.5f : 1.0f) * fdt;
++        in.steer_smooth += std::clamp(target - in.steer_smooth, -max_step, max_step);
++        steer = std::clamp(in.steer_smooth, -1.0f, 1.0f);
++    } else {
++        in.steer_smooth = steer;
++    }
++
+     // The menus' pointer: the right aim ray against the canvas where the last frame showed it,
+     // the virtual screen, or in a stereo race (its pause window) the HUD panel (end_frame: its
+     // centre `drop` below the eyes, tilted to face them).
+@@ -342,13 +359,44 @@ void Session::update_input(double dt, bool pointer_allowed) {
+     trigger_down_ = pointer_on_ && trigger > (trigger_down_ ? 0.3f : 0.5f);
+     pointer_pressed_ = trigger_down_ || (a_click_ && pointer_on_);
+ 
++    float brake = std::clamp(in.trigger_v[0], 0.0f, 1.0f);
++    if (live && settings_.brake_smooth_ms > 0) {
++        constexpr float kBrakeDeadzone = 0.04f;
++        const float norm = brake <= kBrakeDeadzone ? 0.0f : (brake - kBrakeDeadzone) / (1.0f - kBrakeDeadzone);
++        const float target = norm * norm;
++        const float rise_rate = 1000.0f / float(settings_.brake_smooth_ms);
++        const float fall_rate = rise_rate * 3.0f;
++        const float max_step = (target < in.brake_smooth ? fall_rate : rise_rate) * fdt;
++        in.brake_smooth += std::clamp(target - in.brake_smooth, -max_step, max_step);
++        brake = std::clamp(in.brake_smooth, 0.0f, 1.0f);
++    } else {
++        in.brake_smooth = brake;
++    }
++
++    float throttle = pointer_on_ ? 0.0f : std::clamp(in.trigger_v[1], 0.0f, 1.0f);
++    if (live && settings_.throttle_smooth_ms > 0) {
++        constexpr float kThrottleDeadzone = 0.03f;
++        const float norm =
++            throttle <= kThrottleDeadzone ? 0.0f : (throttle - kThrottleDeadzone) / (1.0f - kThrottleDeadzone);
++        const float target = std::pow(norm, 1.5f);
++        if (target <= in.throttle_smooth) {
++            in.throttle_smooth = target;
++        } else {
++            const float max_step = (1000.0f / float(settings_.throttle_smooth_ms)) * fdt;
++            in.throttle_smooth = std::min(target, in.throttle_smooth + max_step);
++        }
++        throttle = std::clamp(in.throttle_smooth, 0.0f, 1.0f);
++    } else {
++        in.throttle_smooth = throttle;
++    }
++
+     SDL_Joystick* j = in.pad;
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, stick_axis(steer));
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTY, stick_axis(-in.stick_v[0][1])); // SDL: down positive
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHTX, stick_axis(in.stick_v[1][0]));
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHTY, stick_axis(-in.stick_v[1][1]));
+-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(in.trigger_v[0]));
+-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(pointer_on_ ? 0.0f : in.trigger_v[1]));
++    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(brake));
++    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(throttle));
+     auto set = [&](SDL_GamepadButton b, bool down) { SDL_SetJoystickVirtualButton(j, button_index(b), down); };
+     set(SDL_GAMEPAD_BUTTON_SOUTH, in.btn_a && !a_click_);
+     set(SDL_GAMEPAD_BUTTON_EAST, in.btn_b);
+@@ -362,19 +410,32 @@ void Session::update_input(double dt, bool pointer_allowed) {
+     set(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, !wheel_mode && in.squeeze_v[0] > 0.55f);
+     set(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, !wheel_mode && in.squeeze_v[1] > 0.55f);
+ 
+-    // Rumble, renewed every frame while the game asks for it (SDL stops it with zeros). Both hands play the
+-    // stronger motor: a controller in each hand turns any split between the motors into a side.
+-    const float amp = live ? std::clamp(std::max(in.rumble[0], in.rumble[1]), 0.0f, 1.0f) : 0.0f;
+-    for (int h = 0; h < 2 && amp > 0.01f; ++h) {
++    // Haptics: per-hand VR haptics from gameplay (set_vr_haptics) when active this frame,
++    // otherwise fall back to SDL virtual gamepad rumble. Always stop cleanly when zero or unfocused.
++    const float fallback_amp = std::clamp(std::max(in.rumble[0], in.rumble[1]), 0.0f, 1.0f);
++    for (int hand = 0; hand < 2; ++hand) {
++        const float amp = live ? (in.vr_haptic_active ? in.vr_haptic_amp[hand] : fallback_amp) : 0.0f;
++        const float hz = (live && in.vr_haptic_active && in.vr_haptic_hz[hand] > 0.0f)
++                             ? in.vr_haptic_hz[hand]
++                             : XR_FREQUENCY_UNSPECIFIED;
+         auto hi = xr_init<XrHapticActionInfo>(XR_TYPE_HAPTIC_ACTION_INFO);
+         hi.action = in.haptic;
+-        hi.subactionPath = in.hand[h];
+-        auto v = xr_init<XrHapticVibration>(XR_TYPE_HAPTIC_VIBRATION);
+-        v.amplitude = amp;
+-        v.duration = XrDuration(60'000'000); // 60 ms, renewed next frame
+-        v.frequency = XR_FREQUENCY_UNSPECIFIED;
+-        x.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
++        hi.subactionPath = in.hand[hand];
++        if (amp > 0.01f) {
++            auto vib = xr_init<XrHapticVibration>(XR_TYPE_HAPTIC_VIBRATION);
++            vib.amplitude = amp;
++            vib.duration = XrDuration(60'000'000); // 60 ms, renewed next frame
++            vib.frequency = hz;
++            x.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&vib));
++            in.haptic_playing[hand] = true;
++        } else if (in.haptic_playing[hand]) {
++            x.xrStopHapticFeedback(x.session, &hi);
++            in.haptic_playing[hand] = false;
++        }
+     }
++    in.vr_haptic_active = false;
++    in.vr_haptic_amp[0] = in.vr_haptic_amp[1] = 0.0f;
++    in.vr_haptic_hz[0] = in.vr_haptic_hz[1] = 0.0f;
+ }
+ 
+ void Session::rumble(float low, float high, Uint32 ms) {
+@@ -382,6 +443,18 @@ void Session::rumble(float low, float high, Uint32 ms) {
+     if (in.pad) SDL_RumbleJoystick(in.pad, Uint16(std::clamp(low, 0.0f, 1.0f) * 65535), Uint16(std::clamp(high, 0.0f, 1.0f) * 65535), ms);
+ }
+ 
++void Session::set_vr_haptics(float left_amp, float left_hz, float right_amp, float right_hz) {
++    if (!impl_) return;
++    Input& in = impl_->input;
++    auto clamp_amp = [](float a) { return std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 0.0f; };
++    auto clamp_hz = [](float hz) { return (std::isfinite(hz) && hz > 0.0f) ? hz : 0.0f; };
++    in.vr_haptic_amp[0] = clamp_amp(left_amp);
++    in.vr_haptic_hz[0] = clamp_hz(left_hz);
++    in.vr_haptic_amp[1] = clamp_amp(right_amp);
++    in.vr_haptic_hz[1] = clamp_hz(right_hz);
++    in.vr_haptic_active = true;
++}
++
+ bool Session::pointer(float& u, float& v, bool& pressed) const {
+     u = pointer_u_, v = pointer_v_, pressed = pointer_pressed_;
+     return pointer_on_;
+diff --git a/src/xr/xr_internal.h b/src/xr/xr_internal.h
+index c6cac82..6498239 100644
+--- a/src/xr/xr_internal.h
++++ b/src/xr/xr_internal.h
+@@ -65,9 +65,18 @@ struct Input {
+     bool wheel_held = false;
+     float wheel_zero = 0;  // hands' angle when grabbed (radians)
+     float wheel_angle = 0; // current, relative to wheel_zero
++    // Smoothed thumbstick steering and analog trigger states.
++    float steer_smooth = 0.0f;
++    float brake_smooth = 0.0f;
++    float throttle_smooth = 0.0f;
+     // Rumble from the virtual gamepad (0..1 per side), re-sent every frame while on.
+     float rumble[2] = {};
+     Uint64 rumble_until = 0;
++    // Per-hand VR haptics from gameplay (set_vr_haptics); auto-cleared each frame after send.
++    float vr_haptic_amp[2] = {};
++    float vr_haptic_hz[2] = {};
++    bool vr_haptic_active = false;
++    bool haptic_playing[2] = {};
+     SDL_JoystickID pad_id = 0;
+     SDL_Joystick* pad = nullptr;
+ };
+@@ -92,6 +101,9 @@ struct Session::Impl {
+     float rate = 72;
+     // XR_VALVE_frame_controller_interaction (optional): Steam Frame controllers' own bindings
+     bool frame_controllers = false;
++    // XR_FB_composition_layer_settings (optional): compositor supersampling + sharpening on quad layer
++    bool layer_settings = false;
++    u32 max_swapchain_w = 0, max_swapchain_h = 0;
+ 
+     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+     bool running = false, exit = false, focus_lost = false;
+diff --git a/src/xr/xr_session.cpp b/src/xr/xr_session.cpp
+index 4e3e6e2..fc80e95 100644
+--- a/src/xr/xr_session.cpp
++++ b/src/xr/xr_session.cpp
+@@ -30,9 +30,30 @@ const char kFrameControllers[] = "XR_VALVE_frame_controller_interaction"; // (ne
+ const char* const kOptionalExtensions[] = {
+     XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,
+     XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME,
++#ifdef XR_FB_composition_layer_settings
++    XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME,
++#endif
+     kFrameControllers,
+ };
+ 
++int normalize_screen_resolution(int r) {
++    return r <= 720 ? 720 : r <= 1080 ? 1080 : 1440;
++}
++
++std::pair<int, int> canvas_size_for(int res, u32 max_w, u32 max_h) {
++    int h = normalize_screen_resolution(res);
++    int w = (h * 16) / 9;
++    if (max_w > 0 && max_h > 0) {
++        while (h > 720 && (u32(w) > max_w || u32(h) > max_h)) {
++            h = h > 1080 ? 1080 : 720;
++            w = (h * 16) / 9;
++        }
++        w = std::clamp(w & ~1, 256, int(max_w));
++        h = std::clamp(h & ~1, 256, int(max_h));
++    }
++    return {w, h};
++}
++
+ float clampf(float v, float lo, float hi) { return std::isfinite(v) ? std::clamp(v, lo, hi) : lo; }
+ 
+ std::optional<float> number(const IniDocument& cfg, const char* key) {
+@@ -83,8 +104,13 @@ Settings Settings::load(const IniDocument& cfg) {
+     if (auto v = number(cfg, "body_roll"); v && std::isfinite(*v)) s.body_roll = clampf(*v, 0, 100) / 100.0f;
+     s.show_car = flag(cfg, "car_body", s.show_car);
+     s.clear_windows = to_lower(cfg.get("vr", "car_windows").value_or("clear")) != "tinted";
++    s.default_cockpit = flag(cfg, "default_cockpit", s.default_cockpit);
+     s.wheel = to_lower(cfg.get("vr", "steering").value_or("stick")) == "wheel";
+     if (auto v = number(cfg, "wheel_degrees")) s.wheel_degrees = int(clampf(*v, 90, 900));
++    if (auto v = number(cfg, "steer_smooth_ms")) s.steer_smooth_ms = int(clampf(*v, 0, 1000));
++    if (auto v = number(cfg, "brake_smooth_ms")) s.brake_smooth_ms = int(clampf(*v, 0, 1000));
++    if (auto v = number(cfg, "throttle_smooth_ms")) s.throttle_smooth_ms = int(clampf(*v, 0, 1000));
++    s.always_open_top = flag(cfg, "always_open_top", s.always_open_top);
+     if (auto v = number(cfg, "screen_distance")) s.screen_distance = clampf(*v, 1.0f, 10.0f);
+     if (auto v = number(cfg, "screen_width")) s.screen_width = clampf(*v, 0.8f, 12.0f);
+     if (auto v = number(cfg, "hud_distance")) s.hud_distance = clampf(*v, 0.5f, 5.0f);
+@@ -97,6 +123,7 @@ Settings Settings::load(const IniDocument& cfg) {
+     if (auto v = number(cfg, "seat_offset")) s.seat_offset = clampf(*v, 0.1f, 0.6f);
+     if (auto v = number(cfg, "refresh")) s.refresh_hz = int(clampf(*v, 60, 144));
+     if (auto v = number(cfg, "resolution")) s.eye_scale = clampf(*v, 0.5f, 1.5f);
++    if (auto v = number(cfg, "screen_resolution")) s.screen_resolution = normalize_screen_resolution(int(std::lround(*v)));
+     return s;
+ }
+ 
+@@ -106,8 +133,13 @@ void Settings::save(IniDocument& cfg) const {
+     cfg.set("vr", "body_roll", std::to_string(int(std::lround(body_roll * 100))));
+     cfg.set("vr", "car_body", show_car ? "on" : "off");
+     cfg.set("vr", "car_windows", clear_windows ? "clear" : "tinted");
++    cfg.set("vr", "default_cockpit", default_cockpit ? "on" : "off");
+     cfg.set("vr", "steering", wheel ? "wheel" : "stick");
+     cfg.set("vr", "wheel_degrees", std::to_string(wheel_degrees));
++    cfg.set("vr", "steer_smooth_ms", std::to_string(steer_smooth_ms));
++    cfg.set("vr", "brake_smooth_ms", std::to_string(brake_smooth_ms));
++    cfg.set("vr", "throttle_smooth_ms", std::to_string(throttle_smooth_ms));
++    cfg.set("vr", "always_open_top", always_open_top ? "on" : "off");
+     cfg.set("vr", "screen_distance", fmt(screen_distance));
+     cfg.set("vr", "screen_width", fmt(screen_width));
+     cfg.set("vr", "hud_distance", fmt(hud_distance));
+@@ -120,6 +152,7 @@ void Settings::save(IniDocument& cfg) const {
+     cfg.set("vr", "seat_offset", fmt(seat_offset));
+     cfg.set("vr", "refresh", std::to_string(refresh_hz));
+     cfg.set("vr", "resolution", fmt(eye_scale));
++    cfg.set("vr", "screen_resolution", std::to_string(normalize_screen_resolution(screen_resolution)));
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -512,11 +545,20 @@ std::unique_ptr<Session> Session::create(SDL_GPUDevice* device, SDL_Renderer* re
+         s->runtime_name_ = std::string(ip.runtimeName) + v;
+         LOG_INFO("VR: runtime %s", s->runtime_name_.c_str());
+     }
+-    for (const std::string& e : req.extensions) x.frame_controllers = x.frame_controllers || e == kFrameControllers;
++    for (const std::string& e : req.extensions) {
++        x.frame_controllers = x.frame_controllers || e == kFrameControllers;
++#ifdef XR_FB_composition_layer_settings
++        x.layer_settings = x.layer_settings || e == XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME;
++#endif
++    }
++    if (x.layer_settings) LOG_INFO("VR: XR_FB_composition_layer_settings enabled");
+     auto sp = xr_init<XrSystemProperties>(XR_TYPE_SYSTEM_PROPERTIES);
+-    if (XR_SUCCEEDED(x.xrGetSystemProperties(x.instance, x.system, &sp)))
++    if (XR_SUCCEEDED(x.xrGetSystemProperties(x.instance, x.system, &sp))) {
++        x.max_swapchain_w = sp.graphicsProperties.maxSwapchainImageWidth;
++        x.max_swapchain_h = sp.graphicsProperties.maxSwapchainImageHeight;
+         LOG_INFO("VR: %s (vendor %u), %ux%u max swapchain", sp.systemName, sp.vendorId,
+                  sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight);
++    }
+ 
+     auto sci = xr_init<XrSessionCreateInfo>(XR_TYPE_SESSION_CREATE_INFO);
+     if (!x.check(SDL_CreateGPUXRSession(device, &sci, &x.session), "SDL_CreateGPUXRSession")) return nullptr;
+@@ -571,11 +613,14 @@ std::unique_ptr<Session> Session::create(SDL_GPUDevice* device, SDL_Renderer* re
+             return nullptr;
+         }
+         SDL_SetTextureBlendMode(e.canvas, SDL_BLENDMODE_NONE);
++        SDL_SetBooleanProperty(SDL_GetTextureProperties(e.canvas), "gt3r.view3d.direct", true);
+     }
+     LOG_INFO("VR: eyes %dx%d (recommended %ux%u x %.2f), swapchain format %d", s->eyes_[0].width,
+              s->eyes_[0].height, vcv[0].recommendedImageRectWidth, vcv[0].recommendedImageRectHeight,
+              double(settings.eye_scale), int(x.format));
+ 
++    auto [cw, ch] = canvas_size_for(settings.screen_resolution, x.max_swapchain_w, x.max_swapchain_h);
++    s->canvas_w_ = cw, s->canvas_h_ = ch;
+     if (!x.make_chain(x.quad, s->canvas_w_, s->canvas_h_)) return nullptr;
+     s->canvas_ = SDL_CreateTexture(renderer, x.canvas_format, SDL_TEXTUREACCESS_TARGET, s->canvas_w_, s->canvas_h_);
+     if (!s->canvas_) {
+@@ -583,6 +628,7 @@ std::unique_ptr<Session> Session::create(SDL_GPUDevice* device, SDL_Renderer* re
+         return nullptr;
+     }
+     SDL_SetTextureBlendMode(s->canvas_, SDL_BLENDMODE_NONE);
++    LOG_INFO("VR: 2D canvas %dx%d", s->canvas_w_, s->canvas_h_);
+ 
+     if (x.xrEnumerateDisplayRefreshRatesFB) {
+         u32 n = 0;
+@@ -618,7 +664,11 @@ Session::~Session() {
+ 
+ void Session::set_settings(const Settings& s) {
+     const bool rate_changed = s.refresh_hz != settings_.refresh_hz;
++    const int old_res = normalize_screen_resolution(settings_.screen_resolution);
++    const int new_res = normalize_screen_resolution(s.screen_resolution);
+     settings_ = s;
++    settings_.screen_resolution = new_res;
++    if (new_res != old_res) canvas_resize_pending_ = true;
+     if (rate_changed && impl_->running) impl_->apply_refresh_rate(s.refresh_hz);
+ }
+ 
+@@ -704,6 +754,30 @@ bool Session::begin_frame() {
+     Impl& x = *impl_;
+     stereo_ = false;
+     if (!x.running) return false;
++    if (canvas_resize_pending_) {
++        canvas_resize_pending_ = false;
++        auto [nw, nh] = canvas_size_for(settings_.screen_resolution, x.max_swapchain_w, x.max_swapchain_h);
++        if (nw != canvas_w_ || nh != canvas_h_) {
++            SDL_WaitForGPUIdle(x.device);
++            SDL_Texture* new_canvas = SDL_CreateTexture(x.renderer, x.canvas_format, SDL_TEXTUREACCESS_TARGET, nw, nh);
++            Chain new_quad;
++            if (new_canvas && x.make_chain(new_quad, nw, nh)) {
++                SDL_SetTextureBlendMode(new_canvas, SDL_BLENDMODE_NONE);
++                if (SDL_GetRenderTarget(x.renderer) == canvas_) SDL_SetRenderTarget(x.renderer, nullptr);
++                if (canvas_) SDL_DestroyTexture(canvas_);
++                x.release_chain(x.quad);
++                canvas_ = new_canvas;
++                x.quad = new_quad;
++                canvas_w_ = nw;
++                canvas_h_ = nh;
++                LOG_INFO("VR: 2D canvas resized to %dx%d", canvas_w_, canvas_h_);
++            } else {
++                if (new_canvas) SDL_DestroyTexture(new_canvas);
++                x.release_chain(new_quad);
++                LOG_WARN("VR: 2D canvas resize to %dx%d failed, keeping %dx%d", nw, nh, canvas_w_, canvas_h_);
++            }
++        }
++    }
+     static const bool timing = [] { // (read late: Android's args.txt --env sets it after startup)
+         const char* t = SDL_getenv("GT3R_VR_TIMING");
+         return t && *t == '1';
+@@ -793,6 +867,17 @@ void Session::end_frame() {
+         xr_init<XrCompositionLayerProjectionView>(XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW)};
+     auto proj = xr_init<XrCompositionLayerProjection>(XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+     auto quad = xr_init<XrCompositionLayerQuad>(XR_TYPE_COMPOSITION_LAYER_QUAD);
++#ifdef XR_FB_composition_layer_settings
++    auto quad_settings = xr_init<XrCompositionLayerSettingsFB>(XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB);
++    auto proj_settings = xr_init<XrCompositionLayerSettingsFB>(XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB);
++    if (x.layer_settings) {
++        quad_settings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB |
++                                   XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
++        quad.next = &quad_settings;
++        proj_settings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
++        proj.next = &proj_settings;
++    }
++#endif
+     const XrCompositionLayerBaseHeader* layers[2] = {};
+     u32 layer_count = 0;
+ 
+diff --git a/src/xr/xr_session.h b/src/xr/xr_session.h
+index b9fd7f2..8a69567 100644
+--- a/src/xr/xr_session.h
++++ b/src/xr/xr_session.h
+@@ -72,8 +72,13 @@ struct Settings {
+     float body_roll = 1;         // body_roll = 0..100: the share of the car's roll the in-car views roll with (0 level)
+     bool show_car = false;       // car_body = on: the own car's body around the in-car view
+     bool clear_windows = true;   // car_windows = clear: that body (and an in-car custom camera's) without its tinted glass
++    bool default_cockpit = true; // default_cockpit = on: procedural 3D cockpit + steering wheel for closed cars in VR
+     bool wheel = false;          // steering = wheel: both grips held, turn the controllers like a wheel
+     int wheel_degrees = 180;     // wheel_degrees: rotation from full left to full right
++    int steer_smooth_ms = 350;   // steer_smooth_ms: thumbstick steering ramp (ms, 0 = off)
++    int brake_smooth_ms = 180;   // brake_smooth_ms: left trigger braking ramp (ms, 0 = off)
++    int throttle_smooth_ms = 120;// throttle_smooth_ms: right trigger throttle ramp (ms, 0 = off)
++    bool always_open_top = true; // always_open_top = on: keep convertibles open-top in VR races
+     float screen_distance = 2.4f, screen_width = 2.6f; // menus' virtual screen (metres)
+     float hud_distance = 1.3f, hud_width = 1.5f;       // the race HUD panel in front of the car
+     float hud_drop = 0.12f;                            // HUD panel centre below eye level
+@@ -87,8 +92,9 @@ struct Settings {
+         const int side = seat_side == SeatSide::Left ? -1 : seat_side == SeatSide::Right ? 1 : seat_side == SeatSide::Car ? car_side : 0;
+         return {float(side) * seat_offset, seat_height, -seat_forward};
+     }
+-    int refresh_hz = 90;      // refresh = 72 | 80 | 90 | 120 (what the headset offers)
+-    float eye_scale = 1.0f;   // resolution = 0.7 .. 1.3 of the headset's recommended size
++    int refresh_hz = 90;         // refresh = 72 | 80 | 90 | 120 (what the headset offers)
++    float eye_scale = 1.0f;      // resolution = 0.7 .. 1.3 of the headset's recommended size
++    int screen_resolution = 1440;// screen_resolution = 720 | 1080 | 1440 (2D canvas height, 16:9)
+     static Settings load(const IniDocument& cfg);
+     void save(IniDocument& cfg) const;
+ };
+@@ -173,6 +179,7 @@ public:
+     // screen: while it does, its trigger clicks there instead of acting as the pad's trigger.
+     void update_input(double dt, bool pointer_allowed);
+     void rumble(float low, float high, Uint32 ms);
++    void set_vr_haptics(float left_amp, float left_hz, float right_amp, float right_hz);
+     // Where the pointer hits the screen this frame, (u, v) in 0..1 from the top left.
+     bool pointer(float& u, float& v, bool& pressed) const;
+     // The pointer is over something the page takes clicks on (App::xr_pointer, each frame): A
+@@ -187,7 +194,8 @@ private:
+     Settings settings_;
+     std::string runtime_name_;
+     SDL_Texture* canvas_ = nullptr;
+-    int canvas_w_ = 1280, canvas_h_ = 720;
++    int canvas_w_ = 2560, canvas_h_ = 1440;
++    bool canvas_resize_pending_ = false;
+     Eye eyes_[2];
+     bool eyes_valid_ = false;
+     bool stereo_ = false;

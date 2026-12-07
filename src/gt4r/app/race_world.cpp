@@ -5,6 +5,7 @@
 #include "gt4r/net/net_field.h"
 
 #include "gt4r/race/aspec_points.h"
+#include "gt4r/race/default_cockpit.h"
 #include "gt4r/race/race_flow.h"
 
 #include "gt4r/sim/showroom.h"
@@ -194,6 +195,7 @@ struct RaceWorld::Impl {
     };
     std::array<ViewState, 2> views;
     std::array<std::unique_ptr<render::View3D>, 2> eye_views; // a VR headset's (render_eyes)
+    std::array<std::unique_ptr<race::DefaultCockpit>, 4> default_cockpits; // lazy VR cockpit templates by CockpitCategory
     std::vector<audio::SoundListener> more_cameras; // a split screen's second view's, while it is heard
     std::unique_ptr<render::View3D> icon_view; // the results' car icons
     std::vector<render::DrawItem> mirror_items;
@@ -399,6 +401,7 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
             } catch (const std::exception&) {
             }
         m.pit_sizes.push_back(sizes);
+        open_top_.push_back(open);
         entries.push_back({entry, key});
     }
     jobs.close();
@@ -1799,13 +1802,13 @@ void RaceWorld::render(Ui& ui, const SDL_FRect& rect, std::span<const race::CarS
 }
 
 void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const race::ViewPose& head, const render::Mat4& reflection_view,
-                            std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver) {
+                            std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver, const VrCockpit* vr_cockpit) {
     Impl& m = *impl_;
     Impl::ViewState& v = m.views[0];
     if (!v.view) v.view = std::make_unique<render::View3D>(*app_.gpu());
     if (eyes.empty() || eyes[0].h <= 0) return;
     const float aspect = float(eyes[0].w) / float(eyes[0].h);
-    Scene scene = collect(cars, head, focus, hidden, -1, aspect, float(Ui::kHeight), hidden_driver);
+    Scene scene = collect(cars, head, focus, hidden, -1, aspect, float(Ui::kHeight), hidden_driver, vr_cockpit);
     scene.options.reflection_view = reflection_view;
     // The sky round each eye, not round the head between them: a dome tens of metres across centred between the eyes stands at
     // that distance in stereo, nearer than the scenery drawn over it; round the eye it has no parallax, as far as it should be.
@@ -1835,7 +1838,7 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
 }
 
 RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines,
-                                    int hidden_driver) {
+                                    int hidden_driver, const VrCockpit* vr_cockpit) {
     Impl& m = *impl_;
     Scene s;
     const bool split = half >= 0, first_view = half <= 0;
@@ -1915,19 +1918,43 @@ RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const 
     if (split) lod_view.k *= lines / float(Ui::kHeight); // (its lines of the picture)
     if (lens_ && lens_->full_detail) lod_view.k *= 1.0e4f; // (the free photo mode: every car at its nearest level)
     for (size_t i = 0; i < n; ++i) {
-        if (int(i) == hidden) continue;
+        const bool draw_body = int(i) != hidden;
+        const bool draw_default = vr_cockpit && vr_cockpit->draw_default && int(i) == int(focus);
+        if (!draw_body && !draw_default) continue;
         const size_t first = m.items.size();
-        const bool draw_driver = int(i) != hidden_driver;
-        if (draw_driver) m.add_drivers(m.items, i, cars[i], pose.eye, &lod_view);
-        car_visuals_[i]->add_items(m.items, cars[i], pose.eye, dt, &lod_view, !(m.pit_live && m.pit_scene && int(i) == m.pit_shown && m.pit_scene->wheels_off(i)), m.motion(i), draw_driver);
-        set_lamp(m.items, first, m.brake_ramp(i, cars[i]));
-        if (const float a = car_alpha(i); a < 1)
-            for (size_t k = first; k < m.items.size(); ++k) m.items[k].alpha = a;
-        if (m.pit_live && int(i) == m.pit_shown) m.add_pit_crew(m.items, i, *car_visuals_[i]);
-        if (m.pit_live && i == 0 && m.license_scene) m.license_scene->add_items(m.items);
+        if (draw_body) {
+            const bool draw_driver = int(i) != hidden_driver;
+            if (draw_driver) m.add_drivers(m.items, i, cars[i], pose.eye, &lod_view);
+            car_visuals_[i]->add_items(m.items, cars[i], pose.eye, dt, &lod_view, !(m.pit_live && m.pit_scene && int(i) == m.pit_shown && m.pit_scene->wheels_off(i)), m.motion(i), draw_driver);
+            if (vr_cockpit && vr_cockpit->inside_own_car && int(i) == int(focus)) {
+                const bool has_interior = car_visuals_[i]->mod_cockpit().has_interior || is_open_top(i);
+                for (size_t k = first; k < m.items.size(); ++k) {
+                    if (!has_interior) m.items[k].single_sided = true;
+                    m.items[k].hide_glass = vr_cockpit->clear_windows;
+                }
+            }
+            set_lamp(m.items, first, m.brake_ramp(i, cars[i]));
+            if (const float a = car_alpha(i); a < 1)
+                for (size_t k = first; k < m.items.size(); ++k) m.items[k].alpha = a;
+            if (m.pit_live && int(i) == m.pit_shown) m.add_pit_crew(m.items, i, *car_visuals_[i]);
+            if (m.pit_live && i == 0 && m.license_scene) m.license_scene->add_items(m.items);
+        }
+        if (draw_default) {
+            const auto& seats = car_visuals_[i]->cockpits();
+            std::optional<float> dx;
+            if (!seats.empty()) dx = seats[0].seat.x.host();
+            const race::CockpitCategory cat = race::classify_cockpit(app_.db(), car_label(i), car_name(i), dx);
+            std::unique_ptr<race::DefaultCockpit>& slot = m.default_cockpits[size_t(cat)];
+            if (!slot) slot = std::make_unique<race::DefaultCockpit>(*app_.gpu(), cat, app_.vfs());
+            if (slot && slot->valid()) {
+                const float steer = race::cockpit_steer_rad(cars[i], cat);
+                slot->add_items(m.items, vr_cockpit->seat_world, steer);
+            }
+        }
         light_items(m.items, first, m.lights[i]);
         // The flames at its exhaust ends, in the body's frame.
-        if (const race::ExhaustFlames* f = flames_of(i); f) m.flame_look->add_flame_items(m.items, car_visuals_[i]->body_matrix(cars[i]), car_visuals_[i]->exhaust_ends(), *f);
+        if (draw_body)
+            if (const race::ExhaustFlames* f = flames_of(i); f) m.flame_look->add_flame_items(m.items, car_visuals_[i]->body_matrix(cars[i]), car_visuals_[i]->exhaust_ends(), *f);
     }
     if (ghost_state_ && !cars_hidden_ && !car_visuals_.empty()) { // (the ghost: the player's car's model again)
         const size_t first = m.items.size();

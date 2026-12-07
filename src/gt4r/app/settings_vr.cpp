@@ -66,6 +66,12 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice(tr(pt, "Interior do carro", "In-car body"),
                   {tr(pt, "Oculto", "Hidden"), tr(pt, "Carroceria ao redor", "Car body around you")}, s.show_car,
                   [set](size_t i) { set([&](Settings& n) { n.show_car = i == 1; }); });
+        vr.choice(tr(pt, "Vidros na câmera interna", "In-car windows"),
+                  {tr(pt, "Transparentes", "Clear"), tr(pt, "Escuros", "Tinted")}, s.clear_windows ? 0 : 1,
+                  [set](size_t i) { set([&](Settings& n) { n.clear_windows = i == 0; }); });
+        vr.choice(tr(pt, "Cockpit 3D padrão", "Default 3D cockpit"),
+                  {tr(pt, "Desligado", "Off"), tr(pt, "Ligado", "On")}, s.default_cockpit ? 1 : 0,
+                  [set](size_t i) { set([&](Settings& n) { n.default_cockpit = i == 1; }); });
         vr.choice(tr(pt, "Conversíveis", "Open-top convertibles"),
                   {tr(pt, "Regra original", "Original rule"), tr(pt, "Sempre aberto", "Always open")}, s.always_open_top,
                   [set](size_t i) { set([&](Settings& n) { n.always_open_top = i == 1; }); });

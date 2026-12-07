@@ -2751,11 +2751,32 @@ public:
         fx.replay = replaying_ || watched_ || demonstrating() || menu_scene_;
         world_->set_effects(fx, effect_settings_);
         vr::RaceEyes eyes;
-        const race::CarVisual::ModCockpit& cockpit = world_->visual(focus()).mod_cockpit();
-        if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[std::min(focus(), cars.size() - 1)], look_back || setup_.look_back, driver_x(), eyes,
+        const size_t f = std::min(focus(), cars.size() - 1);
+        const race::CarVisual::ModCockpit& cockpit = world_->visual(f).mod_cockpit();
+        if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[f], look_back || setup_.look_back, driver_x(), eyes,
                                                      cockpit.any() ? &cockpit : nullptr)) {
-            world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, focus(), pose.body_hidden && !eyes.own_car ? int(focus()) : -1,
-                                eyes.hide_driver ? int(focus()) : -1);
+            RaceWorld::VrCockpit vr_cockpit;
+#if GT3R_XR
+            if (const gt3r::xr::Session* x = app_->xr()) {
+                const gt3r::xr::Settings& st = x->settings();
+                vr_cockpit.inside_own_car = eyes.own_car;
+                vr_cockpit.clear_windows = st.clear_windows;
+                vr_cockpit.draw_default = (*stereo_seat() == race::VrSeat::InCar) && st.default_cockpit && !world_->is_open_top(f) && !cockpit.has_interior;
+                if (vr_cockpit.draw_default) {
+                    race::VrSeatOptions place;
+                    place.level_horizon = st.level_horizon;
+                    if (cockpit.seat) {
+                        place.seat = gt3r::render::Vec3{(*cockpit.seat)[0], (*cockpit.seat)[1] + st.seat_height, (*cockpit.seat)[2] - st.seat_forward};
+                    } else {
+                        place.seat = st.seat(0);
+                        if (st.seat_side == gt3r::xr::SeatSide::Car && driver_x()) place.seat.x = *driver_x();
+                    }
+                    vr_cockpit.seat_world = race::vr_seat_place(pose, *stereo_seat(), cars[f], false, place);
+                }
+            }
+#endif
+            world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, f, pose.body_hidden && !eyes.own_car ? int(f) : -1,
+                                eyes.hide_driver ? int(f) : -1, &vr_cockpit);
             vr::race_panel(*app_, ui); // (the display and the mirror below go on the panel in front)
         } else {
             world_->render(ui, rect, cars, pose, focus(), pose.body_hidden ? int(focus()) : -1);
@@ -4194,12 +4215,25 @@ public:
                     if (m.pressed(PadButton::Triangle)) result_->key(0x1B);
                 }
                 if (m.pressed(PadButton::Cross) && !online_) result_->key(0x20);
+                if (!online_) {
+                    const bool hit_btn = RaceHud::point_movie(app, *result_);
+                    if (!hit_btn && !license_page()) {
+                        for (const gt3r::PointerInput::Action& a : app.pointer())
+                            if (a.kind == gt3r::PointerInput::Action::Kind::Click) {
+                                result_->key(0x20);
+                                break;
+                            }
+                    }
+                }
                 result_->advance(float(dt));
                 // (an online race's page stays until the players leave it: the movie's own end starts it again)
                 if (online_ && result_exit_) result_exit_ = false, result_->restart(), race_->board().touch();
                 leave = result_exit_;
             } else {
-                leave = m.pressed(PadButton::Cross) && !online_;
+                bool clicked = false;
+                for (const gt3r::PointerInput::Action& a : app.pointer())
+                    if (a.kind == gt3r::PointerInput::Action::Kind::Click) clicked = true;
+                leave = (m.pressed(PadButton::Cross) || clicked) && !online_;
             }
             if (online_ && leave_online_asked(m)) {
                 result_.reset();

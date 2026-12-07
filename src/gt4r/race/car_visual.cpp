@@ -342,6 +342,84 @@ scene::Model own_body(const ModCarBody& b, const CarSpec& spec, const std::strin
     return m;
 }
 
+// Flags a GT4 MDLS car body's tinted windows as scene::kGlass (for VR [vr] car_windows = clear).
+// gt3r::mark_car_glass looks for mesh.name == "body" (GT3's convention), while GT4's gtm1::build
+// names body meshes "node0" per LOD. Save/restore mesh names so every LOD is processed cleanly,
+// and fall back to untextured dark grey alpha-blended glass only if no textured glass was found.
+void mark_gt4_car_glass(scene::Model& m) {
+    std::vector<std::string> names;
+    names.reserve(m.meshes.size());
+    for (scene::Mesh& mesh : m.meshes) {
+        names.push_back(mesh.name);
+        mesh.name = "body";
+    }
+    gt3r::mark_car_glass(m);
+    constexpr u32 kSkip = scene::kAdditive | scene::kEnvironmentMap | scene::kMultiplyDest | scene::kAlphaOnly | scene::kDepthOnly;
+    constexpr u32 kOver = scene::kEnvironmentMap | scene::kAlphaOnly | scene::kDepthOnly;
+    for (scene::Mesh& mesh : m.meshes) {
+        bool has_glass = false;
+        for (const scene::Primitive& p : mesh.primitives)
+            if (p.flags & scene::kGlass) {
+                has_glass = true;
+                break;
+            }
+        if (has_glass || mesh.vertices.empty()) continue;
+        float lo = INFINITY, hi = -INFINITY;
+        for (const scene::Vertex& v : mesh.vertices) lo = std::min(lo, v.pos[1]), hi = std::max(hi, v.pos[1]);
+        const float low = lo + 0.45f * (hi - lo);
+        std::vector<std::array<float, 3>> corners;
+        for (scene::Primitive& p : mesh.primitives) {
+            if (!(p.flags & scene::kAlphaBlend) || (p.flags & kSkip) || p.texture >= 0 || !p.index_count) continue;
+            if (size_t(p.first_index) + p.index_count > mesh.indices.size()) continue;
+            float bottom = INFINITY;
+            double r = 0, g = 0, b = 0;
+            size_t n = 0;
+            for (u32 i = p.first_index; i < p.first_index + p.index_count; ++i) {
+                const u32 idx = mesh.indices[i];
+                if (idx >= mesh.vertices.size()) {
+                    n = 0;
+                    break;
+                }
+                const scene::Vertex& v = mesh.vertices[idx];
+                bottom = std::min(bottom, v.pos[1]);
+                r += v.color & 255u, g += (v.color >> 8) & 255u, b += (v.color >> 16) & 255u;
+                ++n;
+            }
+            if (!n || !(bottom > low)) continue;
+            r /= double(n), g /= double(n), b /= double(n);
+            const double brightest = std::max({r, g, b});
+            const double chroma = brightest - std::min({r, g, b});
+            if (brightest > 100.0 || chroma > 40.0) continue;
+            p.flags |= scene::kGlass;
+            for (u32 i = p.first_index; i < p.first_index + p.index_count; ++i) {
+                const float* pos = mesh.vertices[mesh.indices[i]].pos;
+                corners.push_back({pos[0], pos[1], pos[2]});
+            }
+        }
+        if (corners.empty()) continue;
+        std::sort(corners.begin(), corners.end());
+        for (scene::Primitive& p : mesh.primitives) {
+            if (!(p.flags & kOver) || (p.flags & scene::kGlass) || !p.index_count) continue;
+            if (size_t(p.first_index) + p.index_count > mesh.indices.size()) continue;
+            bool all = true;
+            for (u32 i = p.first_index; i < p.first_index + p.index_count; ++i) {
+                const u32 idx = mesh.indices[i];
+                if (idx >= mesh.vertices.size()) {
+                    all = false;
+                    break;
+                }
+                const float* pos = mesh.vertices[idx].pos;
+                if (!std::binary_search(corners.begin(), corners.end(), std::array<float, 3>{pos[0], pos[1], pos[2]})) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) p.flags |= scene::kGlass;
+        }
+    }
+    for (size_t i = 0; i < m.meshes.size() && i < names.size(); ++i) m.meshes[i].name = std::move(names[i]);
+}
+
 } // namespace
 
 // A menus' rim's image lit from one side past this (its brightness's first harmonic round the axle over its mean,
@@ -527,6 +605,7 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
         // With turned parts: the body without them, and each part alone.
         const int turned = moving_ && !moving_->parts.empty() ? -1 : -2;
         scene::Model m = own ? *own : body_levels(brake, -1, turned);
+        if (!own) mark_gt4_car_glass(m);
         if (!own && mod && mod->fit) gt3r::fit_body(m, *mod->fit);
         if (moving_ && !moving_->weights.empty()) {
             std::vector<scene::Model> ends;
