@@ -1118,7 +1118,7 @@ int CarVisual::level(const CarState& s, const render::Vec3& eye, const LodView* 
 }
 
 void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& s, const render::Vec3& eye, float step, const LodView* view, bool wheels,
-                          const Motion* motion) const {
+                          const Motion* motion, bool draw_driver) const {
     const Mat4 body = body_matrix(s);
     const int lod = level(s, eye, view);
     std::optional<Mat4> to_body; // (for rim_hidden, made when a rim asks)
@@ -1128,7 +1128,7 @@ void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& 
         items.push_back(it);
     }
     // The driver (in the car's frame), before the body and its glass.
-    if (!still_.empty() && driver_shows(s, eye, view))
+    if (draw_driver && !still_.empty() && driver_shows(s, eye, view))
         for (const std::unique_ptr<DriverFigure>& d : still_) d->add_items(items, body);
     if (const render::GpuModel* m = body_[s.brake_lamps ? 1 : 0].get()) {
         render::DrawItem it{m, body, lod};

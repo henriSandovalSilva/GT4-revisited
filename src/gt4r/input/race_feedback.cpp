@@ -50,6 +50,7 @@ CarFeel car_feel(const sim::Session& s, size_t car) {
     const sim::Extra& g = s.gt4_record(car);
     const bool gt4 = s.gt4_rules();
     f.pad_output = c.control != 1 && c.control != 2 && c.driver_kind == 0;
+    f.gear = int(c.gear);
     f.speed = std::fabs(c.speed.host());
     f.throttle = c.throttle_pedal.host(), f.brake = c.brake_pedal.host();
     f.rumble = gt4 || s.prologue_rules() ? g.feel.pad[1] : u8(std::clamp(int(c.rumble), 0, 255));
@@ -128,6 +129,17 @@ void RaceFeedback::step(const CarFeel& feel, float dt) {
     gt3r::sim::ControlInputs in;
     in.throttle = feel.throttle, in.brake = feel.brake;
     model_.update(s, &t, e, in, dt);
+    if (feel.pad_output && feel.gear >= 0) {
+        if (prev_gear_ >= 0 && feel.gear != prev_gear_) shift_timer_ = 0.035f;
+        prev_gear_ = feel.gear;
+    } else {
+        prev_gear_ = -1;
+    }
+    const float hit = std::max(std::min(1.0f, feel.impulse / 5000.0f), std::min(1.0f, feel.impact / 8.0f));
+    if (hit > 0.05f) {
+        impact_amp_ = std::max(impact_amp_, hit);
+        impact_timer_ = std::max(impact_timer_, 0.060f);
+    }
     jolt_ = std::max(jolt_, std::min(1.0f, feel.impulse / 5000.0f));
     age_ = 0;
 }
@@ -161,11 +173,45 @@ void RaceFeedback::frame(gt3r::InputManager& input, int player, const FeedbackOp
     input.set_rumble(player, options.vibration ? rumble(input.gt3_rumble(player), input.dualsense(player)) : gt3r::PadRumble{});
     if (options.vibration || options.wheel) input.set_force_feedback(player, force(options));
     else input.stop_force_feedback(player);
+    vr_haptics_ = {};
+    if (options.vibration) {
+        auto pick = [](float& amp, float& hz, float cand_amp, float cand_hz) {
+            if (cand_amp > amp) amp = cand_amp, hz = cand_hz;
+        };
+        const float speed_k = std::clamp(feel_.speed / 12.0f, 0.0f, 1.0f);
+        const bool left_kerb = (feel_.wheels[0].grounded && feel_.wheels[0].kerb) || (feel_.wheels[2].grounded && feel_.wheels[2].kerb);
+        const bool right_kerb = (feel_.wheels[1].grounded && feel_.wheels[1].kerb) || (feel_.wheels[3].grounded && feel_.wheels[3].kerb);
+        if (left_kerb) pick(vr_haptics_.left_amp, vr_haptics_.left_hz, 0.45f * speed_k, 65.0f);
+        if (right_kerb) pick(vr_haptics_.right_amp, vr_haptics_.right_hz, 0.45f * speed_k, 65.0f);
+        if (feel_.abs_level > 0.1f) {
+            const float pulse = 0.65f + 0.35f * std::sin(abs_phase_);
+            pick(vr_haptics_.left_amp, vr_haptics_.left_hz, std::clamp(feel_.abs_level * 0.75f, 0.0f, 0.85f) * pulse, 180.0f);
+        }
+        if (feel_.traction > 0.05f)
+            pick(vr_haptics_.right_amp, vr_haptics_.right_hz, std::clamp(feel_.traction * 1.3f, 0.0f, 0.85f), 150.0f);
+        if (shift_timer_ > 0.0f) {
+            pick(vr_haptics_.left_amp, vr_haptics_.left_hz, 0.45f, 85.0f);
+            pick(vr_haptics_.right_amp, vr_haptics_.right_hz, 0.45f, 85.0f);
+        }
+        if (impact_timer_ > 0.0f && impact_amp_ > 0.0f) {
+            const float imp = std::clamp(impact_amp_, 0.0f, 1.0f);
+            pick(vr_haptics_.left_amp, vr_haptics_.left_hz, imp, 50.0f);
+            pick(vr_haptics_.right_amp, vr_haptics_.right_hz, imp, 50.0f);
+        }
+    }
+    const float fdt = float(std::clamp(dt, 0.0, 0.1));
+    shift_timer_ = std::max(0.0f, shift_timer_ - fdt);
+    impact_timer_ = std::max(0.0f, impact_timer_ - fdt);
+    if (impact_timer_ <= 0.0f) impact_amp_ = 0.0f;
+    abs_phase_ = std::fmod(abs_phase_ + fdt * 2.0f * 3.14159265f * 14.0f, 2.0f * 3.14159265f);
     jolt_ = 0;
 }
 
 void RaceFeedback::stop(gt3r::InputManager& input, int player) {
     age_ = 1e9, jolt_ = 0;
+    vr_haptics_ = {};
+    prev_gear_ = -1;
+    shift_timer_ = 0, impact_amp_ = 0, impact_timer_ = 0, abs_phase_ = 0;
     model_.reset();
     if (!sent_) return;
     sent_ = false;

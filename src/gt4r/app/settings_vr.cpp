@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice("Races", {"On the screen", "In 3D"}, s.stereo, [set](size_t i) { set([&](Settings& n) { n.stereo = i == 1; }); });
         vr.choice("In-car view", {"Turns with the car", "Level horizon"}, s.level_horizon, [set](size_t i) { set([&](Settings& n) { n.level_horizon = i == 1; }); });
         vr.choice("Your car in the in-car view", {"Not drawn", "Its body round you"}, s.show_car, [set](size_t i) { set([&](Settings& n) { n.show_car = i == 1; }); });
+        vr.choice("Open-top convertibles", {"Original rule", "Always open"}, s.always_open_top, [set](size_t i) { set([&](Settings& n) { n.always_open_top = i == 1; }); });
         vr.choice("Steering", {"Thumbstick", "Both grips: a wheel"}, s.wheel, [set](size_t i) { set([&](Settings& n) { n.wheel = i == 1; }); });
         static constexpr int kDegrees[] = {180, 270, 360, 540, 900};
         size_t di = 0;
@@ -62,6 +64,25 @@ void vr_display_rows(App& app, PageRows& rows) {
         vr.choice("Wheel rotation, lock to lock", {"180 degrees", "270 degrees", "360 degrees", "540 degrees", "900 degrees"}, di,
                   [set](size_t i) { set([&](Settings& n) { n.wheel_degrees = kDegrees[i]; }); })
             .enabled = s.wheel;
+        static constexpr int kSteerSmooth[] = {0, 200, 350, 500, 700};
+        size_t ssi = 0;
+        for (size_t i = 0; i < 5; ++i)
+            if (std::abs(kSteerSmooth[i] - s.steer_smooth_ms) < std::abs(kSteerSmooth[ssi] - s.steer_smooth_ms)) ssi = i;
+        vr.choice("Smooth steering (thumbstick)", {"Off", "Fast (0.20s)", "Medium (0.35s)", "Smooth (0.50s)", "Heavy (0.70s)"}, ssi,
+                  [set](size_t i) { set([&](Settings& n) { n.steer_smooth_ms = kSteerSmooth[i]; }); })
+            .enabled = !s.wheel;
+        static constexpr int kBrakeSmooth[] = {0, 120, 180, 280};
+        size_t bsi = 0;
+        for (size_t i = 0; i < 4; ++i)
+            if (std::abs(kBrakeSmooth[i] - s.brake_smooth_ms) < std::abs(kBrakeSmooth[bsi] - s.brake_smooth_ms)) bsi = i;
+        vr.choice("Smooth braking (trigger)", {"Off", "Light (0.12s)", "Medium (0.18s)", "Heavy (0.28s)"}, bsi,
+                  [set](size_t i) { set([&](Settings& n) { n.brake_smooth_ms = kBrakeSmooth[i]; }); });
+        static constexpr int kThrottleSmooth[] = {0, 80, 120, 200};
+        size_t tsi = 0;
+        for (size_t i = 0; i < 4; ++i)
+            if (std::abs(kThrottleSmooth[i] - s.throttle_smooth_ms) < std::abs(kThrottleSmooth[tsi] - s.throttle_smooth_ms)) tsi = i;
+        vr.choice("Smooth throttle (trigger)", {"Off", "Light (0.08s)", "Medium (0.12s)", "Heavy (0.20s)"}, tsi,
+                  [set](size_t i) { set([&](Settings& n) { n.throttle_smooth_ms = kThrottleSmooth[i]; }); });
         vr.slider("Screen size", s.screen_width, 1.2f, 6.0f, 0.2f, [](float v) { return metres(v); }, [set](float v) { set([&](Settings& n) { n.screen_width = v; }); });
         vr.slider("Screen distance", s.screen_distance, 1.0f, 6.0f, 0.2f, [](float v) { return metres(v); }, [set](float v) { set([&](Settings& n) { n.screen_distance = v; }); });
         vr.slider("Race display size", s.hud_width, 0.6f, 3.0f, 0.1f, [](float v) { return metres(v); }, [set](float v) { set([&](Settings& n) { n.hud_width = v; }); });

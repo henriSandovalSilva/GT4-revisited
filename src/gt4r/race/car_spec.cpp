@@ -146,8 +146,9 @@ int open_top_kind(db::SpecDb& db, const std::string& car) {
     return r.size() > 0x14 ? r[0x14] : 0;
 }
 
-bool open_body(int kind, size_t cars, bool dirt_course, bool split_screen) {
+bool open_body(int kind, size_t cars, bool dirt_course, bool split_screen, bool always_open_top) {
     if (kind >= 2) return true;
+    if (kind == 1 && always_open_top && !split_screen) return true;
     return kind == 1 && cars < 3 && !dirt_course && !split_screen;
 }
 

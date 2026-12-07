@@ -2752,7 +2752,8 @@ public:
         world_->set_effects(fx, effect_settings_);
         vr::RaceEyes eyes;
         if (stereo && stereo_seat() && vr::race_eyes(*app_, pose, *stereo_seat(), cars[std::min(focus(), cars.size() - 1)], look_back || setup_.look_back, driver_x(), eyes)) {
-            world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, focus(), pose.body_hidden && !eyes.own_car ? int(focus()) : -1);
+            world_->render_eyes(ui, cars, eyes.head, eyes.reflection_view, eyes.eyes, focus(), pose.body_hidden && !eyes.own_car ? int(focus()) : -1,
+                                eyes.own_car ? int(focus()) : -1);
             vr::race_panel(*app_, ui); // (the display and the mirror below go on the panel in front)
         } else {
             world_->render(ui, rect, cars, pose, focus(), pose.body_hidden ? int(focus()) : -1);
@@ -4045,7 +4046,7 @@ public:
         }
     }
     ~RaceScreen() override {
-        feedback_.stop(app_.input(), 0);
+        stop_feedback(app_);
         report();
     }
 
@@ -4094,7 +4095,7 @@ public:
         }
         if (race_) race_->set_lap_named(settings_.display.config), race_->age_notice(dt);
         if (race_) race_->set_effect_settings(race::ReplayEffectSettings::load(app.config())), race_->set_replay_style(settings_.replay_mode == "DIVE" ? race::ReplayStyle::Dive : settings_.replay_display ? race::ReplayStyle::Display : race::ReplayStyle::Plain);
-        if (!playing()) feedback_.stop(app.input(), 0);
+        if (!playing()) stop_feedback(app);
         if (online_) {
             online_->frame(dt);
             online_ui_.frame(*online_, dt);
@@ -4316,8 +4317,17 @@ public:
             for (int k = steps; k-- > 0;) race_->step(player_input_, setup_.auto_drive || spectator_ || (setup_.auto_after > 0 && race_->run_steps() >= size_t(setup_.auto_after)));
             if (const sim::Session* session = race_->world().session(); session && playing()) feedback_.step(input::car_feel(*session, 0), float(kStep));
         }
-        if (playing()) feedback_.frame(app.input(), 0, input::FeedbackOptions::from(controllers_.port[0], wheel_.wheel), dt);
-        else feedback_.stop(app.input(), 0);
+        if (playing()) {
+            feedback_.frame(app.input(), 0, input::FeedbackOptions::from(controllers_.port[0], wheel_.wheel), dt);
+#if GT3R_XR
+            if (gt3r::xr::Session* xr = app.xr()) {
+                const input::VrHaptics h = feedback_.vr_haptics();
+                xr->set_vr_haptics(h.left_amp, h.left_hz, h.right_amp, h.right_hz);
+            }
+#endif
+        } else {
+            stop_feedback(app);
+        }
         race_->set_blend(filmed ? 1.0f : online_ ? online_->alpha() : float(clock_ / kStep));
         step_ns_ += SDL_GetTicksNS() - t0;
     }
@@ -4327,7 +4337,7 @@ public:
     void on_event(App& app, const SDL_Event& e) override {
 #if GT3R_XR
         if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND && app.xr() && playing() && !online_) { // (a headset's system menu came up: app_xr.cpp)
-            feedback_.stop(app.input(), 0);
+            stop_feedback(app);
             open_pause(app);
             return;
         }
@@ -4337,8 +4347,15 @@ public:
         if (window && (SDL_GetWindowFlags(window) & SDL_WINDOW_NOT_FOCUSABLE)) return; // (a scripted run's)
         if (gt3r::race::focus_loss(true, app.input().reads_background(), false) != gt3r::race::FocusLoss::Pause) return;
         LOG_INFO("Drive: paused, the window lost the focus");
-        feedback_.stop(app.input(), 0);
+        stop_feedback(app);
         open_pause(app);
+    }
+
+    void stop_feedback(App& app) {
+        feedback_.stop(app.input(), 0);
+#if GT3R_XR
+        if (gt3r::xr::Session* xr = app.xr()) xr->set_vr_haptics(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
     }
 
     // The player drives now: not a menu, a pause, a replay or demonstration, B-spec or a scripted run, nor a run that is over.

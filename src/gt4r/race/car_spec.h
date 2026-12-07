@@ -45,7 +45,7 @@ int open_top_kind(db::SpecDb& db, const std::string& car_label);
 // (0x3882F8) decides it for each car: kind 2 always; kind 1 in a race of at most two cars on a course that is not dirt (the
 // COURSE row's +0x10 not 2), unless it is the split-screen battle (RaceSplitBattleBase::vf25). Arcade's open-top option is
 // this rule: choosing the open top cuts the field to two cars.
-bool open_body(int open_top_kind, size_t cars, bool dirt_course, bool split_screen);
+bool open_body(int open_top_kind, size_t cars, bool dirt_course, bool split_screen, bool always_open_top = false);
 
 // The stand-in simulation's car of those sizes.
 RailCar rail_car(const CarSpec& spec);

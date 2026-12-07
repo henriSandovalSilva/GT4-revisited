@@ -416,7 +416,7 @@ public:
         int w = 0, h = 0;
     };
     void render_eyes(Ui& ui, std::span<const race::CarState> cars, const race::ViewPose& head, const gt3r::render::Mat4& reflection_view,
-                     std::span<const Eye> eyes, size_t focus, int hidden);
+                     std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver = -1);
     // The picture's correction (the screen settings, race/picture_settings.h) from the next frame.
     void set_grade(const gt3r::render::DrawOptions::PostGrade& g) { grade_ = g; }
     // The next frame's passes of a replay (race/replay_effects.h), and the player's choices about them.
@@ -602,7 +602,8 @@ private:
         int hidden = -1;
         bool split = false;
     };
-    Scene collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines);
+    Scene collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines,
+                  int hidden_driver = -1);
     void draw_view(Ui& ui, gt3r::render::View3D& view3d, const SDL_FRect& rect, std::span<const race::CarState> cars, const race::ViewPose& pose,
                    const gt3r::render::Mat4& proj, const gt3r::render::Frustum& frustum, const Scene& scene);
     void build_simulation();

@@ -282,6 +282,11 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
     std::vector<std::pair<const db::CarEntry*, std::string>> entries; // each entry's car and its visual's key
     // The open bodies (car/open/<model>): by the race's cars, its course's surface and the split screen (race::open_body).
     const bool dirt_course = !app.db()->prologue() && race::course_start(*app.db(), setup.course).kind == 2;
+#if GT3R_XR
+    const bool always_open_top = app.xr() && app.xr()->settings().always_open_top;
+#else
+    const bool always_open_top = false;
+#endif
     const bool showroom_wheels = app.video().showroom_wheels; // ([video] showroom_wheels)
     // The cars whose showroom wheels keep their own texture (Developer tools' Car wheel texture choice, in the save folder).
     const std::vector<std::string> own_rims = showroom_wheels ? settings::load_wheel_choice(app.save_dir()) : std::vector<std::string>{};
@@ -315,7 +320,7 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
         std::shared_ptr<const race::ModCarBody> mod_body;
         if (std::optional<race::ModCarBody> b = race::mod_car_body(*app.db(), entry->label, false, night_ ? 2 : 0, e.paint))
             mod_body = std::make_shared<const race::ModCarBody>(std::move(*b));
-        const bool open = !app.db()->prologue() && race::open_body(race::open_top_kind(*app.db(), entry->label), setup.entries.size(), dirt_course, setup.split_screen) &&
+        const bool open = !app.db()->prologue() && race::open_body(race::open_top_kind(*app.db(), entry->label), setup.entries.size(), dirt_course, setup.split_screen, always_open_top) &&
                           app.vfs()->exists("car/open/" + entry->model);
         const bool showroom = setup.showroom_cars && app.vfs()->exists("car/menu/" + entry->model);
         const std::string folder = showroom ? "car/menu/" : open ? "car/open/" : "car/lod/";
@@ -1779,13 +1784,13 @@ void RaceWorld::render(Ui& ui, const SDL_FRect& rect, std::span<const race::CarS
 }
 
 void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const race::ViewPose& head, const render::Mat4& reflection_view,
-                            std::span<const Eye> eyes, size_t focus, int hidden) {
+                            std::span<const Eye> eyes, size_t focus, int hidden, int hidden_driver) {
     Impl& m = *impl_;
     Impl::ViewState& v = m.views[0];
     if (!v.view) v.view = std::make_unique<render::View3D>(*app_.gpu());
     if (eyes.empty() || eyes[0].h <= 0) return;
     const float aspect = float(eyes[0].w) / float(eyes[0].h);
-    Scene scene = collect(cars, head, focus, hidden, -1, aspect, float(Ui::kHeight));
+    Scene scene = collect(cars, head, focus, hidden, -1, aspect, float(Ui::kHeight), hidden_driver);
     scene.options.reflection_view = reflection_view;
     // The sky round each eye, not round the head between them: a dome tens of metres across centred between the eyes stands at
     // that distance in stereo, nearer than the scenery drawn over it; round the eye it has no parallax, as far as it should be.
@@ -1814,7 +1819,8 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
     ++v.frame;
 }
 
-RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines) {
+RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const race::ViewPose& pose, size_t focus, int hidden, int half, float aspect, float lines,
+                                    int hidden_driver) {
     Impl& m = *impl_;
     Scene s;
     const bool split = half >= 0, first_view = half <= 0;
@@ -1896,8 +1902,9 @@ RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const 
     for (size_t i = 0; i < n; ++i) {
         if (int(i) == hidden) continue;
         const size_t first = m.items.size();
-        m.add_drivers(m.items, i, cars[i], pose.eye, &lod_view);
-        car_visuals_[i]->add_items(m.items, cars[i], pose.eye, dt, &lod_view, !(m.pit_live && m.pit_scene && int(i) == m.pit_shown && m.pit_scene->wheels_off(i)), m.motion(i));
+        const bool draw_driver = int(i) != hidden_driver;
+        if (draw_driver) m.add_drivers(m.items, i, cars[i], pose.eye, &lod_view);
+        car_visuals_[i]->add_items(m.items, cars[i], pose.eye, dt, &lod_view, !(m.pit_live && m.pit_scene && int(i) == m.pit_shown && m.pit_scene->wheels_off(i)), m.motion(i), draw_driver);
         set_lamp(m.items, first, m.brake_ramp(i, cars[i]));
         if (const float a = car_alpha(i); a < 1)
             for (size_t k = first; k < m.items.size(); ++k) m.items[k].alpha = a;

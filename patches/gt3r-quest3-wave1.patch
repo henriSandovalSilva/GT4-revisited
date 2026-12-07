@@ -1,0 +1,242 @@
+diff --git a/src/render/gpu_context.cpp b/src/render/gpu_context.cpp
+index d13190d..02eef2c 100644
+--- a/src/render/gpu_context.cpp
++++ b/src/render/gpu_context.cpp
+@@ -65,6 +65,8 @@ bool GpuContext::open_sdl_gpu(SDL_Window* window, const GpuOptions& options) {
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, true);
++        if (!options.pipeline_cache.empty())
++            SDL_SetStringProperty(props, "SDL.gpu.device.create.vulkan.pipeline_cache_file", options.pipeline_cache.c_str());
+         const bool prepared = xr::Session::prepare_device(props, xr_request_);
+         if (prepared) device_ = SDL_CreateGPUDeviceWithProperties(props);
+         SDL_DestroyProperties(props);
+@@ -308,6 +310,7 @@ bool GpuContext::create_samplers() {
+         si.address_mode_u = (i & 1) ? SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE : SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+         si.address_mode_v = (i & 2) ? SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE : SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+         si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
++        si.mip_lod_bias = no_mips ? 0.0f : -0.25f;
+         si.max_lod = no_mips ? 0.0f : 1000.0f;
+         si.enable_anisotropy = aniso;
+         si.max_anisotropy = aniso ? float(aniso_level_) : 1.0f;
+diff --git a/src/xr/xr_input.cpp b/src/xr/xr_input.cpp
+index 77090d3..794b607 100644
+--- a/src/xr/xr_input.cpp
++++ b/src/xr/xr_input.cpp
+@@ -219,10 +219,10 @@ void Session::Impl::destroy_input() {
+ }
+ 
+ void Session::update_input(double dt, bool pointer_allowed) {
+-    (void)dt;
+     Impl& x = *impl_;
+     Input& in = x.input;
+     if (!in.set || !in.pad) return;
++    const float fdt = (std::isfinite(dt) && dt > 0.0) ? std::clamp(float(dt), 0.0f, 0.1f) : 0.0f;
+     // Out of focus (system menu) the actions read as idle: release everything.
+     const bool live = x.running && x.state == XR_SESSION_STATE_FOCUSED;
+     if (live) {
+@@ -294,6 +294,23 @@ void Session::update_input(double dt, bool pointer_allowed) {
+         in.wheel_held = false;
+     }
+ 
++    if (!live) {
++        in.steer_smooth = 0.0f;
++        in.brake_smooth = 0.0f;
++        in.throttle_smooth = 0.0f;
++    } else if (!settings_.wheel && settings_.steer_smooth_ms > 0) {
++        const float raw = std::clamp(steer, -1.0f, 1.0f);
++        const float mag = std::fabs(raw);
++        const float target = (raw < 0.0f ? -1.0f : 1.0f) * std::pow(mag, 1.6f);
++        const float base_rate = 1000.0f / float(settings_.steer_smooth_ms);
++        const bool returning = (target * in.steer_smooth < 0.0f) || (std::fabs(target) < std::fabs(in.steer_smooth));
++        const float max_step = base_rate * (returning ? 2.5f : 1.0f) * fdt;
++        in.steer_smooth += std::clamp(target - in.steer_smooth, -max_step, max_step);
++        steer = std::clamp(in.steer_smooth, -1.0f, 1.0f);
++    } else {
++        in.steer_smooth = steer;
++    }
++
+     // The menus' pointer: the right aim ray against the canvas where the last frame showed it,
+     // the virtual screen, or in a stereo race (its pause window) the HUD panel (end_frame: its
+     // centre `drop` below the eyes, tilted to face them).
+@@ -342,13 +359,44 @@ void Session::update_input(double dt, bool pointer_allowed) {
+     trigger_down_ = pointer_on_ && trigger > (trigger_down_ ? 0.3f : 0.5f);
+     pointer_pressed_ = trigger_down_ || (a_click_ && pointer_on_);
+ 
++    float brake = std::clamp(in.trigger_v[0], 0.0f, 1.0f);
++    if (live && settings_.brake_smooth_ms > 0) {
++        constexpr float kBrakeDeadzone = 0.04f;
++        const float norm = brake <= kBrakeDeadzone ? 0.0f : (brake - kBrakeDeadzone) / (1.0f - kBrakeDeadzone);
++        const float target = norm * norm;
++        const float rise_rate = 1000.0f / float(settings_.brake_smooth_ms);
++        const float fall_rate = rise_rate * 3.0f;
++        const float max_step = (target < in.brake_smooth ? fall_rate : rise_rate) * fdt;
++        in.brake_smooth += std::clamp(target - in.brake_smooth, -max_step, max_step);
++        brake = std::clamp(in.brake_smooth, 0.0f, 1.0f);
++    } else {
++        in.brake_smooth = brake;
++    }
++
++    float throttle = pointer_on_ ? 0.0f : std::clamp(in.trigger_v[1], 0.0f, 1.0f);
++    if (live && settings_.throttle_smooth_ms > 0) {
++        constexpr float kThrottleDeadzone = 0.03f;
++        const float norm =
++            throttle <= kThrottleDeadzone ? 0.0f : (throttle - kThrottleDeadzone) / (1.0f - kThrottleDeadzone);
++        const float target = std::pow(norm, 1.5f);
++        if (target <= in.throttle_smooth) {
++            in.throttle_smooth = target;
++        } else {
++            const float max_step = (1000.0f / float(settings_.throttle_smooth_ms)) * fdt;
++            in.throttle_smooth = std::min(target, in.throttle_smooth + max_step);
++        }
++        throttle = std::clamp(in.throttle_smooth, 0.0f, 1.0f);
++    } else {
++        in.throttle_smooth = throttle;
++    }
++
+     SDL_Joystick* j = in.pad;
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, stick_axis(steer));
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTY, stick_axis(-in.stick_v[0][1])); // SDL: down positive
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHTX, stick_axis(in.stick_v[1][0]));
+     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHTY, stick_axis(-in.stick_v[1][1]));
+-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(in.trigger_v[0]));
+-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(pointer_on_ ? 0.0f : in.trigger_v[1]));
++    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(brake));
++    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(throttle));
+     auto set = [&](SDL_GamepadButton b, bool down) { SDL_SetJoystickVirtualButton(j, button_index(b), down); };
+     set(SDL_GAMEPAD_BUTTON_SOUTH, in.btn_a && !a_click_);
+     set(SDL_GAMEPAD_BUTTON_EAST, in.btn_b);
+@@ -362,19 +410,32 @@ void Session::update_input(double dt, bool pointer_allowed) {
+     set(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, !wheel_mode && in.squeeze_v[0] > 0.55f);
+     set(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, !wheel_mode && in.squeeze_v[1] > 0.55f);
+ 
+-    // Rumble, renewed every frame while the game asks for it (SDL stops it with zeros). Both hands play the
+-    // stronger motor: a controller in each hand turns any split between the motors into a side.
+-    const float amp = live ? std::clamp(std::max(in.rumble[0], in.rumble[1]), 0.0f, 1.0f) : 0.0f;
+-    for (int h = 0; h < 2 && amp > 0.01f; ++h) {
++    // Haptics: per-hand VR haptics from gameplay (set_vr_haptics) when active this frame,
++    // otherwise fall back to SDL virtual gamepad rumble. Always stop cleanly when zero or unfocused.
++    const float fallback_amp = std::clamp(std::max(in.rumble[0], in.rumble[1]), 0.0f, 1.0f);
++    for (int hand = 0; hand < 2; ++hand) {
++        const float amp = live ? (in.vr_haptic_active ? in.vr_haptic_amp[hand] : fallback_amp) : 0.0f;
++        const float hz = (live && in.vr_haptic_active && in.vr_haptic_hz[hand] > 0.0f)
++                             ? in.vr_haptic_hz[hand]
++                             : XR_FREQUENCY_UNSPECIFIED;
+         auto hi = xr_init<XrHapticActionInfo>(XR_TYPE_HAPTIC_ACTION_INFO);
+         hi.action = in.haptic;
+-        hi.subactionPath = in.hand[h];
+-        auto v = xr_init<XrHapticVibration>(XR_TYPE_HAPTIC_VIBRATION);
+-        v.amplitude = amp;
+-        v.duration = XrDuration(60'000'000); // 60 ms, renewed next frame
+-        v.frequency = XR_FREQUENCY_UNSPECIFIED;
+-        x.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
++        hi.subactionPath = in.hand[hand];
++        if (amp > 0.01f) {
++            auto vib = xr_init<XrHapticVibration>(XR_TYPE_HAPTIC_VIBRATION);
++            vib.amplitude = amp;
++            vib.duration = XrDuration(60'000'000); // 60 ms, renewed next frame
++            vib.frequency = hz;
++            x.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&vib));
++            in.haptic_playing[hand] = true;
++        } else if (in.haptic_playing[hand]) {
++            x.xrStopHapticFeedback(x.session, &hi);
++            in.haptic_playing[hand] = false;
++        }
+     }
++    in.vr_haptic_active = false;
++    in.vr_haptic_amp[0] = in.vr_haptic_amp[1] = 0.0f;
++    in.vr_haptic_hz[0] = in.vr_haptic_hz[1] = 0.0f;
+ }
+ 
+ void Session::rumble(float low, float high, Uint32 ms) {
+@@ -382,6 +443,18 @@ void Session::rumble(float low, float high, Uint32 ms) {
+     if (in.pad) SDL_RumbleJoystick(in.pad, Uint16(std::clamp(low, 0.0f, 1.0f) * 65535), Uint16(std::clamp(high, 0.0f, 1.0f) * 65535), ms);
+ }
+ 
++void Session::set_vr_haptics(float left_amp, float left_hz, float right_amp, float right_hz) {
++    if (!impl_) return;
++    Input& in = impl_->input;
++    auto clamp_amp = [](float a) { return std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 0.0f; };
++    auto clamp_hz = [](float hz) { return (std::isfinite(hz) && hz > 0.0f) ? hz : 0.0f; };
++    in.vr_haptic_amp[0] = clamp_amp(left_amp);
++    in.vr_haptic_hz[0] = clamp_hz(left_hz);
++    in.vr_haptic_amp[1] = clamp_amp(right_amp);
++    in.vr_haptic_hz[1] = clamp_hz(right_hz);
++    in.vr_haptic_active = true;
++}
++
+ bool Session::pointer(float& u, float& v, bool& pressed) const {
+     u = pointer_u_, v = pointer_v_, pressed = pointer_pressed_;
+     return pointer_on_;
+diff --git a/src/xr/xr_internal.h b/src/xr/xr_internal.h
+index c6cac82..84ecf6c 100644
+--- a/src/xr/xr_internal.h
++++ b/src/xr/xr_internal.h
+@@ -65,9 +65,18 @@ struct Input {
+     bool wheel_held = false;
+     float wheel_zero = 0;  // hands' angle when grabbed (radians)
+     float wheel_angle = 0; // current, relative to wheel_zero
++    // Smoothed thumbstick steering and analog trigger states.
++    float steer_smooth = 0.0f;
++    float brake_smooth = 0.0f;
++    float throttle_smooth = 0.0f;
+     // Rumble from the virtual gamepad (0..1 per side), re-sent every frame while on.
+     float rumble[2] = {};
+     Uint64 rumble_until = 0;
++    // Per-hand VR haptics from gameplay (set_vr_haptics); auto-cleared each frame after send.
++    float vr_haptic_amp[2] = {};
++    float vr_haptic_hz[2] = {};
++    bool vr_haptic_active = false;
++    bool haptic_playing[2] = {};
+     SDL_JoystickID pad_id = 0;
+     SDL_Joystick* pad = nullptr;
+ };
+diff --git a/src/xr/xr_session.cpp b/src/xr/xr_session.cpp
+index 4e3e6e2..9d924ed 100644
+--- a/src/xr/xr_session.cpp
++++ b/src/xr/xr_session.cpp
+@@ -85,6 +85,10 @@ Settings Settings::load(const IniDocument& cfg) {
+     s.clear_windows = to_lower(cfg.get("vr", "car_windows").value_or("clear")) != "tinted";
+     s.wheel = to_lower(cfg.get("vr", "steering").value_or("stick")) == "wheel";
+     if (auto v = number(cfg, "wheel_degrees")) s.wheel_degrees = int(clampf(*v, 90, 900));
++    if (auto v = number(cfg, "steer_smooth_ms")) s.steer_smooth_ms = int(clampf(*v, 0, 1000));
++    if (auto v = number(cfg, "brake_smooth_ms")) s.brake_smooth_ms = int(clampf(*v, 0, 1000));
++    if (auto v = number(cfg, "throttle_smooth_ms")) s.throttle_smooth_ms = int(clampf(*v, 0, 1000));
++    s.always_open_top = flag(cfg, "always_open_top", s.always_open_top);
+     if (auto v = number(cfg, "screen_distance")) s.screen_distance = clampf(*v, 1.0f, 10.0f);
+     if (auto v = number(cfg, "screen_width")) s.screen_width = clampf(*v, 0.8f, 12.0f);
+     if (auto v = number(cfg, "hud_distance")) s.hud_distance = clampf(*v, 0.5f, 5.0f);
+@@ -108,6 +112,10 @@ void Settings::save(IniDocument& cfg) const {
+     cfg.set("vr", "car_windows", clear_windows ? "clear" : "tinted");
+     cfg.set("vr", "steering", wheel ? "wheel" : "stick");
+     cfg.set("vr", "wheel_degrees", std::to_string(wheel_degrees));
++    cfg.set("vr", "steer_smooth_ms", std::to_string(steer_smooth_ms));
++    cfg.set("vr", "brake_smooth_ms", std::to_string(brake_smooth_ms));
++    cfg.set("vr", "throttle_smooth_ms", std::to_string(throttle_smooth_ms));
++    cfg.set("vr", "always_open_top", always_open_top ? "on" : "off");
+     cfg.set("vr", "screen_distance", fmt(screen_distance));
+     cfg.set("vr", "screen_width", fmt(screen_width));
+     cfg.set("vr", "hud_distance", fmt(hud_distance));
+diff --git a/src/xr/xr_session.h b/src/xr/xr_session.h
+index b9fd7f2..f1fc9a7 100644
+--- a/src/xr/xr_session.h
++++ b/src/xr/xr_session.h
+@@ -74,6 +74,10 @@ struct Settings {
+     bool clear_windows = true;   // car_windows = clear: that body (and an in-car custom camera's) without its tinted glass
+     bool wheel = false;          // steering = wheel: both grips held, turn the controllers like a wheel
+     int wheel_degrees = 180;     // wheel_degrees: rotation from full left to full right
++    int steer_smooth_ms = 350;   // steer_smooth_ms: thumbstick steering ramp (ms, 0 = off)
++    int brake_smooth_ms = 180;   // brake_smooth_ms: left trigger braking ramp (ms, 0 = off)
++    int throttle_smooth_ms = 120;// throttle_smooth_ms: right trigger throttle ramp (ms, 0 = off)
++    bool always_open_top = true; // always_open_top = on: keep convertibles open-top in VR races
+     float screen_distance = 2.4f, screen_width = 2.6f; // menus' virtual screen (metres)
+     float hud_distance = 1.3f, hud_width = 1.5f;       // the race HUD panel in front of the car
+     float hud_drop = 0.12f;                            // HUD panel centre below eye level
+@@ -173,6 +177,7 @@ public:
+     // screen: while it does, its trigger clicks there instead of acting as the pad's trigger.
+     void update_input(double dt, bool pointer_allowed);
+     void rumble(float low, float high, Uint32 ms);
++    void set_vr_haptics(float left_amp, float left_hz, float right_amp, float right_hz);
+     // Where the pointer hits the screen this frame, (u, v) in 0..1 from the top left.
+     bool pointer(float& u, float& v, bool& pressed) const;
+     // The pointer is over something the page takes clicks on (App::xr_pointer, each frame): A

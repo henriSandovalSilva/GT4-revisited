@@ -181,7 +181,7 @@ public:
     void step_motion(Motion& m, float seconds, const MotionInput& in) const;
     // `motion`: this car's moving parts (null: at rest, as a still draw).
     void add_items(std::vector<render::DrawItem>& items, const CarState& s, const render::Vec3& eye, float step = 1.0f / 60,
-                   const LodView* view = nullptr, bool wheels = true, const Motion* motion = nullptr) const;
+                   const LodView* view = nullptr, bool wheels = true, const Motion* motion = nullptr, bool draw_driver = true) const;
     // A wheel away from the car: in a hub's frame, made as a left one (its outer face at -x).
     void add_loose_wheel(std::vector<render::DrawItem>& items, int wheel, const render::Mat4& hub) const;
     // The shadow under the car: after the course, before any car.

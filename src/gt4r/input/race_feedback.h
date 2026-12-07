@@ -38,8 +38,15 @@ struct CarFeel {
     float abs_level = 0;       // the ABS at work, 0 .. 1 (a wheel without it: how far past its best slip it is)
     float traction = 0;        // the driven wheels slipping past their best under throttle, or the TCS cutting, 0 .. 0.6
     float understeer = 0, oversteer = 0; // the aids' indicators (F +0x470 / +0x478), 0 .. 1
+    int gear = -1;             // current gear (-1 unknown, 0 reverse, 1.. forward)
 };
 CarFeel car_feel(const sim::Session& session, size_t car);
+
+// Per-hand OpenXR controller haptics derived from CarFeel.
+struct VrHaptics {
+    float left_amp = 0, left_hz = 0;
+    float right_amp = 0, right_hz = 0;
+};
 
 // What the player chose.
 struct FeedbackOptions {
@@ -64,11 +71,18 @@ public:
     // +0x00 the small motor, on or off; +0x01 the large motor's byte as it is), else the shared engine's Modern rumble.
     gt3r::PadRumble rumble(bool original, bool dualsense) const;
     gt3r::ForceFeedbackState force(const FeedbackOptions& options) const;
+    VrHaptics vr_haptics() const { return vr_haptics_; }
     bool feeling() const { return age_ <= kHold; }
 
 private:
     gt3r::race::RumbleModel model_;
     CarFeel feel_;
+    VrHaptics vr_haptics_;
+    int prev_gear_ = -1;
+    float shift_timer_ = 0;
+    float impact_amp_ = 0;
+    float impact_timer_ = 0;
+    float abs_phase_ = 0;
     float jolt_ = 0;   // the steps' strongest impulse since the last frame
     static constexpr double kHold = 0.1;
     double age_ = 1e9; // seconds since the last step
