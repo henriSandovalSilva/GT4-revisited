@@ -12,11 +12,18 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .acd_parser import CarData, load_car_data, parse_ac_ini
-from .ai_parser import generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
-from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb, parse_surfaces_ini_text
+from .acd_parser import CarData, _format_tire_size, load_car_data, parse_ac_ini
+from .ai_parser import AiPoint, generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
+from .glb_writer import (
+    ConversionReport,
+    convert_car_kn5_to_glb,
+    convert_track_kn5_to_glb,
+    parse_ext_config_hide_patterns,
+    parse_surfaces_ini_text,
+)
 from .ini_gen import DEFAULT_CAR_DONOR, generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
 from .kn5_parser import EncryptedKn5Error, Kn5Error, Kn5File, Kn5Material, Kn5Node, Kn5Texture, parse_kn5
+from .tex_opt import make_car_thumbnail_png
 
 
 _SKIN_EXTS = {".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp"}
@@ -413,11 +420,41 @@ def _offset_material_ids(node: Kn5Node, offset: int) -> None:
         _offset_material_ids(child, offset)
 
 
-def _load_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Kn5File:
+_PREVIEW_CANDIDATES = ("preview.png", "preview.jpg", "preview.jpeg", "preview.dds")
+
+
+def _find_car_preview_image(car_dir: Path, skin_dir: Optional[Path]) -> Optional[Path]:
+    """Find preview.png/jpg/dds in the selected skin folder, falling back to other skins or ui/."""
+    search_dirs: List[Path] = []
+    if skin_dir is not None and skin_dir.is_dir():
+        search_dirs.append(skin_dir)
+    skins_root = car_dir / "skins"
+    if skins_root.is_dir():
+        for sd in sorted(p for p in skins_root.iterdir() if p.is_dir()):
+            if sd != skin_dir:
+                search_dirs.append(sd)
+    ui_dir = car_dir / "ui"
+    if ui_dir.is_dir():
+        search_dirs.append(ui_dir)
+
+    for d in search_dirs:
+        by_lower = {fp.name.lower(): fp for fp in d.iterdir() if fp.is_file()}
+        for cand in _PREVIEW_CANDIDATES:
+            hit = by_lower.get(cand)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _load_track_kn5(track_dir: Path, layout: Optional[str] = None, prune_scenery: bool = True) -> Kn5File:
     """Load and merge all track .kn5 files from models[_<layout>].ini, or single .kn5 fallback."""
     entries = _parse_models_ini(track_dir, layout=layout)
     if not entries:
         return parse_kn5(_find_track_kn5(track_dir, layout=layout))
+    if prune_scenery and len(entries) > 1:
+        filtered = [e for e in entries if not e[0].stem.lower().startswith("heli")]
+        if filtered:
+            entries = filtered
     if len(entries) == 1 and entries[0][1] == (0.0, 0.0, 0.0) and entries[0][2] == (0.0, 0.0, 0.0):
         return parse_kn5(entries[0][0])
 
@@ -474,7 +511,12 @@ def _load_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Kn5File:
         merged_materials.extend(sub.materials)
         _offset_material_ids(sub.root, mat_offset)
 
-        if pos != (0.0, 0.0, 0.0) or rot != (0.0, 0.0, 0.0):
+        needs_wrapper = (
+            pos != (0.0, 0.0, 0.0)
+            or rot != (0.0, 0.0, 0.0)
+            or "collider" in kn5_path.stem.lower()
+        )
+        if needs_wrapper:
             wrapper = Kn5Node(
                 node_class=1,
                 name=f"MODEL_{kn5_path.stem}",
@@ -491,6 +533,30 @@ def _load_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Kn5File:
         materials=merged_materials,
         root=Kn5Node(node_class=1, name="AC_MODELS_ROOT", children=root_children),
     )
+
+
+def _load_ext_config_hidden_patterns(track_dir: Path, layout: Optional[str] = None) -> List[str]:
+    """Collect mesh HIDE / IS_ACTIVE=0 patterns from CSP ext_config*.ini files in track_dir."""
+    candidates: List[Path] = []
+    ext_dir = track_dir / "extension"
+    if ext_dir.is_dir():
+        candidates.extend(sorted(ext_dir.glob("ext_config*.ini")))
+    candidates.extend(sorted(track_dir.glob("ext_config*.ini")))
+    if layout:
+        lay_ext = track_dir / layout / "extension"
+        if lay_ext.is_dir():
+            candidates.extend(sorted(lay_ext.glob("ext_config*.ini")))
+
+    patterns: List[str] = []
+    seen: set[str] = set()
+    for p in candidates:
+        if not p.is_file():
+            continue
+        for pat in parse_ext_config_hide_patterns(p.read_text(encoding="utf-8", errors="replace")):
+            if pat not in seen:
+                seen.add(pat)
+                patterns.append(pat)
+    return patterns
 
 
 def _find_fast_lane(track_dir: Path, layout: Optional[str] = None) -> Optional[Path]:
@@ -546,7 +612,7 @@ def convert_car_dir(
     car_dir: Path,
     out_dir: Path,
     label: Optional[str] = None,
-    donor: str = DEFAULT_CAR_DONOR,
+    donor: Optional[str] = None,
     max_tex: int = 1024,
     wheel: Optional[str] = None,
     skin: Optional[str] = None,
@@ -578,12 +644,36 @@ def convert_car_dir(
     ini_path = cars_out / f"{car_label}.ini"
 
     report = convert_car_kn5_to_glb(
-        kn5, glb_path, max_tex_dim=max_tex, lod_kn5s=lod_kn5s or None
+        kn5, glb_path, max_tex_dim=max_tex, lod_kn5s=lod_kn5s or None, car_data=car_data
     )
     if skin_dir is not None:
         report.skin_used = skin_dir.name
         report.skin_textures_applied = skin_applied
     report.warnings.extend(lod_warnings)
+
+    # Extract 5:3 car thumbnail from chosen skin preview (with fallback to other skins)
+    thumb_rel: Optional[str] = None
+    preview_src = _find_car_preview_image(car_dir, skin_dir)
+    if preview_src is not None:
+        thumb_bytes, thumb_err = make_car_thumbnail_png(
+            preview_src.read_bytes(), target_size=(250, 150), name=preview_src.name
+        )
+        if thumb_bytes is not None:
+            thumb_path = cars_out / f"{car_label}_thumb.png"
+            thumb_path.write_bytes(thumb_bytes)
+            thumb_rel = f"cars/{car_label}_thumb.png"
+            report.has_thumb = True
+        elif thumb_err:
+            report.warnings.append(f"Thumbnail skipped ({preview_src.name}): {thumb_err}")
+
+    # Synthesize missing tyre sizes from measured visual KN5 wheels if tyres.ini was absent
+    geom = report.car_geometry
+    if geom is not None:
+        if not car_data.front_tire and geom.front_wheel_width_m and geom.front_wheel_radius_m:
+            car_data.front_tire = _format_tire_size(geom.front_wheel_width_m, geom.front_wheel_radius_m)
+        if not car_data.rear_tire and geom.rear_wheel_width_m and geom.rear_wheel_radius_m:
+            car_data.rear_tire = _format_tire_size(geom.rear_wheel_width_m, geom.rear_wheel_radius_m)
+
     ini_text = generate_car_ini(
         label=car_label,
         car=car_data,
@@ -591,6 +681,15 @@ def convert_car_dir(
         donor=donor,
         has_interior=report.has_interior,
         wheel_label=wheel,
+        thumb_rel_path=thumb_rel,
+        wheelbase_mm=geom.wheelbase_mm if geom else None,
+        front_track_mm=geom.front_track_mm if geom else None,
+        rear_track_mm=geom.rear_track_mm if geom else None,
+        ride_height_mm=geom.ride_height_mm if geom else None,
+        length_mm=geom.length_mm if geom else None,
+        width_mm=geom.width_mm if geom else None,
+        height_mm=geom.height_mm if geom else None,
+        seat_override=geom.adjusted_seat if geom else None,
     )
     ini_path.write_text(ini_text, encoding="utf-8", newline="\n")
 
@@ -619,10 +718,11 @@ def convert_track_dir(
     layout: Optional[str] = None,
     max_tex: int = 2048,
     skin: Optional[str] = None,
+    prune_scenery: bool = True,
 ) -> ConversionReport:
     track_label = sanitize_label(label or _default_track_label(track_dir, layout), fallback="ac_track")
     track_name = _read_track_name(track_dir, track_label, layout=layout)
-    kn5 = _load_track_kn5(track_dir, layout=layout)
+    kn5 = _load_track_kn5(track_dir, layout=layout, prune_scenery=prune_scenery)
 
     skin_dir = _select_track_skin(track_dir, requested_skin=skin)
     skin_applied = _apply_skin_to_kn5(kn5, skin_dir) if skin_dir is not None else 0
@@ -633,6 +733,7 @@ def convert_track_dir(
     ini_path = courses_out / f"{track_label}.ini"
 
     ai_rel: Optional[str] = None
+    ai_points: Optional[List[AiPoint]] = None
     synth_cps = None
     fast_lane_path = _find_fast_lane(track_dir, layout=layout)
     if fast_lane_path is not None:
@@ -643,12 +744,16 @@ def convert_track_dir(
         synth_cps = generate_checkpoints_from_ai_line(ai_points)
 
     surface_rules = _load_surface_rules(track_dir, layout=layout)
+    hidden_patterns = _load_ext_config_hidden_patterns(track_dir, layout=layout)
     report = convert_track_kn5_to_glb(
         kn5,
         glb_path,
         max_tex_dim=max_tex,
         synthetic_checkpoints=synth_cps,
         extra_col_rules=surface_rules,
+        prune_scenery=prune_scenery,
+        ai_points=ai_points,
+        hidden_mesh_patterns=hidden_patterns,
     )
     if skin_dir is not None:
         report.skin_used = skin_dir.name
@@ -684,7 +789,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_car.add_argument("source", type=Path, help="Path to AC car folder (containing .kn5 and data/ or data.acd)")
     p_car.add_argument("-o", "--out", type=Path, default=None, help="Output mod directory (default: ./out_<label>)")
     p_car.add_argument("--label", type=str, default=None, help="Override GT4 car label")
-    p_car.add_argument("--donor", type=str, default=DEFAULT_CAR_DONOR, help="GT4 donor car label")
+    p_car.add_argument("--donor", type=str, default=None, help="GT4 donor car label (default: auto by class/drivetrain)")
     p_car.add_argument("--wheel", type=str, default=None, help="Optional [model] wheel label")
     p_car.add_argument("--skin", type=str, default=None, help="Skin folder under skins/ (default: auto; 'none' to disable)")
     p_car.add_argument("--max-tex", type=int, default=1024, help="Max PNG texture dimension (default: 1024)")
@@ -697,6 +802,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trk.add_argument("--layout", type=str, default=None, help="Optional AC track layout subfolder")
     p_trk.add_argument("--skin", type=str, default=None, help="Skin folder under skins/ (default: skins/default if present; 'none' to disable)")
     p_trk.add_argument("--max-tex", type=int, default=2048, help="Max PNG texture dimension (default: 2048)")
+    p_trk.add_argument(
+        "--prune-scenery",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prune KSLAYER4/5, 3D bbGrass, parked vehicles, helicopters and distant clutter (default: on)",
+    )
 
     args = parser.parse_args(argv)
     src: Path = args.source
@@ -724,7 +835,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"ac2gt4 car OK -> {out_dir} "
                 f"(meshes={rep.meshes_written}, textures={rep.textures_written}, "
                 f"failed_tex={rep.failed_textures}, steering_wheel={rep.has_steering_wheel}, "
-                f"interior={rep.has_interior}, lods={rep.lods_written}{skin_info})"
+                f"interior={rep.has_interior}, thumb={rep.has_thumb}, lods={rep.lods_written}{skin_info})"
             )
         else:
             rep = convert_track_dir(
@@ -735,13 +846,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 layout=args.layout,
                 max_tex=args.max_tex,
                 skin=args.skin,
+                prune_scenery=args.prune_scenery,
             )
             skin_info = f", skin={rep.skin_used}({rep.skin_textures_applied})" if rep.skin_used else ""
             print(
                 f"ac2gt4 track OK -> {out_dir} "
                 f"(meshes={rep.meshes_written}, batched={rep.batched_nodes_before}->{rep.batched_nodes_after}, "
+                f"pruned={rep.scenery_nodes_pruned}n/{rep.scenery_tris_pruned}t, "
                 f"textures={rep.textures_written}, failed_tex={rep.failed_textures}, "
-                f"col_tris={rep.col_triangles_after}, starts={rep.start_markers}, checkpoints={rep.checkpoints}{skin_info})"
+                f"col_tris={rep.col_triangles_after}, col_verts={rep.col_vertices_after}, "
+                f"starts={rep.start_markers}, checkpoints={rep.checkpoints}{skin_info})"
             )
         for w in rep.warnings:
             print(f"warning: {w}", file=sys.stderr)

@@ -25,6 +25,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -263,6 +264,457 @@ std::pair<u8, u8> classify_col_surface(std::string_view upper_name) {
         bits = 10;
     }
     return {bits, kind};
+}
+
+struct RawColTriangle {
+    std::array<Vec3, 3> v{}; // oriented with +Y normal: (b - a) x (c - a)
+    u8 bits = 0;
+    u8 kind = 0;
+};
+
+int col_surface_priority(u8 bits, u8 kind) {
+    if (kind & 1) return 0; // COL_PIT (pit lane)
+    switch (bits) {
+    case 10: return 1; // COL_CURB / COL_KERB
+    case 0:  return 2; // COL_ASPHALT / COL_TARMAC
+    case 1:  return 3; // COL_CONCRETE / COL_ROAD
+    case 2:  return 4; // COL_DIRT
+    case 3:  return 5; // COL_GRAVEL / COL_SAND
+    case 5:  return 6; // COL_SNOW / COL_ICE
+    case 4:  return 7; // COL_GRASS
+    default: return 8;
+    }
+}
+
+bool is_paved_col_surface(u8 bits, u8 kind) {
+    return (kind & 1) != 0 || bits == 0 || bits == 1 || bits == 10;
+}
+
+bool is_soft_offtrack_col_surface(u8 bits, u8 kind) {
+    return !is_paved_col_surface(bits, kind) && (bits == 2 || bits == 3 || bits == 4 || bits == 5);
+}
+
+bool orient_walkable_triangle(const Vec3& a, const Vec3& b, const Vec3& c, std::array<Vec3, 3>& out_v) {
+    if (!is_finite(a) || !is_finite(b) || !is_finite(c)) return false;
+    const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+    const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!std::isfinite(nl) || nl < 1e-6f || std::fabs(ny / nl) < 0.05f) return false;
+    // GT4 RNW4 requires (b - a) x (c - a) pointing +Y.
+    if (ny >= 0.0f) out_v = {a, b, c};
+    else out_v = {a, c, b};
+    return true;
+}
+
+float normalize_zero(float f) {
+    return f == 0.0f ? 0.0f : f; // canonicalize -0.0f to +0.0f
+}
+
+u32 float_bits(float f) {
+    u32 b = 0;
+    std::memcpy(&b, &f, sizeof(u32));
+    return b;
+}
+
+Vec3 canonicalize_vec3(const Vec3& p) {
+    return {normalize_zero(p.x), normalize_zero(p.y), normalize_zero(p.z)};
+}
+
+Vec3 bary_mix(const std::array<Vec3, 3>& v, float w0, float w1, float w2) {
+    return {v[0].x * w0 + v[1].x * w1 + v[2].x * w2,
+            v[0].y * w0 + v[1].y * w1 + v[2].y * w2,
+            v[0].z * w0 + v[1].z * w1 + v[2].z * w2};
+}
+
+struct PavedHit {
+    float y = 0.0f;
+    bool strict_interior = false;
+};
+
+struct PavedSurfaceGrid {
+    struct Entry {
+        size_t tri_idx = 0;
+        float x0 = 0, x1 = 0, z0 = 0, z1 = 0;
+        float y0 = 0, y1 = 0;
+    };
+
+    const std::vector<RawColTriangle>* tris = nullptr;
+    std::vector<Entry> entries;
+    std::vector<u32> cell_start;
+    std::vector<u32> cell_list;
+    float min_x = 0, max_x = 0, min_z = 0, max_z = 0;
+    float gx0 = 0, gz0 = 0, cell = 0;
+    int nx = 0, nz = 0;
+
+    int to_cx(float x) const { return std::clamp(int((x - gx0) / cell), 0, nx - 1); }
+    int to_cz(float z) const { return std::clamp(int((z - gz0) / cell), 0, nz - 1); }
+    bool valid() const { return !entries.empty() && nx > 0 && nz > 0; }
+
+    static PavedSurfaceGrid build(const std::vector<RawColTriangle>& all_tris, const std::vector<size_t>& paved_idx) {
+        PavedSurfaceGrid g;
+        g.tris = &all_tris;
+        if (paved_idx.empty()) return g;
+
+        g.min_x = g.min_z = 1e30f;
+        g.max_x = g.max_z = -1e30f;
+        g.entries.reserve(paved_idx.size());
+        for (size_t ti : paved_idx) {
+            const auto& v = all_tris[ti].v;
+            Entry e;
+            e.tri_idx = ti;
+            e.x0 = std::min({v[0].x, v[1].x, v[2].x});
+            e.x1 = std::max({v[0].x, v[1].x, v[2].x});
+            e.z0 = std::min({v[0].z, v[1].z, v[2].z});
+            e.z1 = std::max({v[0].z, v[1].z, v[2].z});
+            e.y0 = std::min({v[0].y, v[1].y, v[2].y});
+            e.y1 = std::max({v[0].y, v[1].y, v[2].y});
+            g.min_x = std::min(g.min_x, e.x0), g.max_x = std::max(g.max_x, e.x1);
+            g.min_z = std::min(g.min_z, e.z0), g.max_z = std::max(g.max_z, e.z1);
+            g.entries.push_back(e);
+        }
+
+        g.gx0 = g.min_x - 1.0f;
+        g.gz0 = g.min_z - 1.0f;
+        g.cell = std::max({4.0f, (g.max_x - g.min_x + 2.0f) / 256.0f, (g.max_z - g.min_z + 2.0f) / 256.0f});
+        if (!std::isfinite(g.cell) || g.cell <= 0.0f) {
+            g.entries.clear();
+            return g;
+        }
+        g.nx = std::max(1, int((g.max_x - g.gx0 + 1.0f) / g.cell) + 1);
+        g.nz = std::max(1, int((g.max_z - g.gz0 + 1.0f) / g.cell) + 1);
+
+        auto entry_range = [&](const Entry& e, int& x0, int& x1, int& z0, int& z1) {
+            const float room = 0.01f + 1e-3f * std::max(e.x1 - e.x0, e.z1 - e.z0);
+            x0 = g.to_cx(e.x0 - room), x1 = g.to_cx(e.x1 + room);
+            z0 = g.to_cz(e.z0 - room), z1 = g.to_cz(e.z1 + room);
+        };
+
+        g.cell_start.assign(size_t(g.nx) * size_t(g.nz) + 1, 0);
+        for (const Entry& e : g.entries) {
+            int x0, x1, z0, z1;
+            entry_range(e, x0, x1, z0, z1);
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x) ++g.cell_start[size_t(z) * size_t(g.nx) + size_t(x) + 1];
+        }
+        for (size_t k = 1; k < g.cell_start.size(); ++k) g.cell_start[k] += g.cell_start[k - 1];
+        g.cell_list.resize(g.cell_start.back());
+        std::vector<u32> fill(g.cell_start.begin(), g.cell_start.end() - 1);
+        for (u32 ei = 0; ei < g.entries.size(); ++ei) {
+            int x0, x1, z0, z1;
+            entry_range(g.entries[ei], x0, x1, z0, z1);
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x) g.cell_list[fill[size_t(z) * size_t(g.nx) + size_t(x)]++] = ei;
+        }
+        return g;
+    }
+
+    bool overlaps_any_cell(const std::array<Vec3, 3>& v) const {
+        const float tx0 = std::min({v[0].x, v[1].x, v[2].x});
+        const float tx1 = std::max({v[0].x, v[1].x, v[2].x});
+        const float tz0 = std::min({v[0].z, v[1].z, v[2].z});
+        const float tz1 = std::max({v[0].z, v[1].z, v[2].z});
+        if (tx1 < min_x - 0.05f || tx0 > max_x + 0.05f || tz1 < min_z - 0.05f || tz0 > max_z + 0.05f) return false;
+        const int cx0 = to_cx(tx0 - 0.05f), cx1 = to_cx(tx1 + 0.05f);
+        const int cz0 = to_cz(tz0 - 0.05f), cz1 = to_cz(tz1 + 0.05f);
+        for (int cz = cz0; cz <= cz1; ++cz)
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                const size_t ci = size_t(cz) * size_t(nx) + size_t(cx);
+                if (cell_start[ci] != cell_start[ci + 1]) return true;
+            }
+        return false;
+    }
+
+    // Highest paved triangle at (p.x, p.z) with (p.y - h) in [-max_below, +max_above].
+    std::optional<PavedHit> query_near(const Vec3& p, float max_below, float max_above) const {
+        if (p.x < min_x - 0.05f || p.x > max_x + 0.05f || p.z < min_z - 0.05f || p.z > max_z + 0.05f)
+            return std::nullopt;
+        const size_t ci = size_t(to_cz(p.z)) * size_t(nx) + size_t(to_cx(p.x));
+        const u32 beg = cell_start[ci], end = cell_start[ci + 1];
+        if (beg == end) return std::nullopt;
+
+        std::optional<PavedHit> best;
+        for (u32 idx = beg; idx < end; ++idx) {
+            const Entry& e = entries[cell_list[idx]];
+            const float room = 0.01f + 1e-3f * std::max(e.x1 - e.x0, e.z1 - e.z0);
+            if (p.x < e.x0 - room || p.x > e.x1 + room || p.z < e.z0 - room || p.z > e.z1 + room) continue;
+            if (p.y < e.y0 - max_below - 0.01f || p.y > e.y1 + max_above + 0.01f) continue;
+
+            const auto& v = (*tris)[e.tri_idx].v;
+            const Vec3 &a = v[0], &b = v[1], &c = v[2];
+            const float det = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+            if (std::fabs(det) < 1e-9f) continue;
+            const float inv_det = 1.0f / det;
+            const float u = ((b.z - c.z) * (p.x - c.x) + (c.x - b.x) * (p.z - c.z)) * inv_det;
+            const float vv = ((c.z - a.z) * (p.x - c.x) + (a.x - c.x) * (p.z - c.z)) * inv_det;
+            const float w = 1.0f - u - vv;
+            if (u < -1e-4f || vv < -1e-4f || w < -1e-4f) continue;
+
+            const float h = u * a.y + vv * b.y + w * c.y;
+            const float dy = p.y - h;
+            if (dy < -max_below || dy > max_above) continue;
+
+            const bool strict = (u > 1e-3f && vv > 1e-3f && w > 1e-3f);
+            if (!best || h > best->y) {
+                best = PavedHit{h, strict};
+            } else if (strict && std::fabs(h - best->y) <= 1e-4f) {
+                best->strict_interior = true;
+            }
+        }
+        return best;
+    }
+};
+
+struct OfftrackCleanupStats {
+    size_t sunk = 0;
+    size_t dropped = 0;
+};
+
+enum class OfftrackAction { Keep, Sunk, Drop };
+
+OfftrackAction sanitize_offtrack_triangle(const PavedSurfaceGrid& grid, RawColTriangle& t) {
+    constexpr float kCoplanarEps = 0.002f;      // 2 mm nearly-coplanar / float rounding band
+    constexpr float kMaxIntrudeAbove = 0.75f;   // 75 cm ceiling stays well below real bridges/tunnels
+    constexpr float kFullyCoveredBelow = 0.25f; // 25 cm depth for redundant sheets tucked under road
+    constexpr float kMaxSinkExcess = 0.08f;     // sink gentle overlaps; drop higher spanning chords
+    constexpr float kSinkMargin = 0.015f;       // 1.5 cm clearance below paved surface
+
+    static constexpr std::array<std::array<float, 3>, 4> kInteriorWeights = {{
+        {1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f},
+        {4.0f / 6.0f, 1.0f / 6.0f, 1.0f / 6.0f},
+        {1.0f / 6.0f, 4.0f / 6.0f, 1.0f / 6.0f},
+        {1.0f / 6.0f, 1.0f / 6.0f, 4.0f / 6.0f},
+    }};
+
+    if (!grid.overlaps_any_cell(t.v)) return OfftrackAction::Keep;
+
+    bool all_covered = true;
+    for (int k = 0; k < 3 && all_covered; ++k) {
+        if (!grid.query_near(t.v[k], kFullyCoveredBelow, kMaxIntrudeAbove)) all_covered = false;
+    }
+    for (const auto& w : kInteriorWeights) {
+        if (!all_covered) break;
+        if (!grid.query_near(bary_mix(t.v, w[0], w[1], w[2]), kFullyCoveredBelow, kMaxIntrudeAbove))
+            all_covered = false;
+    }
+    if (all_covered) return OfftrackAction::Drop;
+
+    bool any_interior_intrudes = false;
+    for (const auto& w : kInteriorWeights) {
+        if (grid.query_near(bary_mix(t.v, w[0], w[1], w[2]), kCoplanarEps, kMaxIntrudeAbove)) {
+            any_interior_intrudes = true;
+            break;
+        }
+    }
+
+    // Clamp vertices intruding above paved surfaces without disturbing clean shared border seams.
+    bool modified = false;
+    std::array<Vec3, 3> adj = t.v;
+    for (int k = 0; k < 3; ++k) {
+        const std::optional<PavedHit> hit = grid.query_near(adj[k], kCoplanarEps, kMaxIntrudeAbove);
+        if (!hit) continue;
+        if (adj[k].y - hit->y > kCoplanarEps || hit->strict_interior || any_interior_intrudes) {
+            adj[k].y = std::min(adj[k].y, hit->y - kSinkMargin);
+            modified = true;
+        }
+    }
+    if (modified) {
+        std::array<Vec3, 3> oriented{};
+        if (!orient_walkable_triangle(adj[0], adj[1], adj[2], oriented)) return OfftrackAction::Drop;
+        t.v = oriented;
+    }
+
+    bool intrudes = false;
+    float max_excess = 0.0f;
+    for (const auto& w : kInteriorWeights) {
+        const Vec3 p = bary_mix(t.v, w[0], w[1], w[2]);
+        if (const std::optional<PavedHit> hit = grid.query_near(p, kCoplanarEps, kMaxIntrudeAbove)) {
+            intrudes = true;
+            max_excess = std::max(max_excess, p.y - hit->y);
+        }
+    }
+    for (int e = 0; e < 3; ++e) {
+        const Vec3& a = t.v[size_t(e)];
+        const Vec3& b = t.v[size_t((e + 1) % 3)];
+        const float elen = std::hypot(b.x - a.x, b.z - a.z);
+        const int steps = elen > 12.0f ? std::min(16, int(std::ceil(elen / 4.0f))) : 4;
+        for (int s = 1; s < steps; ++s) {
+            const float frac = float(s) / float(steps);
+            const Vec3 p{a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac, a.z + (b.z - a.z) * frac};
+            if (const std::optional<PavedHit> hit = grid.query_near(p, kCoplanarEps, kMaxIntrudeAbove)) {
+                const float ex = p.y - hit->y;
+                if (ex > kCoplanarEps || hit->strict_interior) {
+                    intrudes = true;
+                    max_excess = std::max(max_excess, ex);
+                }
+            }
+        }
+    }
+
+    if (intrudes) {
+        if (max_excess > kMaxSinkExcess) return OfftrackAction::Drop;
+        const float sink = std::max(0.0f, max_excess) + kSinkMargin;
+        for (Vec3& v : t.v) v.y -= sink;
+        modified = true;
+    }
+    return modified ? OfftrackAction::Sunk : OfftrackAction::Keep;
+}
+
+// Prevents nearly-coplanar off-track triangles (grass/gravel/dirt/snow) from winning
+// downward raycasts over paved track surfaces (asphalt/pit/curb/concrete) while preserving
+// clean seam edges, off-track runoffs, and multi-level bridges/tunnels.
+OfftrackCleanupStats resolve_offtrack_overlaps(std::vector<RawColTriangle>& tris) {
+    OfftrackCleanupStats stats;
+    std::vector<size_t> paved_idx;
+    paved_idx.reserve(tris.size());
+    bool any_soft = false;
+    for (size_t i = 0; i < tris.size(); ++i) {
+        if (is_paved_col_surface(tris[i].bits, tris[i].kind)) paved_idx.push_back(i);
+        else if (is_soft_offtrack_col_surface(tris[i].bits, tris[i].kind)) any_soft = true;
+    }
+    if (paved_idx.empty() || !any_soft) return stats;
+
+    const PavedSurfaceGrid grid = PavedSurfaceGrid::build(tris, paved_idx);
+    if (!grid.valid()) return stats;
+
+    std::vector<u8> drop(tris.size(), 0);
+    for (size_t ti = 0; ti < tris.size(); ++ti) {
+        if (!is_soft_offtrack_col_surface(tris[ti].bits, tris[ti].kind)) continue;
+        const OfftrackAction action = sanitize_offtrack_triangle(grid, tris[ti]);
+        if (action == OfftrackAction::Drop) {
+            drop[ti] = 1;
+            ++stats.dropped;
+        } else if (action == OfftrackAction::Sunk) {
+            ++stats.sunk;
+        }
+    }
+
+    if (stats.dropped > 0) {
+        size_t dst = 0;
+        for (size_t i = 0; i < tris.size(); ++i) {
+            if (!drop[i]) {
+                if (dst != i) tris[dst] = tris[i];
+                ++dst;
+            }
+        }
+        tris.resize(dst);
+    }
+    return stats;
+}
+
+void build_col_runway(std::vector<RawColTriangle>& raw_tris, Runway& road, const std::string& course_name) {
+    road.vertices.clear();
+    road.triangles.clear();
+    if (raw_tris.empty()) return;
+
+    const OfftrackCleanupStats cleanup = resolve_offtrack_overlaps(raw_tris);
+
+    // Order paved track surfaces before off-track surfaces so exact coplanar ties in
+    // RoadGround::test_cluster() and Runway::height_at() always resolve to the racing surface.
+    std::stable_sort(raw_tris.begin(), raw_tris.end(), [](const RawColTriangle& a, const RawColTriangle& b) {
+        return col_surface_priority(a.bits, a.kind) < col_surface_priority(b.bits, b.kind);
+    });
+
+    struct ColVertexKey {
+        u32 bx = 0, by = 0, bz = 0;
+        bool operator==(const ColVertexKey&) const = default;
+    };
+    struct ColVertexKeyHash {
+        size_t operator()(const ColVertexKey& k) const noexcept {
+            u64 h = (u64(k.bx) << 32) ^ u64(k.by);
+            h ^= u64(k.bz) * 0x9e3779b97f4a7c15ULL;
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            h *= 0xc4ceb9fe1a85ec53ULL;
+            h ^= h >> 33;
+            return size_t(h);
+        }
+    };
+    struct ColTriKey {
+        u16 a = 0, b = 0, c = 0;
+        bool operator==(const ColTriKey&) const = default;
+    };
+    struct ColTriKeyHash {
+        size_t operator()(const ColTriKey& k) const noexcept {
+            u64 h = (u64(k.a) << 32) | (u64(k.b) << 16) | u64(k.c);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return size_t(h);
+        }
+    };
+
+    const size_t est_tris = std::min<size_t>(raw_tris.size(), 0xFFFFu);
+    road.triangles.reserve(est_tris);
+    road.vertices.reserve(std::min<size_t>(est_tris, 0xFFFFu));
+
+    std::unordered_map<ColVertexKey, u16, ColVertexKeyHash> vert_map;
+    vert_map.reserve(est_tris);
+    std::unordered_set<ColTriKey, ColTriKeyHash> seen_tris;
+    seen_tris.reserve(est_tris);
+
+    size_t dup_tris = 0;
+    for (const RawColTriangle& rt : raw_tris) {
+        Vec3 pos[3];
+        ColVertexKey keys[3];
+        for (int k = 0; k < 3; ++k) {
+            pos[k] = canonicalize_vec3(rt.v[k]);
+            keys[k] = {float_bits(pos[k].x), float_bits(pos[k].y), float_bits(pos[k].z)};
+        }
+        if (keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0]) continue;
+
+        u16 idx[3] = {0, 0, 0};
+        bool found[3] = {false, false, false};
+        size_t new_verts = 0;
+        for (int k = 0; k < 3; ++k) {
+            const auto it = vert_map.find(keys[k]);
+            if (it != vert_map.end()) {
+                idx[k] = it->second;
+                found[k] = true;
+            } else {
+                ++new_verts;
+            }
+        }
+
+        if (new_verts == 0) {
+            std::array<u16, 3> sorted_v = {idx[0], idx[1], idx[2]};
+            std::sort(sorted_v.begin(), sorted_v.end());
+            if (seen_tris.find(ColTriKey{sorted_v[0], sorted_v[1], sorted_v[2]}) != seen_tris.end()) {
+                ++dup_tris;
+                continue;
+            }
+        }
+
+        if (road.triangles.size() >= 0xFFFFu || road.vertices.size() + new_verts > 0xFFFFu) {
+            throw FormatError("glTF course: collision mesh exceeds 65535 vertices/triangles (decimate COL_* meshes)");
+        }
+
+        for (int k = 0; k < 3; ++k) {
+            if (!found[k]) {
+                const u16 vi = u16(road.vertices.size());
+                road.vertices.push_back({pos[k], -1, 255, 127});
+                vert_map.emplace(keys[k], vi);
+                idx[k] = vi;
+            }
+        }
+
+        std::array<u16, 3> sorted_v = {idx[0], idx[1], idx[2]};
+        std::sort(sorted_v.begin(), sorted_v.end());
+        seen_tris.insert(ColTriKey{sorted_v[0], sorted_v[1], sorted_v[2]});
+
+        Runway::Triangle tri;
+        tri.v = {idx[0], idx[1], idx[2]};
+        tri.bits = rt.bits;
+        tri.kind = rt.kind;
+        tri.flags = 0;
+        road.triangles.push_back(tri);
+    }
+
+    if (cleanup.sunk > 0 || cleanup.dropped > 0 || dup_tris > 0) {
+        LOG_INFO("glTF course %s: collision cleanup (%zu verts, %zu tris; sunk %zu / dropped %zu overlapping off-track tris, %zu duplicate tris)",
+                 course_name.c_str(), road.vertices.size(), road.triangles.size(), cleanup.sunk, cleanup.dropped, dup_tris);
+    }
 }
 
 // Extracts raw world-space triangles from a glTF mesh under `world`.
@@ -1177,6 +1629,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     std::vector<CpMarker> cp_markers;
     std::vector<AiMarker> ai_markers;
     std::vector<AiSample> ai_mesh_samples;
+    std::vector<RawColTriangle> raw_col_tris;
     std::vector<std::array<Vec3, 3>> wall_tris;
 
     struct SectorKey {
@@ -1569,28 +2022,13 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 const auto [bits, kind] = classify_col_surface(uname);
                 std::vector<std::array<Vec3, 3>> tris;
                 extract_mesh_triangles(g, mesh_idx, world, tris);
+                raw_col_tris.reserve(raw_col_tris.size() + tris.size());
                 for (const auto& tri : tris) {
-                    const Vec3 &a = tri[0], &b = tri[1], &c = tri[2];
-                    if (!is_finite(a) || !is_finite(b) || !is_finite(c)) continue;
-                    const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
-                    const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
-                    const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (!std::isfinite(nl) || nl < 1e-6f || std::fabs(ny / nl) < 0.05f) continue; // skip degenerate, non-finite, or vertical skirts
-                    if (out.road.vertices.size() + 3 > 0xFFFF || out.road.triangles.size() + 1 > 0xFFFF)
-                        throw FormatError("glTF course: collision mesh exceeds 65535 vertices/triangles (decimate COL_* meshes)");
-                    const u16 v0 = u16(out.road.vertices.size());
-                    out.road.vertices.push_back({a, -1, 255, 127});
-                    out.road.vertices.push_back({b, -1, 255, 127});
-                    out.road.vertices.push_back({c, -1, 255, 127});
-                    Runway::Triangle rt;
-                    // GT4 RNW4 requires (b - a) x (c - a) pointing +Y
-                    rt.v = ny >= 0.0f ? std::array<u16, 3>{v0, u16(v0 + 1), u16(v0 + 2)}
-                                      : std::array<u16, 3>{v0, u16(v0 + 2), u16(v0 + 1)};
+                    RawColTriangle rt;
+                    if (!orient_walkable_triangle(tri[0], tri[1], tri[2], rt.v)) continue;
                     rt.bits = bits;
                     rt.kind = kind;
-                    rt.flags = 0;
-                    out.road.triangles.push_back(rt);
+                    raw_col_tris.push_back(rt);
                 }
             }
         } else if (starts_with(uname, "WALL_")) {
@@ -1742,6 +2180,10 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         out.scenery.meshes.push_back(std::move(bm));
     }
     blended_scenery_meshes.clear();
+
+    build_col_runway(raw_col_tris, out.road, name);
+    raw_col_tris.clear();
+    raw_col_tris.shrink_to_fit();
 
     if (out.road.triangles.empty())
         throw FormatError("glTF course '" + name + "' has no collision road (name road meshes COL_ASPHALT, COL_GRASS, etc.)");
@@ -2102,9 +2544,9 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     out.env0 = make_synthetic_env0(def);
     out.env = gt3r::race::SunParams::from_env0(out.env0);
 
-    LOG_INFO("glTF course %s: %zu scenery meshes (%zu prims from %zu nodes), %zu textures, %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
+    LOG_INFO("glTF course %s: %zu scenery meshes (%zu prims from %zu nodes), %zu textures, %zu road verts, %zu road tris, %zu wall verts, %zu checkpoints, %zu grid slots, length %.0f m",
              name.c_str(), out.scenery.meshes.size(), scenery_primitives, scenery_source_nodes,
-             out.scenery.textures.size(), out.road.triangles.size(),
+             out.scenery.textures.size(), out.road.vertices.size(), out.road.triangles.size(),
              out.road.wall_vertices.size(), out.road.checkpoints.size(), out.road.grid.size(), out.road.length);
     return out;
 }

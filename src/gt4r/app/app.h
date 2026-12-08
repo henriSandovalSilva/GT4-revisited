@@ -424,7 +424,8 @@ bool started_by_launcher();
 std::unique_ptr<Screen> make_setup_screen();
 std::unique_ptr<Screen> make_hub_screen(bool developer = false); // developer: its Developer tools
 // Quick race (screen_quick_race.cpp): any event of the game with any car, nothing saved. Throws FormatError without the disc's lists.
-std::unique_ptr<Screen> make_quick_race_screen(App& app);
+// When `mods_time_trial` is true, opens directly into a solo Time Trial pre-filtered with installed AC/mod tracks and cars.
+std::unique_ptr<Screen> make_quick_race_screen(App& app, bool mods_time_trial = false);
 // --sweep: the races of a list run one after another in this window, a picture of each
 // (screen_sweep.cpp).
 std::unique_ptr<Screen> make_sweep_screen(const std::string& list, const std::string& out);

@@ -14,8 +14,15 @@ from typing import Dict, List, Tuple
 from PIL import Image
 
 from tools.ac2gt4.__main__ import main as cli_main
-from tools.ac2gt4.acd_parser import apply_turbo_boost, load_car_data, pack_acd_bytes, unpack_acd_bytes
-from tools.ac2gt4.ini_gen import DEFAULT_CAR_DONOR, normalize_car_donor
+from tools.ac2gt4.acd_parser import (
+    _format_tire_size,
+    apply_turbo_boost,
+    infer_car_brand,
+    load_car_data,
+    pack_acd_bytes,
+    unpack_acd_bytes,
+)
+from tools.ac2gt4.ini_gen import DEFAULT_CAR_DONOR, normalize_car_donor, select_car_donor
 from tools.ac2gt4.ai_parser import (
     AiPoint,
     generate_checkpoints_from_ai_line,
@@ -24,9 +31,11 @@ from tools.ac2gt4.ai_parser import (
     write_fast_lane_bytes,
 )
 from tools.ac2gt4.glb_writer import (
+    MAX_COL_TRIANGLES,
     MAX_COL_VERTICES,
     convert_car_kn5_to_glb,
     convert_track_kn5_to_glb,
+    parse_ext_config_hide_patterns,
     parse_surfaces_ini_text,
 )
 from tools.ac2gt4.kn5_parser import (
@@ -448,44 +457,59 @@ class TestAc2Gt4(unittest.TestCase):
             self.assertIn("COL_GRASS_1GRS-CUT-A_01", names)
 
     def test_col_decimation_enforces_65535_vertex_ceiling(self) -> None:
-        # Build a continuous 120x120 flat road grid = 28,800 non-degenerate triangles (> 21,845 ceiling)
-        nx, nz = 120, 120
-        positions: List[Tuple[float, float, float]] = []
-        for iz in range(nz + 1):
-            for ix in range(nx + 1):
-                positions.append((float(ix), 0.0, float(iz)))
-        indices: List[int] = []
-        stride = nx + 1
-        for iz in range(nz):
-            for ix in range(nx):
-                v0 = iz * stride + ix
-                v1 = v0 + 1
-                v2 = v0 + stride
-                v3 = v2 + 1
-                indices.extend((v0, v2, v1, v1, v2, v3))
+        def _make_grid(nx: int, nz: int, name: str = "1ROAD_HEAVY") -> Kn5Node:
+            positions: List[Tuple[float, float, float]] = []
+            for iz in range(nz + 1):
+                for ix in range(nx + 1):
+                    # Gentle realistic crest in Y to verify smoothness is preserved
+                    y = 0.5 * math.sin(ix * 0.03)
+                    positions.append((float(ix), y, float(iz)))
+            indices: List[int] = []
+            stride = nx + 1
+            for iz in range(nz):
+                for ix in range(nx):
+                    v0 = iz * stride + ix
+                    v1 = v0 + 1
+                    v2 = v0 + stride
+                    v3 = v2 + 1
+                    indices.extend((v0, v2, v1, v1, v2, v3))
+            return Kn5Node(
+                node_class=2,
+                name=name,
+                is_visible=False,
+                is_renderable=False,
+                positions=positions,
+                normals=[(0.0, 1.0, 0.0)] * len(positions),
+                uvs=[(0.0, 0.0)] * len(positions),
+                indices=indices,
+            )
 
-        heavy_road = Kn5Node(
-            node_class=2,
-            name="1ROAD_HEAVY",
-            is_visible=False,
-            is_renderable=False,
-            positions=positions,
-            normals=[(0.0, 1.0, 0.0)] * len(positions),
-            uvs=[(0.0, 0.0)] * len(positions),
-            indices=indices,
-        )
-        root = Kn5Node(
-            node_class=1,
-            name="ROOT",
-            children=[heavy_road, _quad_mesh("VIS_BUILDING", -1)],
-        )
-        kn5 = Kn5File(version=5, textures=[], materials=[], root=root)
         with tempfile.TemporaryDirectory() as tmp:
+            # 1) 120x120 = 28,800 tris / 14,641 shared verts fits under the new 65,535 shared ceiling untouched!
+            kn5_med = Kn5File(
+                version=5,
+                textures=[],
+                materials=[],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_make_grid(120, 120), _quad_mesh("VIS_BUILDING", -1)]),
+            )
+            rep_med = convert_track_kn5_to_glb(kn5_med, Path(tmp) / "med.glb")
+            self.assertFalse(rep_med.col_decimated)
+            self.assertEqual(rep_med.col_triangles_after, 28800)
+            self.assertLessEqual(rep_med.col_vertices_after, MAX_COL_VERTICES)
+
+            # 2) 190x190 = 72,200 tris (> 65,535 ceiling) triggers manifold edge collapse with 0 holes!
+            kn5_heavy = Kn5File(
+                version=5,
+                textures=[],
+                materials=[],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_make_grid(190, 190), _quad_mesh("VIS_BUILDING", -1)]),
+            )
             glb_path = Path(tmp) / "heavy.glb"
-            rep = convert_track_kn5_to_glb(kn5, glb_path)
+            rep = convert_track_kn5_to_glb(kn5_heavy, glb_path)
             self.assertTrue(rep.col_decimated)
-            self.assertGreater(rep.col_triangles_after, 1000)
-            self.assertLessEqual(rep.col_triangles_after * 3, MAX_COL_VERTICES)
+            self.assertGreater(rep.col_triangles_after, 40000)
+            self.assertLessEqual(rep.col_triangles_after, MAX_COL_TRIANGLES)
+            self.assertLessEqual(rep.col_vertices_after, MAX_COL_VERTICES)
             self.assertTrue(any("65535" in w for w in rep.warnings))
 
             # Verify watertight topological coverage: sample interior points must hit COL_ASPHALT with 0 holes
@@ -512,21 +536,25 @@ class TestAc2Gt4(unittest.TestCase):
                     a, b, c = verts[idxs[k]], verts[idxs[k + 1]], verts[idxs[k + 2]]
                     tris.append(((a[0], a[2]), (b[0], b[2]), (c[0], c[2])))
 
+            import numpy as np
+
+            tri_arr = np.asarray(tris, dtype=np.float64)  # (T, 3, 2)
+            ax, az = tri_arr[:, 0, 0], tri_arr[:, 0, 1]
+            bx, bz = tri_arr[:, 1, 0], tri_arr[:, 1, 1]
+            cx, cz = tri_arr[:, 2, 0], tri_arr[:, 2, 1]
+
             def _hit_xz(px: float, pz: float) -> bool:
-                for (ax, az), (bx, bz), (cx, cz) in tris:
-                    d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz)
-                    d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz)
-                    d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az)
-                    has_neg = (d1 < -1e-4) or (d2 < -1e-4) or (d3 < -1e-4)
-                    has_pos = (d1 > 1e-4) or (d2 > 1e-4) or (d3 > 1e-4)
-                    if not (has_neg and has_pos):
-                        return True
-                return False
+                d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz)
+                d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz)
+                d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az)
+                has_neg = (d1 < -1e-4) | (d2 < -1e-4) | (d3 < -1e-4)
+                has_pos = (d1 > 1e-4) | (d2 > 1e-4) | (d3 > 1e-4)
+                return bool(np.any(~(has_neg & has_pos)))
 
             hits = 0
             total = 0
-            for gx in range(5, 116, 10):
-                for gz in range(5, 116, 10):
+            for gx in range(5, 185, 15):
+                for gz in range(5, 185, 15):
                     total += 1
                     if _hit_xz(float(gx) + 0.37, float(gz) + 0.61):
                         hits += 1
@@ -1224,6 +1252,414 @@ class TestAc2Gt4(unittest.TestCase):
             self.assertTrue(mats["add_decal"].get("doubleSided"))
             self.assertEqual(mats["Glass"].get("alphaMode"), "BLEND")
             self.assertTrue(mats["Glass"].get("doubleSided"))
+
+    def test_car_thumbnail_extraction_maker_inference_and_smart_donor(self) -> None:
+        from tools.ac2gt4.acd_parser import CarData
+
+        # Maker inference when ui_car.json brand is missing
+        self.assertEqual(infer_car_brand("", "Alfa Giulietta TCR", "t78_alfa_giulietta_tcr"), "Alfa Romeo")
+        self.assertEqual(infer_car_brand("", "i30 N TCR", "t78_i30n_tcr19"), "Hyundai")
+        self.assertEqual(infer_car_brand("", "VW Golf TCR", "t78_vw_golf_tcr"), "Volkswagen")
+        self.assertEqual(infer_car_brand("", "Cupra TCR", "t78_cupra_tcr"), "SEAT")
+        self.assertEqual(infer_car_brand("Mercedes", "AMG GT3", "trr_gt3_mercedes_amg_gt3_evo"), "Mercedes-Benz")
+
+        # Smart donor selection never puts formula_gran_turismo_04 on closed GT3/street/TCR/WRC cars
+        self.assertEqual(select_car_donor(CarData(folder_name="bmw_m4_gt3_acc", drive_type="FR")), "m3_gtr_alms_01")
+        self.assertEqual(select_car_donor(CarData(folder_name="ste_r8_v10_coupe_20", drive_type="AWD")), "rs6_avant_02")
+        self.assertEqual(select_car_donor(CarData(folder_name="tp_mclaren_f1gtr_longtail", name="McLaren F1 GTR", drive_type="MR")), "mclaren_f1_gtr_long_97")
+        self.assertEqual(select_car_donor(CarData(folder_name="t78_audi_rs3_lms", drive_type="FF")), "gathers_civic_98")
+        self.assertEqual(select_car_donor(CarData(folder_name="rw_toyota_yaris_2017_wrc", drive_type="AWD")), "impreza_wrc_03")
+        self.assertEqual(select_car_donor(CarData(folder_name="ferrari_248f1", drive_type="MR")), "formula_gran_turismo_04")
+        self.assertEqual(select_car_donor(CarData(folder_name="lotus_49", name="Lotus 49", drive_type="MR")), "formula_gran_turismo_04")
+
+        # End-to-end thumbnail center-crop (16:9 -> 5:3 250x150 PNG) + fallback skin preview + [dealer]
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            car_dir = root_tmp / "bmw_m4_gt3_acc"
+            (car_dir / "data").mkdir(parents=True)
+            (car_dir / "data" / "car.ini").write_text("[INFO]\nSCREEN_NAME=BMW M4 GT3\n[BASIC]\nTOTALMASS=1300\n", encoding="utf-8")
+            (car_dir / "data" / "drivetrain.ini").write_text("[TRACTION]\nTYPE=RWD\n[GEARS]\nCOUNT=6\nGEAR_1=3.0\nFINAL=3.5\n", encoding="utf-8")
+            kn5 = Kn5File(
+                version=6,
+                textures=[Kn5Texture("body.png", 1, _make_png(16, 16, (100, 100, 100, 255)))],
+                materials=[Kn5Material("paint", "ksPerPixel", 0, False, 0, textures=[Kn5TextureMapping("txDiffuse", 0, "body.png")])],
+                root=Kn5Node(node_class=1, name="ROOT", children=[_quad_mesh("BODY", 0)]),
+            )
+            (car_dir / "bmw_m4_gt3_acc.kn5").write_bytes(write_kn5_bytes(kn5))
+
+            # Chosen skin (default) has no preview; second skin has a 16:9 preview.jpg -> fallback must pick it!
+            s1 = car_dir / "skins" / "00_default"
+            s1.mkdir(parents=True)
+            (s1 / "body.png").write_bytes(_make_png(16, 16, (200, 20, 20, 255)))
+
+            s2 = car_dir / "skins" / "01_alt"
+            s2.mkdir(parents=True)
+            # 16:9 image (640x360): green center strip, red side margins (center-crop must keep green center!)
+            prev_im = Image.new("RGB", (640, 360), (220, 20, 20))
+            for y in range(360):
+                for x in range(100, 540):
+                    prev_im.putpixel((x, y), (30, 200, 40))
+            prev_im.save(s2 / "preview.jpg", format="JPEG", quality=95)
+
+            out_dir = root_tmp / "out_m4"
+            rc = cli_main(["car", str(car_dir), "-o", str(out_dir)])
+            self.assertEqual(rc, 0)
+
+            thumb_path = out_dir / "cars" / "bmw_m4_gt3_acc_thumb.png"
+            self.assertTrue(thumb_path.is_file())
+            with Image.open(thumb_path) as tim:
+                self.assertEqual(tim.size, (250, 150))
+                self.assertEqual(tim.mode, "RGB")
+                r, g, b = tim.getpixel((125, 75))
+                self.assertGreater(g, 170)
+                self.assertLess(r, 60)
+
+            ini_text = (out_dir / "cars" / "bmw_m4_gt3_acc.ini").read_text(encoding="utf-8")
+            self.assertIn("donor = m3_gtr_alms_01", ini_text)
+            self.assertIn("maker = BMW", ini_text)
+            self.assertIn("[dealer]", ini_text)
+            self.assertIn("thumb = cars/bmw_m4_gt3_acc_thumb.png", ini_text)
+            self.assertIn("picture = cars/bmw_m4_gt3_acc_thumb.png", ini_text)
+
+    def test_car_wheel_recentering_body_dims_and_exact_tire_radius(self) -> None:
+        # 1) Tire size formatter accepts aspect >= 5 and tenths of an inch, keeping R within <= 1.5 mm
+        def _parse_r(size_str: str) -> float:
+            w_s, rest = size_str.split("/")
+            a_s, d_s = rest.split("R")
+            w_mm, a_pct, d_in = int(w_s), int(a_s), float(d_s)
+            self.assertEqual(w_mm % 5, 0)
+            self.assertEqual(a_pct % 5, 0)
+            self.assertGreaterEqual(a_pct, 5)
+            self.assertLessEqual(a_pct, 100)
+            di = int(round(d_in * 10))
+            self.assertGreaterEqual(di, 100)
+            self.assertLessEqual(di, 255)
+            return (d_in * 0.0254) * 0.5 + (w_mm / 1000.0) * (a_pct / 100.0)
+
+        for w_m, r_m, rim_m in (
+            (0.305, 0.340, 0.315),   # GTR Rocket Bunny huge visual rim -> needs aspect < 20 & decimal rim
+            (0.315, 0.355, 0.305),   # Audi RS6 GT huge visual rim
+            (0.305, 0.360, 0.2286),  # F1 18-inch
+            (0.245, 0.320, 0.2286),  # TCR 18-inch
+        ):
+            sz = _format_tire_size(w_m, r_m, rim_m)
+            self.assertIsNotNone(sz)
+            assert sz is not None
+            actual_r = _parse_r(sz)
+            self.assertLessEqual(abs(actual_r - r_m), 0.0015, f"{sz} gave R={actual_r:.4f} vs target {r_m:.4f}")
+
+        # 2) Build a 3D car with 4 offset wheels: wheelbase=2.80m centered at Z=+0.35m, ground at Y=-0.12m
+        def _box_mesh(name: str, x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) -> Kn5Node:
+            pts = [
+                (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+                (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+            ]
+            idxs = [
+                0, 1, 2, 0, 2, 3,  4, 6, 5, 4, 7, 6,
+                0, 4, 5, 0, 5, 1,  3, 2, 6, 3, 6, 7,
+                0, 3, 7, 0, 7, 4,  1, 5, 6, 1, 6, 2,
+            ]
+            return Kn5Node(
+                node_class=2, name=name, material_id=-1,
+                positions=pts, normals=[(0.0, 1.0, 0.0)] * 8, uvs=[(0.0, 0.0)] * 8, indices=idxs,
+            )
+
+        z_mid = 0.35
+        y_gnd = -0.12
+        r_wh = 0.33
+        zf, zr = z_mid + 1.40, z_mid - 1.40  # wheelbase = 2.80 m
+        xf, xr = 0.81, 0.83                  # front_track = 1.62 m, rear_track = 1.66 m
+
+        def _wheel_node(name: str, cx: float, cz: float) -> Kn5Node:
+            return Kn5Node(
+                node_class=1,
+                name=name,
+                children=[_box_mesh(f"{name}_mesh", cx - 0.14, cx + 0.14, y_gnd, y_gnd + 2 * r_wh, cz - r_wh, cz + r_wh)],
+            )
+
+        body_box = _box_mesh("CHASSIS", -0.95, 0.95, y_gnd + 0.08, y_gnd + 1.32, z_mid - 2.25, z_mid + 2.25)
+        steer = Kn5Node(
+            node_class=1,
+            name="STEER_HR",
+            matrix=_translation_mat4(0.35, y_gnd + 0.72, z_mid + 0.25),
+            children=[_quad_mesh("steer_rim", -1, size=0.28)],
+        )
+        cockpit = Kn5Node(
+            node_class=1,
+            name="COCKPIT_HR",
+            children=[_quad_mesh("dash", -1, y=y_gnd + 0.65, size=0.5), steer],
+        )
+        root = Kn5Node(
+            node_class=1,
+            name="ROOT",
+            children=[
+                body_box,
+                cockpit,
+                _wheel_node("WHEEL_LF", +xf, zf),
+                _wheel_node("WHEEL_RF", -xf, zf),
+                _wheel_node("WHEEL_LR", +xr, zr),
+                _wheel_node("WHEEL_RR", -xr, zr),
+            ],
+        )
+        kn5 = Kn5File(version=6, textures=[], materials=[], root=root)
+        kn5_lod1 = Kn5File(
+            version=6, textures=[], materials=[],
+            root=Kn5Node(node_class=1, name="ROOT_LOD1", children=[_box_mesh("LOD1_BODY", -0.95, 0.95, y_gnd + 0.08, y_gnd + 1.32, z_mid - 2.25, z_mid + 2.25)]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            car_dir = root_tmp / "gt3_offset_test"
+            (car_dir / "data").mkdir(parents=True)
+            (car_dir / "data" / "car.ini").write_text(
+                f"[INFO]\nSCREEN_NAME=Offset GT3\n[BASIC]\nTOTALMASS=1260\n"
+                f"[GRAPHICS]\nDRIVEREYES=0.35,{y_gnd + 0.98:.3f},{z_mid - 0.15:.3f}\n",
+                encoding="utf-8",
+            )
+            (car_dir / "data" / "suspensions.ini").write_text(
+                "[BASIC]\nWHEELBASE=2.800\nCG_LOCATION=0.47\n[FRONT]\nTRACK=1.62\n[REAR]\nTRACK=1.66\n",
+                encoding="utf-8",
+            )
+            (car_dir / "gt3_offset_test.kn5").write_bytes(write_kn5_bytes(kn5))
+            (car_dir / "gt3_offset_test_lod_b.kn5").write_bytes(write_kn5_bytes(kn5_lod1))
+
+            out_dir = root_tmp / "out_gt3"
+            rc = cli_main(["car", str(car_dir), "-o", str(out_dir)])
+            self.assertEqual(rc, 0)
+
+            doc, _ = _parse_glb_chunks((out_dir / "cars" / "gt3_offset_test.glb").read_bytes())
+            nodes_by_name = {n["name"]: n for n in doc["nodes"]}
+            # Steering wheel & body & lod1 must all be shifted by (0, +0.12, -0.35)
+            steer_m = nodes_by_name["steering_wheel"]["matrix"]
+            self.assertAlmostEqual(steer_m[13], 0.72, places=3)
+            self.assertAlmostEqual(steer_m[14], 0.25, places=3)
+            body_m = nodes_by_name["CHASSIS"]["matrix"]
+            self.assertAlmostEqual(body_m[13], 0.12, places=3)
+            self.assertAlmostEqual(body_m[14], -0.35, places=3)
+            lod1_child = doc["nodes"][nodes_by_name["lod1"]["children"][0]]
+            self.assertAlmostEqual(lod1_child["matrix"][13], 0.12, places=3)
+            self.assertAlmostEqual(lod1_child["matrix"][14], -0.35, places=3)
+
+            ini_text = (out_dir / "cars" / "gt3_offset_test.ini").read_text(encoding="utf-8")
+            self.assertIn("wheelbase_mm = 2800", ini_text)
+            self.assertIn("front_track_mm = 1620", ini_text)
+            self.assertIn("rear_track_mm = 1660", ini_text)
+            self.assertIn("front_weight_pct = 47", ini_text)
+            self.assertIn("length_mm = 4500", ini_text)
+            self.assertIn("width_mm = 1900", ini_text)
+            self.assertIn("height_mm = 1320", ini_text)
+            self.assertIn("ride_height_mm = 80", ini_text)
+            # Seat shifted by (0, +0.12, -0.35) -> (0.350, 0.980, -0.150)
+            self.assertIn("seat = 0.350, 0.980, -0.150", ini_text)
+
+    def test_car_cockpit_strip_belts_lr_vetri_and_seat_clearance(self) -> None:
+        from tools.ac2gt4.acd_parser import CarData
+
+        def _vertical_quad_z(name: str, z: float, x0: float, x1: float, y0: float, y1: float, mat_id: int = 0) -> Kn5Node:
+            return Kn5Node(
+                node_class=2, name=name, material_id=mat_id,
+                positions=[(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)],
+                normals=[(0.0, 0.0, 1.0)] * 4,
+                uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                indices=[0, 1, 2, 0, 2, 3],
+            )
+
+        mat_opaque = Kn5Material("carbon", "ksPerPixel", 0, False, 0)
+        mat_vetri = Kn5Material("VETRI_EXT", "ksPerPixelReflection", 1, False, 0)
+
+        # Backrest at z = -0.23 (only 0.03 m behind seat at z = -0.20!)
+        # Nose/cowling wall at z = +0.80 covering y in [0.50, 0.72] (blocks seat at y = 0.67!)
+        cockpit_hr = Kn5Node(
+            node_class=1,
+            name="COCKPIT_HR",
+            children=[
+                _vertical_quad_z("SEAT_BACK", z=-0.23, x0=-0.3, x1=0.3, y0=0.3, y1=1.0, mat_id=0),
+                _quad_mesh("CINTURE_ON_0", 0, y=0.6, size=0.3),
+                _quad_mesh("GEO_CINTURE_ON_1", 0, y=0.6, size=0.3),
+                _quad_mesh("BELT_ON_L", 0, y=0.6, size=0.3),
+            ],
+        )
+        root = Kn5Node(
+            node_class=1,
+            name="ROOT",
+            children=[
+                _vertical_quad_z("NOSE_CONE", z=0.80, x0=-0.25, x1=0.25, y0=0.50, y1=0.72, mat_id=0),
+                _quad_mesh("WINDSCREEN_VETRI", 1, y=1.0, size=1.0),
+                _quad_mesh("ALFA_CPITPARTS_LR_SUB0", 0, y=0.5, size=0.5),
+                cockpit_hr,
+            ],
+        )
+        kn5 = Kn5File(version=6, textures=[], materials=[mat_opaque, mat_vetri], root=root)
+        cd = CarData(folder_name="f1_cockpit_test", driver_eyes=(0.0, 0.67, -0.20))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "cockpit.glb"
+            rep = convert_car_kn5_to_glb(kn5, glb_path, car_data=cd)
+            doc, _ = _parse_glb_chunks(glb_path.read_bytes())
+            names = {n["name"] for n in doc["nodes"]}
+
+            # Floating belts and duplicate CPITPARTS_LR stripped
+            self.assertNotIn("CINTURE_ON_0", names)
+            self.assertNotIn("GEO_CINTURE_ON_1", names)
+            self.assertNotIn("BELT_ON_L", names)
+            self.assertNotIn("ALFA_CPITPARTS_LR_SUB0", names)
+
+            # "vetri" recognized as glass + doubleSided
+            vetri_mat = next(m for m in doc["materials"] if m["name"].startswith("VETRI_EXT"))
+            self.assertTrue(vetri_mat["name"].endswith("_glass"))
+            self.assertTrue(vetri_mat.get("doubleSided"))
+
+            # Seat automatically nudged forward (>= 0.18 m from backrest at z=-0.23 -> z >= -0.05)
+            # AND lifted above nose at y=0.72 -> y > 0.72!
+            self.assertIsNotNone(rep.car_geometry)
+            assert rep.car_geometry is not None and rep.car_geometry.adjusted_seat is not None
+            sx, sy, sz = rep.car_geometry.adjusted_seat
+            self.assertGreaterEqual(sz - (-0.23), 0.179, f"Expected >= 0.18m backrest clearance, got z={sz}")
+            self.assertGreater(sy, 0.72, f"Expected seat lifted above nose y=0.72, got y={sy}")
+
+    def test_track_no_grass_bridges_wall_collider_pruning_and_multilayer_bake(self) -> None:
+        # 1) Road strip along X in [0..40], Z in [-6..+6] at y=0.0,
+        #    with a bridging COL_GRASS triangle spanning across Z=-10..+10 at y=+0.25 (ABOVE asphalt!)
+        #    and a valid off-track COL_GRASS quad at Z=[+12..+24] at y=-0.02.
+        road = Kn5Node(
+            node_class=2, name="1ROAD_MAIN", material_id=0,
+            positions=[(0.0, 0.0, -6.0), (40.0, 0.0, -6.0), (40.0, 0.0, 6.0), (0.0, 0.0, 6.0)],
+            normals=[(0.0, 1.0, 0.0)] * 4, uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            indices=[0, 2, 1, 0, 3, 2],
+        )
+        grass_bridge = Kn5Node(
+            node_class=2, name="1GRASS_BRIDGE", material_id=-1, is_visible=False, is_renderable=False,
+            positions=[(5.0, 0.25, -10.0), (35.0, 0.25, -10.0), (20.0, 0.25, 10.0)],
+            normals=[(0.0, 1.0, 0.0)] * 3, uvs=[(0.0, 0.0)] * 3,
+            indices=[0, 2, 1],
+        )
+        grass_safe = Kn5Node(
+            node_class=2, name="1GRASS_SIDE", material_id=-1, is_visible=False, is_renderable=False,
+            positions=[(0.0, -0.02, 12.0), (40.0, -0.02, 12.0), (40.0, -0.02, 24.0), (0.0, -0.02, 24.0)],
+            normals=[(0.0, 1.0, 0.0)] * 4, uvs=[(0.0, 0.0)] * 4,
+            indices=[0, 2, 1, 0, 3, 2],
+        )
+
+        # 2) ksMultilayer_fresnel_nm material: flat gray txDiffuse, split R/G txMask, textured txDetailR & txDetailG
+        diff_im = Image.new("RGB", (64, 64), (160, 160, 160))
+        mask_im = Image.new("RGBA", (64, 64), (255, 0, 0, 0))
+        for y in range(64):
+            for x in range(32, 64):
+                mask_im.putpixel((x, y), (0, 255, 0, 0))
+        det_r_im = Image.new("RGB", (32, 32), (220, 40, 40))
+        det_g_im = Image.new("RGB", (32, 32), (40, 220, 40))
+        for y in range(32):
+            for x in range(32):
+                if (x + y) % 2 == 0:
+                    det_r_im.putpixel((x, y), (140, 20, 20))
+                    det_g_im.putpixel((x, y), (20, 140, 20))
+
+        def _im_bytes(im: Image.Image) -> bytes:
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            return b.getvalue()
+
+        mat_ml = Kn5Material(
+            name="ROADA",
+            shader="ksMultilayer_fresnel_nm",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+            properties=[
+                Kn5MaterialProperty("multR", 2.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                Kn5MaterialProperty("multG", 2.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                Kn5MaterialProperty("magicMult", 1.5, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+            ],
+            textures=[
+                Kn5TextureMapping("txDiffuse", 0, "road_macro.png"),
+                Kn5TextureMapping("txMask", 1, "road_mask.png"),
+                Kn5TextureMapping("txDetailR", 2, "det_r.png"),
+                Kn5TextureMapping("txDetailG", 3, "det_g.png"),
+            ],
+        )
+        mat_bb = Kn5Material(name="bbGrass_mat", shader="ksGrass", blend_mode=0, alpha_tested=True, depth_mode=0)
+        mat_plain = Kn5Material(name="props", shader="ksPerPixel", blend_mode=0, alpha_tested=False, depth_mode=0)
+
+        # 3) Dedicated wall collider (6 tris) vs heavy visual wall (should prefer dedicated collider!)
+        ded_wall = Kn5Node(
+            node_class=2, name="1WALL_COLLIDER_00", is_visible=False, is_renderable=False,
+            positions=[(float(i), 0.0, 8.0) for i in range(8)] + [(float(i), 1.0, 8.0) for i in range(8)],
+            normals=[(0.0, 0.0, -1.0)] * 16, uvs=[(0.0, 0.0)] * 16,
+            indices=[0, 1, 9, 0, 9, 8,  1, 2, 10, 1, 10, 9,  2, 3, 11, 2, 11, 10],
+        )
+        vis_wall = _quad_mesh("1WALL_TYRES_VIS", 2, y=0.5, size=10.0)
+
+        # 4) Scenery clutter to prune + ext_config HIDE mesh
+        kslayer4 = Kn5Node(node_class=1, name="KSLAYER4", children=[_quad_mesh("TINY_CONE", 2, size=1.0)])
+        hide_pats = parse_ext_config_hide_patterns(
+            "[MODEL_REPLACEMENT_0]\nHIDE = DUP_SIGN_*\n"
+            "[MESH_ADJUSTMENT_0]\nMESHES = OLD_POLE\nIS_ACTIVE = 0\n"
+        )
+        root = Kn5Node(
+            node_class=1,
+            name="ROOT",
+            children=[
+                road,
+                grass_bridge,
+                grass_safe,
+                ded_wall,
+                vis_wall,
+                kslayer4,
+                _quad_mesh("GRASS_CARDS", 1, size=2.0),
+                _quad_mesh("heli_red_SUB0", 2, y=50.0, size=5.0),
+                _quad_mesh("MB_Sprinter_2014", 2, size=4.0),
+                _quad_mesh("DUP_SIGN_01", 2, size=2.0),
+                _quad_mesh("OLD_POLE", 2, size=1.0),
+                _quad_mesh("MAIN_GRANDSTAND", 2, y=3.0, size=15.0),
+            ],
+        )
+        kn5 = Kn5File(
+            version=5,
+            textures=[
+                Kn5Texture("road_macro.png", 1, _im_bytes(diff_im)),
+                Kn5Texture("road_mask.png", 1, _im_bytes(mask_im)),
+                Kn5Texture("det_r.png", 1, _im_bytes(det_r_im)),
+                Kn5Texture("det_g.png", 1, _im_bytes(det_g_im)),
+            ],
+            materials=[mat_ml, mat_bb, mat_plain],
+            root=root,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_pruned = Path(tmp) / "track_pruned.glb"
+            rep = convert_track_kn5_to_glb(kn5, glb_pruned, prune_scenery=True, hidden_mesh_patterns=hide_pats)
+            doc, bin_chunk = _parse_glb_chunks(glb_pruned.read_bytes())
+            names = {n["name"] for n in doc["nodes"]}
+
+            # Grass bridge over asphalt removed (only 2 safe grass tris survive, not 3!)
+            self.assertEqual(rep.col_triangles_after, 4)  # 2 road + 2 safe grass
+            self.assertIn("COL_ASPHALT", names)
+            self.assertIn("COL_GRASS", names)
+
+            # Dedicated wall collider chosen over visual wall
+            self.assertIn("WALL_1WALL_COLLIDER_00", names)
+
+            # Pruned clutter & ext_config HIDE removed; grandstand kept
+            self.assertGreaterEqual(rep.scenery_nodes_pruned, 6)
+            for gone in ("TINY_CONE", "GRASS_CARDS", "heli_red_SUB0", "MB_Sprinter_2014", "DUP_SIGN_01", "OLD_POLE"):
+                self.assertNotIn(gone, names)
+
+            # ksMultilayer_fresnel_nm baked distinct red-left vs green-right textured grain!
+            ml_mat = next(m for m in doc["materials"] if m["name"] == "ROADA")
+            ml_tex = ml_mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            ml_img = doc["images"][doc["textures"][ml_tex]["source"]]
+            self.assertTrue(ml_img["name"].endswith("__ml.png"))
+            bv = doc["bufferViews"][ml_img["bufferView"]]
+            with Image.open(io.BytesIO(bin_chunk[bv["byteOffset"] : bv["byteOffset"] + bv["byteLength"]])) as im:
+                left_px = im.getpixel((10, 10))
+                right_px = im.getpixel((50, 10))
+                self.assertGreater(left_px[0], left_px[1] + 50, f"Left half should be red-tinted: {left_px}")
+                self.assertGreater(right_px[1], right_px[0] + 50, f"Right half should be green-tinted: {right_px}")
+
+            # With --no-prune-scenery (prune_scenery=False), clutter is kept (ext_config HIDE still respected)
+            glb_full = Path(tmp) / "track_full.glb"
+            rep_full = convert_track_kn5_to_glb(kn5, glb_full, prune_scenery=False, hidden_mesh_patterns=hide_pats)
+            self.assertEqual(rep_full.scenery_nodes_pruned, 2)  # only the 2 ext_config HIDE meshes
 
 
 if __name__ == "__main__":

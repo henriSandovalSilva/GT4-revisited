@@ -829,7 +829,13 @@ bool ModCarBuilder::add(const ModCarDef& d, ModCarStatus& st) {
         put8(*en, 0x51, lim), put8(*en, 0x50, clamp8(int(lim) - std::max(0, gap)));
     }
     if (d.output_pct) put8(*en, 0x6F, *d.output_pct);
-    if (d.idle_rpm) put8(*en, 0x52, clamp8(*d.idle_rpm / 10.0f));
+    if (d.idle_rpm) {
+        // GT4 binary format limit: ENGINE +0x52 (copied to sim::Spec +0xBC and multiplied by 10
+        // in sim/convert.cpp) is a single u8 in 10-RPM units, capping stored idle speed at 2550 RPM.
+        if (*d.idle_rpm > 2550.0f)
+            st.warnings.push_back("[powertrain] idle_rpm clamped to 2550 (ENGINE +0x52 is u8 x 10 rpm)");
+        put8(*en, 0x52, clamp8(*d.idle_rpm / 10.0f));
+    }
     if (d.sound_id) put16(*en, 0x18, *d.sound_id);
     // The texts (+0x00 displacement, +0x04 layout, +0x0C aspiration: UnistrDB).
     if (!d.displacement_text.empty()) put32(*en, 0x00, pool_index("UnistrDB", d.displacement_text));
@@ -1483,8 +1489,8 @@ std::optional<ModCars::Picture> ModCars::picture(std::string_view path) const {
     const std::string body = d->imported ? d->label : d->body.empty() ? d->donor : d->body; // (an imported car's own: files/piece/...)
     const std::string stand_in = (pack ? "image/piece/" : "piece/") + folder + "/" + body + std::string(ext);
     Picture out;
-    if (folder == "car_mini") out.disc = stand_in, out.png = own(d->thumb);
-    else if (folder == "car_pict") out.disc = stand_in, out.png = own(d->picture);
+    if (folder == "car_mini") out.disc = stand_in, out.png = own(!d->thumb.empty() ? d->thumb : d->picture);
+    else if (folder == "car_pict") out.disc = stand_in, out.png = own(!d->picture.empty() ? d->picture : d->thumb);
     else if (folder == "car_logo" || folder == "car_logo2") out.png = own(d->logo);
     else return std::nullopt;
     return out;

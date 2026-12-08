@@ -206,6 +206,10 @@ public:
             return;
         }
         if (m.pressed(PadButton::Square)) state_ = state_ == 0 ? kFocusBits : state_ == kFocusBits ? kActive : state_ == kActive ? kInsensitive : 0;
+        if (project_ && drawer_ && app.mods_generation() != mods_seen_) {
+            mods_seen_ = app.mods_generation();
+            drawer_ = std::make_unique<PageDrawer>(app);
+        }
         if (!project_) {
             if (projects_.empty()) return;
             const bool clicked = mouse_.pick(app, 0, project_sel_, int(projects_.size()));
@@ -284,6 +288,7 @@ private:
         try {
             project_ = std::make_unique<menu::Project>([&app](const std::string& path) { return app.vfs()->read(path); }, e.name, e.language);
             drawer_ = std::make_unique<PageDrawer>(app);
+            mods_seen_ = app.mods_generation();
             pages_.clear();
             for (const Widget& page : project_->pages()) pages_.push_back(LiveWidget::build(page, nullptr));
             page_sel_ = 0;
@@ -358,8 +363,6 @@ private:
             // The page a transition leaves is drawn once before the next opens: a slow picture's catching up takes several
             // steps at once, and the next page opened in them was the one held and darkened, then came in again.
             runtime_->transition_shown = [this] { return gate_on_ || runtime_->frame() > drawn_frame_ + kUndrawnFrames; };
-            live_drawer_ = std::make_unique<PageDrawer>(app);
-            PageDrawer* drawer = live_drawer_.get();
             // The movie faces: played in their place; their events go to the scripts' event thread.
             movies_ = std::make_unique<MenuMovies>(app.renderer(), *vfs, app.audio().output_device_id(), app.audio().music_volume());
             menu::Runtime* runtime = runtime_.get();
@@ -369,30 +372,19 @@ private:
                 e->set("function", script::Value::string(function));
                 runtime->push_event(menu::object_value(e));
             };
-            MenuMovies* movies = movies_.get();
             movies_->expand_alpha = [runtime] { return runtime->movie_expand_alpha; };
             cars_ = std::make_unique<MenuCars>(app);
             cars_->movies = movies_.get(), cars_->on_event = movies_->on_event;
-            MenuCars* cars = cars_.get();
             models_ = std::make_unique<MenuModels>(app);
             loading_ = std::make_unique<MenuLoading>(app);
             if (from_boot && advertise_on_) advertise_ = std::make_unique<MenuAdvertise>(app);
-            MenuModels* models = models_.get();
             slides_ = std::make_unique<MenuSlides>(app);
-            MenuSlides* slides = slides_.get();
             if (!photos_) photos_ = std::make_unique<PhotoFaces>(app);
-            PhotoFaces* photos = photos_.get();
-            photos->picture = [this]() { return runtime_ ? runtime_->photo_picture.get() : nullptr; };
-            slides->card_list = [this]() { return runtime_ ? menu::slide_folders(*runtime_) : std::vector<std::string>{}; };
-            slides->card_photo = [this](const std::string& folder) { return runtime_ ? menu::slide_photo(*runtime_, folder) : std::nullopt; };
-            drawer->draw_live = [movies, cars, models, slides, photos](const LiveWidget& face, menu::Project* project, const std::string& page, const Rect& at, const SDL_FRect& dst, float opacity) {
-                if (face.is("MovieFace")) movies->draw(face, dst, opacity);
-                else if (face.is("CarFace")) cars->draw(face, project, page, at, dst, opacity);
-                else if (face.is("ModelFace")) models->draw(face, project, page, at, dst, opacity);
-                else if (face.is("SlideShowFace")) slides->draw(face, at, dst, opacity);
-                else if (face.is("PhotoRenderFace")) photos->draw(at, dst, opacity);
-            };
-            menu::text_measure().measure = [drawer](const LiveWidget& face, float& w, float& h) { drawer->measure(face, w, h); };
+            photos_->picture = [this]() { return runtime_ ? runtime_->photo_picture.get() : nullptr; };
+            slides_->card_list = [this]() { return runtime_ ? menu::slide_folders(*runtime_) : std::vector<std::string>{}; };
+            slides_->card_photo = [this](const std::string& folder) { return runtime_ ? menu::slide_photo(*runtime_, folder) : std::nullopt; };
+            reset_live_drawer(app);
+            mods_seen_ = app.mods_generation();
             cursor_ = {};
             runtime_->boot();
             if (const script::Value root = runtime_->vm().lookup("MpegRoot"); root.kind == script::Kind::String) movies_->set_root(root.as_string());
@@ -456,13 +448,34 @@ private:
             if (audio::AppSound* sound = app_->sound()) sound->stop();
     }
 
+    void reset_live_drawer(App& app) {
+        live_drawer_ = std::make_unique<PageDrawer>(app);
+        PageDrawer* drawer = live_drawer_.get();
+        MenuMovies* movies = movies_.get();
+        MenuCars* cars = cars_.get();
+        MenuModels* models = models_.get();
+        MenuSlides* slides = slides_.get();
+        PhotoFaces* photos = photos_.get();
+        drawer->draw_live = [movies, cars, models, slides, photos](const LiveWidget& face, menu::Project* project, const std::string& page, const Rect& at, const SDL_FRect& dst, float opacity) {
+            if (face.is("MovieFace")) movies->draw(face, dst, opacity);
+            else if (face.is("CarFace")) cars->draw(face, project, page, at, dst, opacity);
+            else if (face.is("ModelFace")) models->draw(face, project, page, at, dst, opacity);
+            else if (face.is("SlideShowFace")) slides->draw(face, at, dst, opacity);
+            else if (face.is("PhotoRenderFace")) photos->draw(at, dst, opacity);
+        };
+        menu::text_measure().measure = [drawer](const LiveWidget& face, float& w, float& h) { drawer->measure(face, w, h); };
+    }
+
     void update_running(App& app, const MenuInput& m) {
-        // Mods installed or switched since: their new cars into the menus' database and makers' lists (an online download).
+        // Mods installed or switched since: their new cars into the menus' database and makers' lists (an online download),
+        // and drop cached mod/disk menu pictures so updated thumbnails load immediately.
         if (app.mods_generation() != mods_seen_) {
             mods_seen_ = app.mods_generation();
-            if (runtime_)
+            if (runtime_) {
                 if (const std::vector<std::string> added = menu::refresh_mod_cars(*runtime_); !added.empty())
                     LOG_INFO("Menus: %zu mod cars added (%s ...)", added.size(), added[0].c_str());
+                reset_live_drawer(app);
+            }
         }
         // The developer's viewer: Select and Start together stop the running menus.
         if (!player_ && m.held(PadButton::Select) && m.pressed(PadButton::Start)) return stop();

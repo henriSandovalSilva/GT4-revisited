@@ -11,6 +11,8 @@
 
 #include "base/log.h"
 #include "gt4r/formats/course/course_file.h"
+#include "gt4r/formats/db/mod_cars.h"
+#include "gt4r/formats/db/mod_courses.h"
 #include "gt4r/formats/model/car_model.h"
 #include "gt4r/formats/model/mdls.h"
 #include "gt4r/menu/project.h"
@@ -92,6 +94,7 @@ public:
                 case 5: app.push(make_menu_viewer(app)); break;
                 case 6: app.push(make_race_screen(app)); break;
                 case 7: app.push(make_game_screen(app)); break;
+                case 30: app.push(make_quick_race_screen(app, true)); break;
                 case 26: app.push(make_quick_race_screen(app)); break;
                 case 28: app.push(make_online_game_screen(app)); break;
                 case 8: app.push(make_controls_screen(app)); break;
@@ -139,7 +142,7 @@ public:
         const DiscInfo& d = app.disc()->info();
         ui.text(24, 34, d.description, kTextPrimary);
         ui.text(24, 46, (d.serial.empty() ? std::string() : d.key + "  v" + d.version) + (d.verified ? "" : d.modified ? tr(pt, "  (cópia modificada)", "  (a modified copy)") : tr(pt, "  (versão não verificada)", "  (not a tested release)")), kTextMuted);
-        const float row = items_.size() > 11 ? 20.0f : 22.0f;
+        const float row = items_.size() > 12 ? 19.0f : items_.size() > 11 ? 20.0f : 22.0f;
         mouse_.begin();
         for (size_t i = 0; i < items_.size(); ++i) {
             const float y = 74 + float(i) * row;
@@ -154,8 +157,8 @@ public:
             }
             ui.text(32, y + 1, items_[i].label, on ? kTextPrimary : kTextSecondary);
             if (!items_[i].note.empty()) {
-                const bool is_vr_settings = items_[i].action == 20;
-                ui.text_right(314, y + 1, Ui::elide(items_[i].note, 175), is_vr_settings ? kAccent : kTextMuted);
+                const bool accent_note = items_[i].action == 20 || items_[i].action == 30;
+                ui.text_right(314, y + 1, Ui::elide(items_[i].note, 175), accent_note ? kAccent : kTextMuted);
             }
         }
         mouse_.rows(0, 0, int(items_.size()), 20, 71, 304, row);
@@ -195,6 +198,30 @@ private:
             const bool prologue = app.disc()->info().game == Game::Prologue;
             const std::string vr_lbl = vr_active_profile_label(app, pt);
             items_.push_back({tr(pt, "Jogar", "Play"), "", prologue ? tr(pt, "Gran Turismo 4 Prologue desde a abertura.", "Gran Turismo 4 Prologue from the start: the opening movie, then the title.") : tr(pt, "Gran Turismo 4 completo desde a tela de título.", "Gran Turismo 4 from the start: the opening movie, then the title."), 7});
+            if (!prologue) {
+                size_t mod_tracks = 0, mod_cars = 0;
+                try {
+                    if (db::SpecDb* sdb = app.db()) {
+                        mod_tracks = sdb->mod_courses().labels().size();
+                        mod_cars = sdb->mod_cars().labels().size();
+                    }
+                } catch (const std::exception&) {
+                }
+                std::string ac_note;
+                if (mod_tracks > 0 && mod_cars > 0)
+                    ac_note = std::to_string(mod_tracks) + tr(pt, " pistas · ", " tracks · ") + std::to_string(mod_cars) + tr(pt, " carros", " cars");
+                else if (mod_tracks > 0)
+                    ac_note = std::to_string(mod_tracks) + (mod_tracks == 1 ? tr(pt, " pista AC", " AC track") : tr(pt, " pistas AC", " AC tracks"));
+                else if (mod_cars > 0)
+                    ac_note = std::to_string(mod_cars) + (mod_cars == 1 ? tr(pt, " carro AC", " AC car") : tr(pt, " carros AC", " AC cars"));
+                else
+                    ac_note = tr(pt, "Pistas & Carros AC", "AC Tracks & Cars");
+                items_.push_back({tr(pt, "Time Trial VR · Mods AC", "VR Time Trial · AC Mods"),
+                                  std::move(ac_note),
+                                  tr(pt, "Atalho direto em Time Trial solo (0 oponentes) já filtrado nas pistas e carros AC instalados.",
+                                     "Direct solo Time Trial (0 opponents) pre-filtered to your installed AC/mod tracks and cars."),
+                                  30});
+            }
             if (prologue) items_.push_back({tr(pt, "Corrida rápida", "Quick race"), "", tr(pt, "Corrida avulsa em qualquer pista com qualquer carro, sem salvar progresso.", "Arcade's single race on any of its courses with any of its cars. Nothing is saved to your game."), 26});
             else items_.push_back({tr(pt, "Corrida rápida", "Quick race"), "", tr(pt, "Qualquer pista e carro do jogo na hora (Time Trial, Arcade, Licenças e Missões), sem alterar seu save.", "Any event of the game with any car: Gran Turismo mode's races, the license tests, the missions and Arcade's single race. Nothing is unlocked and nothing is saved to your game."), 26});
             if (net::online_disc(app.disc()->info()))

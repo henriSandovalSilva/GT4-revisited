@@ -304,6 +304,67 @@ bool CarSound::load(int sound_id, int variant) {
 
 namespace {
 
+void normalize_loop_rms(std::vector<s16>& pcm) {
+    // Target -16 dBFS RMS with a -1 dBFS peak ceiling so hot/clipped mod assets keep clean
+    // headroom before entering VoiceMixer's Engine DSP.
+    double sum_sq = 0.0;
+    double max_abs = 0.0;
+    for (s16 s : pcm) {
+        const double v = double(s) / 32768.0;
+        sum_sq += v * v;
+        max_abs = std::max(max_abs, std::fabs(v));
+    }
+    const double rms = std::sqrt(sum_sq / double(pcm.size()));
+    if (rms <= 1e-4 || max_abs <= 1e-6) return;
+    constexpr double kTargetRms = 0.158489319; // -16.0 dBFS
+    constexpr double kPeakCeil = 0.891250938;  // -1.0 dBFS
+    double gain = std::clamp(kTargetRms / rms, 0.15, 4.0);
+    if (max_abs * gain > kPeakCeil) gain = kPeakCeil / max_abs;
+    if (std::fabs(gain - 1.0) <= 1e-3) return;
+    for (s16& s : pcm) s = s16(std::clamp(std::lround(double(s) * gain), -32768L, 32767L));
+}
+
+size_t find_loop_length(const std::vector<s16>& pcm, size_t fade, size_t max_search) {
+    const size_t n = pcm.size();
+    const auto corr_at = [&](size_t tail_start, size_t stride) -> double {
+        double dot = 0.0, e0 = 0.0, e1 = 0.0;
+        for (size_t i = 0; i < fade; i += stride) {
+            const double a = double(pcm[i]), b = double(pcm[tail_start + i]);
+            dot += a * b, e0 += a * a, e1 += b * b;
+        }
+        const double denom = std::sqrt(e0 * e1);
+        return denom > 1e-6 ? dot / denom : -1.0;
+    };
+    size_t best_lag = 0;
+    double best_corr = -2.0;
+    for (size_t lag = 0; lag <= max_search; lag += 2) {
+        if (const double c = corr_at(n - fade - lag, 2); c > best_corr) best_corr = c, best_lag = lag;
+    }
+    const size_t lo = best_lag > 3 ? best_lag - 3 : 0;
+    const size_t hi = std::min(max_search, best_lag + 3);
+    best_corr = -2.0;
+    for (size_t lag = lo; lag <= hi; ++lag) {
+        if (const double c = corr_at(n - fade - lag, 1); c > best_corr) best_corr = c, best_lag = lag;
+    }
+    return n - fade - best_lag;
+}
+
+void crossfade_loop_seam(std::vector<s16>& pcm, u32 rate) {
+    // Phase-aligned raised-cosine tail-into-head crossfade (~20 ms) avoids loop clicks
+    // and periodic phase-cancellation dips when VoiceMixer wraps pcm_pos back to 0.
+    const size_t n = pcm.size();
+    if (n < 256) return;
+    const size_t fade = std::min<size_t>(std::max<size_t>(size_t(rate) / 50, 64), n / 8);
+    const size_t max_search = std::min<size_t>(std::max<size_t>(size_t(rate) * 15 / 1000, 32), n / 8);
+    const size_t loop_len = n > fade * 2 + max_search ? find_loop_length(pcm, fade, max_search) : n - fade;
+    for (size_t i = 0; i < fade; ++i) {
+        const double w_head = 0.5 - 0.5 * std::cos(double(i) / double(fade) * double(kPi));
+        const double mixed = double(pcm[i]) * w_head + double(pcm[loop_len + i]) * (1.0 - w_head);
+        pcm[i] = s16(std::clamp(std::lround(mixed), -32768L, 32767L));
+    }
+    pcm.resize(loop_len);
+}
+
 std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_path, u32& out_rate, bool loop_crossfade = false) {
     if (host_path.empty()) return nullptr;
     std::unique_ptr<gt3r::MusicStream> stream = gt3r::open_music_file(host_path, false);
@@ -335,24 +396,15 @@ std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_pa
         }
     }
     if (pcm->empty()) return nullptr;
-    // Apply a short (~20 ms) raised-cosine tail-into-head crossfade on looping engine/exhaust samples
-    // so wrapping pcm_pos back to 0 in VoiceMixer never produces periodic loop clicks.
-    if (loop_crossfade && pcm->size() >= 256) {
-        const size_t n = pcm->size();
-        const size_t fade = std::min<size_t>(std::max<size_t>(size_t(rate) / 50, 64), n / 4);
-        for (size_t i = 0; i < fade; ++i) {
-            const double t = double(i) / double(fade);
-            const double w_head = 0.5 - 0.5 * std::cos(t * double(kPi));
-            const double w_tail = 1.0 - w_head;
-            const double mixed = double((*pcm)[i]) * w_head + double((*pcm)[n - fade + i]) * w_tail;
-            (*pcm)[i] = s16(std::clamp(std::lround(mixed), -32768L, 32767L));
-        }
-        pcm->resize(n - fade);
+    if (loop_crossfade) {
+        normalize_loop_rms(*pcm);
+        crossfade_loop_seam(*pcm, rate);
     }
     return pcm;
 }
 
-std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDef& mod, const std::vector<db::ModCarDef::SoundLayer>& defs) {
+std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDef& mod, const std::vector<db::ModCarDef::SoundLayer>& defs,
+                                                              float headroom_scale) {
     if (defs.empty()) return nullptr;
     auto bank = std::make_shared<gt3r::sound::EngineBank>();
     for (const db::ModCarDef::SoundLayer& d : defs) {
@@ -364,7 +416,7 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
         l.base_rpm = d.base_rpm ? d.base_rpm : 3000;
         l.lo_rpm = d.lo_rpm;
         l.hi_rpm = d.hi_rpm;
-        l.volume = s16(std::clamp(std::lround(double(d.volume) * 0x3FFF), 0L, 0x3FFFL));
+        l.volume = s16(std::clamp(std::lround(double(d.volume) * double(headroom_scale) * 0x3FFF), 0L, 0x3FFFL));
         l.pitch = u32(std::max<long>(1L, std::lround(4096.0 * double(rate) / 48000.0)));
         l.pcm = pcm;
         bank->layers.push_back(std::move(l));
@@ -374,8 +426,8 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
         return a.lo_rpm != b.lo_rpm ? a.lo_rpm < b.lo_rpm : a.base_rpm < b.base_rpm;
     });
     // LayerPlayer::choose crossfades smoothly only across gaps (prev.hi_rpm < rpm < cur.lo_rpm).
-    // Convert overlapping or touching mod layer bounds into explicit crossfade bands and extend
-    // the outer bounds so RPM never hits a hard cut or silent region.
+    // Convert overlapping, touching, or overly narrow mod layer gaps into smooth crossfade bands
+    // while preserving GT4-style continuous layers (lo_rpm == hi_rpm == base_rpm).
     for (size_t i = 1; i < bank->layers.size(); ++i) {
         auto& prev = bank->layers[i - 1];
         auto& cur = bank->layers[i];
@@ -390,6 +442,17 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
                 prev.hi_rpm = s16(xf_lo);
                 cur.lo_rpm = s16(xf_hi);
             }
+        } else {
+            const int base_span = int(cur.base_rpm) - int(prev.base_rpm);
+            const int gap = int(cur.lo_rpm) - int(prev.hi_rpm);
+            const int want_gap = base_span * 2 / 5; // at least 40% of base_rpm span when plateaus allow
+            if (base_span > 600 && gap < want_gap) {
+                const int need = (want_gap - gap + 1) / 2;
+                const int prev_min = std::max<int>(prev.lo_rpm, int(prev.base_rpm));
+                const int cur_max = std::min<int>(cur.hi_rpm, int(cur.base_rpm));
+                if (prev.hi_rpm > prev_min) prev.hi_rpm = s16(std::max(prev_min, int(prev.hi_rpm) - need));
+                if (cur.lo_rpm < cur_max) cur.lo_rpm = s16(std::min(cur_max, int(cur.lo_rpm) + need));
+            }
         }
     }
     bank->layers.front().lo_rpm = 0;
@@ -403,14 +466,16 @@ bool CarSound::load_mod_sound(const db::ModCarDef& mod) {
     if (!mod.sound.any()) return false;
     bool engine_loaded = false;
     bool exhaust_loaded = false;
-    const auto load_custom = [&](const std::string& cache_key, const std::vector<db::ModCarDef::SoundLayer>& defs, LayerPlayer& target) -> bool {
+    const bool dual_bank = !mod.sound.engine_layers.empty() && !mod.sound.exhaust_layers.empty();
+    const auto load_custom = [&](const std::string& cache_key, const std::vector<db::ModCarDef::SoundLayer>& defs, float headroom_scale,
+                                 LayerPlayer& target) -> bool {
         if (defs.empty()) return false;
         std::shared_ptr<const gt3r::sound::EngineBank> b;
         if (banks_) {
             if (const auto it = banks_->find(cache_key); it != banks_->end()) b = it->second;
         }
         if (!b) {
-            b = build_mod_bank(mod, defs);
+            b = build_mod_bank(mod, defs, headroom_scale);
             if (banks_ && b) (*banks_)[cache_key] = b;
         }
         if (b) {
@@ -419,8 +484,10 @@ bool CarSound::load_mod_sound(const db::ModCarDef& mod) {
         }
         return false;
     };
-    engine_loaded = load_custom("mod:" + mod.label + ":engine", mod.sound.engine_layers, engine_);
-    exhaust_loaded = load_custom("mod:" + mod.label + ":exhaust", mod.sound.exhaust_layers, exhaust_);
+    // Match native GT4 ENGN headroom (~0.65 engine, ~0.75 exhaust) so dual-bank mods do not slam
+    // VoiceMixer's Engine DSP; single-bank mods get slightly higher trim (0.80).
+    engine_loaded = load_custom("mod:" + mod.label + ":engine", mod.sound.engine_layers, dual_bank ? 0.65f : 0.80f, engine_);
+    exhaust_loaded = load_custom("mod:" + mod.label + ":exhaust", mod.sound.exhaust_layers, dual_bank ? 0.75f : 0.80f, exhaust_);
     // Avoid bleeding the donor PS2 exhaust/engine underneath a mod that defines only one custom bank.
     if (engine_loaded && !exhaust_loaded && mod.sound.exhaust_layers.empty()) {
         exhaust_.stop(mixer_);

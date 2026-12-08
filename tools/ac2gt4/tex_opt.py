@@ -230,3 +230,39 @@ def _make_fallback_png(color: Tuple[int, int, int, int] = (200, 200, 200, 255)) 
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue(), 1, 1
+
+
+def make_car_thumbnail_png(
+    raw_bytes: bytes,
+    target_size: Tuple[int, int] = (250, 150),
+    name: str = "",
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Decode an AC car preview image and center-crop/resize to crisp 5:3 PNG (default 250x150)."""
+    img, err = decode_texture_image(raw_bytes, name=name)
+    if img is None:
+        return (None, err)
+
+    target_w, target_h = target_size
+    if target_w <= 0 or target_h <= 0:
+        return (None, f"Invalid thumbnail target size: {target_size}")
+
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    target_ratio = float(target_w) / float(target_h)
+    src_ratio = float(w) / float(h)
+
+    if src_ratio > target_ratio + 1e-4:
+        crop_w = max(1, int(round(h * target_ratio)))
+        left = max(0, (w - crop_w) // 2)
+        rgb = rgb.crop((left, 0, min(w, left + crop_w), h))
+    elif src_ratio < target_ratio - 1e-4:
+        crop_h = max(1, int(round(w / target_ratio)))
+        top = max(0, (h - crop_h) // 2)
+        rgb = rgb.crop((0, top, w, min(h, top + crop_h)))
+
+    if rgb.size != (target_w, target_h):
+        rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+    out = io.BytesIO()
+    rgb.save(out, format="PNG", optimize=True)
+    return (out.getvalue(), None)

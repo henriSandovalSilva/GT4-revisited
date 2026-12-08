@@ -313,6 +313,32 @@ render::Vec3 fit_point(const gt3r::BodyFit& f, render::Vec3 p) {
     return p;
 }
 
+// Derives roof and front-bumper camera mounts from a custom .glb body's real AABB so 2D views
+// stay clear of the roof, rollcage, airbox and front bumper instead of using the donor's mounts.
+void fit_own_mounts(std::vector<CameraMount>& mounts, const render::Vec3& bmin, const render::Vec3& bmax,
+                    const CarVisual::ModCockpit& cockpit) {
+    if (!(bmin.y < bmax.y) || !(bmin.z < bmax.z)) return;
+    const size_t need = size_t(std::max(DriveCamera::kRoof, DriveCamera::kBumper)) + 1;
+    if (mounts.size() < need) mounts.resize(need);
+    const float len = bmax.z - bmin.z;
+    const float height = bmax.y - bmin.y;
+
+    CameraMount& roof = mounts[size_t(DriveCamera::kRoof)];
+    const bool had_roof = roof.flags != 0;
+    const float roof_z = (cockpit.seat && cockpit.seat_in_body_frame)
+                             ? std::clamp((*cockpit.seat)[2], bmin.z + 0.30f * len, bmax.z - 0.25f * len)
+                             : bmin.z + 0.45f * len;
+    roof.pos = {0.0f, bmax.y + 0.14f, roof_z};
+    roof.pitch = had_roof ? std::clamp(roof.pitch, 0.0f, 6.0f) : 2.0f;
+    roof.yaw = 0.0f, roof.roll = 0.0f;
+    roof.flags |= 7u;
+
+    CameraMount& bumper = mounts[size_t(DriveCamera::kBumper)];
+    bumper.pos = {0.0f, bmin.y + std::min(std::max(0.35f * height, 0.20f), height), bmin.z - 0.15f};
+    bumper.pitch = 0.0f, bumper.yaw = 0.0f, bumper.roll = 0.0f;
+    bumper.flags = (bumper.flags ? bumper.flags : 1u) | 4u;
+}
+
 // A mod's body of its own in place of the model's (a glTF: origin on the ground, the car facing +z, metres; the loader turns
 // it to this frame), moved down to the body frame's height (the ride height above the road: car_pose.cpp body_matrix), drawn
 // at the nearest level for every distance. Its reflection passes weighed as the model's own paint's are: the course's
@@ -590,6 +616,8 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
             }
             moving_.reset(); // (the model's moving parts are its body's)
             far_wheel_face_ = false; // (a .glb body's lod2 has no baked wheel cards; always draw the wheels)
+            wheel_drawn_.fill(true);
+            wheel_program_.fill(Mat4{});
             // Extract separate steering_wheel (rotates around pivot) and interior/cockpit (drawn only up close/in-car).
             scene::Model wheel_m, interior_m;
             wheel_m.name = name + "/steering_wheel";
@@ -711,21 +739,27 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
         if (any_glow) to_gpu(glows_[w], std::move(glow));
     }
     // The suspension links' parts: the shapes the body's program draws under callback 20 + link.
-    links_ = car::suspension_links(file, c);
-    {
-        const car::TireTops tops = car::tire_tops(file, c);
-        for (int a = 0; a < 2; ++a) spec_.tire_top[a] = tops.top[a];
-    }
-    link_parts_.resize(links_.size());
-    for (size_t k = 0; k < links_.size(); ++k) {
-        mdls::Scene sc = body_scene(false, opt.lamp_level);
-        sc.callback_values[u16(20 + k)] = 0;
-        sc.only_inside = int(20 + k);
-        mdls::Converted parts(body, sc, &shared);
-        scene::Model m = build_levels(parts, 0, kLevels, 0, name + "/link");
-        bool any = false;
-        for (const scene::Mesh& mesh : m.meshes) any |= !mesh.indices.empty();
-        if (any) to_gpu(link_parts_[k], std::move(m));
+    // A custom .glb body defines its own wheel arches and geometry, so skip the donor's CAR4
+    // suspension links and tire_top ceiling (which would clamp/crush the mod's wheels at rest).
+    if (own) {
+        spec_.tire_top[0] = 0, spec_.tire_top[1] = 0;
+    } else {
+        links_ = car::suspension_links(file, c);
+        {
+            const car::TireTops tops = car::tire_tops(file, c);
+            for (int a = 0; a < 2; ++a) spec_.tire_top[a] = tops.top[a];
+        }
+        link_parts_.resize(links_.size());
+        for (size_t k = 0; k < links_.size(); ++k) {
+            mdls::Scene sc = body_scene(false, opt.lamp_level);
+            sc.callback_values[u16(20 + k)] = 0;
+            sc.only_inside = int(20 + k);
+            mdls::Converted parts(body, sc, &shared);
+            scene::Model m = build_levels(parts, 0, kLevels, 0, name + "/link");
+            bool any = false;
+            for (const scene::Mesh& mesh : m.meshes) any |= !mesh.indices.empty();
+            if (any) to_gpu(link_parts_[k], std::move(m));
+        }
     }
     // Wheels and tires, still and turning. Both sets are in units of the rim's radius, modelled
     // as a left wheel with the outer face at x = 0.
@@ -878,12 +912,13 @@ CarVisual::CarVisual(render::GpuContext& ctx, ByteSpan file, ByteSpan pat, const
         if (mod && mod->fit) gt3r::fit_body(shadow_src_[k], *mod->fit);
     }
     mounts_ = read_camera_mounts(file);
-    if (mod && mod->fit)
+    if (own) fit_own_mounts(mounts_, min_, max_, mod_cockpit_);
+    else if (mod && mod->fit)
         for (CameraMount& cm : mounts_) cm.pos = fit_point(*mod->fit, cm.pos);
     exhausts_ = read_exhaust_ends(file);
     if (mod && mod->fit)
         for (ExhaustEnd& e : exhausts_) e.pos = fit_point(*mod->fit, e.pos);
-    build_driver(file, opt, name);
+    if (!own) build_driver(file, opt, name);
     // The lamps (info +0x18, +0x20, +0x28; car_lamps.h), a stretched body's moved as it is, a body of its own's
     // where its [lamps] puts them (each list written in place of the model's: car_lamp_list.h), in the body's frame
     // (own_body's drop). A lamp of the stock spoiler is out with a wing fitted.
@@ -1272,7 +1307,7 @@ void CarVisual::add_items(std::vector<render::DrawItem>& items, const CarState& 
     const int lod = level(s, eye, view);
     const render::Vec3 delta = v3(s.position) - eye;
     const float dist_sq = render::dot(delta, delta);
-    const bool show_interior = draw_interior.value_or(lod == 0 && (!draw_driver || dist_sq < (view ? 49.0f : 64.0f)));
+    const bool show_interior = draw_interior.value_or(lod == 0 && (!draw_driver || dist_sq < 121.0f));
     std::optional<Mat4> to_body; // (for rim_hidden, made when a rim asks)
     if (wing_) {
         render::DrawItem it{wing_.get(), body * render::translate(wing_place_) * render::scale({wing_scale_, wing_scale_, wing_scale_}), std::min(lod, wing_lods_ - 1)};

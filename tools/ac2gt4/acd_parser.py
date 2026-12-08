@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -204,6 +205,8 @@ class CarData:
     brand: str = ""
     year: Optional[int] = None
     description: str = ""
+    ui_class: str = ""
+    ui_tags: List[str] = field(default_factory=list)
     weight_kg: Optional[float] = None
     inertia: Optional[Tuple[float, float, float]] = None
     drive_type: str = "MR"  # FR, FF, AWD, MR, RR
@@ -215,24 +218,214 @@ class CarData:
     power_curve: List[Tuple[float, float]] = field(default_factory=list)  # (rpm, torque_Nm)
     front_tire: Optional[str] = None  # e.g. "245/40R18"
     rear_tire: Optional[str] = None
+    front_tire_width_m: Optional[float] = None
+    front_tire_radius_m: Optional[float] = None
+    front_rim_radius_m: Optional[float] = None
+    rear_tire_width_m: Optional[float] = None
+    rear_tire_radius_m: Optional[float] = None
+    rear_rim_radius_m: Optional[float] = None
+    wheelbase_m: Optional[float] = None
+    front_track_m: Optional[float] = None
+    rear_track_m: Optional[float] = None
+    cg_location: Optional[float] = None  # 0..1 front weight fraction
+    graphics_offset: Optional[Tuple[float, float, float]] = None
     cd: Optional[float] = None
     driver_eyes: Optional[Tuple[float, float, float]] = None
     raw_files: Dict[str, str] = field(default_factory=dict)
 
 
-def _format_tire_size(width_m: Optional[float], radius_m: Optional[float], rim_radius_m: Optional[float]) -> Optional[str]:
-    """Convert AC tyre dimensions (meters) to GT4 mod_cars.cpp format (width/aspect in multiples of 5)."""
-    if not width_m or not radius_m or not rim_radius_m:
+_BRAND_ALIASES: Dict[str, str] = {
+    "vw": "Volkswagen",
+    "volkswagen": "Volkswagen",
+    "mercedes": "Mercedes-Benz",
+    "mercedes-benz": "Mercedes-Benz",
+    "mercedes benz": "Mercedes-Benz",
+    "mercedes-amg": "Mercedes-Benz",
+    "mercedes amg": "Mercedes-Benz",
+    "amg": "Mercedes-Benz",
+    "alfa": "Alfa Romeo",
+    "alfa romeo": "Alfa Romeo",
+    "alfa_romeo": "Alfa Romeo",
+    "aston": "Aston Martin",
+    "aston martin": "Aston Martin",
+    "cupra": "SEAT",
+    "seat": "SEAT",
+    "chevy": "Chevrolet",
+    "chevrolet": "Chevrolet",
+    "bmw": "BMW",
+    "audi": "Audi",
+    "ferrari": "Ferrari",
+    "honda": "Honda",
+    "hyundai": "Hyundai",
+    "peugeot": "Peugeot",
+    "renault": "Renault",
+    "toyota": "Toyota",
+    "nissan": "Nissan",
+    "mclaren": "McLaren",
+    "lotus": "Lotus",
+    "porsche": "Porsche",
+    "ford": "Ford",
+    "subaru": "Subaru",
+    "mitsubishi": "Mitsubishi",
+    "mazda": "Mazda",
+    "dodge": "Dodge",
+    "jaguar": "Jaguar",
+    "lamborghini": "Lamborghini",
+    "maserati": "Maserati",
+    "lancia": "Lancia",
+    "fiat": "Fiat",
+    "opel": "Opel",
+    "volvo": "Volvo",
+    "suzuki": "Suzuki",
+    "mini": "MINI",
+    "ruf": "RUF",
+    "lexus": "Lexus",
+    "acura": "Acura",
+    "citroen": "Citroen",
+    "pagani": "Pagani",
+    "bugatti": "Bugatti",
+    "cadillac": "Cadillac",
+    "chrysler": "Chrysler",
+    "tvr": "TVR",
+    "ginetta": "Ginetta",
+    "ktm": "KTM",
+    "skoda": "Skoda",
+}
+
+_BRAND_MODEL_HINTS: List[Tuple[str, str]] = [
+    ("alfa_romeo", "Alfa Romeo"),
+    ("alfa", "Alfa Romeo"),
+    ("giulietta", "Alfa Romeo"),
+    ("aston_martin", "Aston Martin"),
+    ("mercedes", "Mercedes-Benz"),
+    ("amg", "Mercedes-Benz"),
+    ("volkswagen", "Volkswagen"),
+    ("vw", "Volkswagen"),
+    ("golf", "Volkswagen"),
+    ("audi", "Audi"),
+    ("rs3", "Audi"),
+    ("rs5", "Audi"),
+    ("rs6", "Audi"),
+    ("r8", "Audi"),
+    ("bmw", "BMW"),
+    ("m3", "BMW"),
+    ("m4", "BMW"),
+    ("cupra", "SEAT"),
+    ("seat", "SEAT"),
+    ("honda", "Honda"),
+    ("civic", "Honda"),
+    ("nsx", "Honda"),
+    ("hyundai", "Hyundai"),
+    ("i30n", "Hyundai"),
+    ("peugeot", "Peugeot"),
+    ("ferrari", "Ferrari"),
+    ("312t", "Ferrari"),
+    ("248f1", "Ferrari"),
+    ("f2000", "Ferrari"),
+    ("f2004", "Ferrari"),
+    ("lotus", "Lotus"),
+    ("mclaren", "McLaren"),
+    ("f1gtr", "McLaren"),
+    ("720s", "McLaren"),
+    ("nissan", "Nissan"),
+    ("skyline", "Nissan"),
+    ("gtr", "Nissan"),
+    ("toyota", "Toyota"),
+    ("yaris", "Toyota"),
+    ("supra", "Toyota"),
+    ("renault", "Renault"),
+    ("porsche", "Porsche"),
+    ("subaru", "Subaru"),
+    ("impreza", "Subaru"),
+    ("mitsubishi", "Mitsubishi"),
+    ("lancer", "Mitsubishi"),
+    ("mazda", "Mazda"),
+    ("ford", "Ford"),
+    ("chevrolet", "Chevrolet"),
+    ("corvette", "Chevrolet"),
+    ("lamborghini", "Lamborghini"),
+    ("jaguar", "Jaguar"),
+    ("dodge", "Dodge"),
+    ("viper", "Dodge"),
+    ("lancia", "Lancia"),
+    ("fiat", "Fiat"),
+    ("opel", "Opel"),
+    ("volvo", "Volvo"),
+    ("suzuki", "Suzuki"),
+    ("lexus", "Lexus"),
+    ("pagani", "Pagani"),
+    ("maserati", "Maserati"),
+    ("citroen", "Citroen"),
+]
+
+
+def infer_car_brand(brand: str, name: str = "", folder_name: str = "") -> str:
+    """Normalize known brand aliases or infer car maker from name/folder when ui_car.json lacks brand."""
+    cleaned = " ".join(brand.strip().split())
+    if cleaned:
+        mapped = _BRAND_ALIASES.get(cleaned.lower())
+        return mapped if mapped is not None else cleaned
+
+    tokens = [
+        tok.lower()
+        for src in (name, folder_name)
+        for tok in re.split(r"[^A-Za-z0-9]+", src)
+        if tok
+    ]
+    joined = "_".join(tokens)
+    tok_set = set(tokens)
+    for hint, maker in _BRAND_MODEL_HINTS:
+        if "_" in hint:
+            if hint in joined:
+                return maker
+        elif hint in tok_set:
+            return maker
+    return ""
+
+
+def _format_tire_size(
+    width_m: Optional[float],
+    radius_m: Optional[float],
+    rim_radius_m: Optional[float] = None,
+) -> Optional[str]:
+    """Convert AC tyre dimensions (meters) to GT4 mod_cars.cpp format preserving exact outer radius.
+
+    GT4 mod_cars.cpp accepts:
+      - width: multiple of 5 in [100, 1275] mm
+      - aspect: multiple of 5 in [5, 100] %
+      - rim: tenths of an inch in [10.0, 25.5] (stored as 100..255)
+    """
+    if not width_m or not radius_m or width_m <= 0.0 or radius_m <= 0.0:
         return None
     width_mm = int(round((width_m * 1000.0) / 5.0)) * 5
     width_mm = max(100, min(1275, width_mm))
-    sidewall_m = max(0.02, radius_m - rim_radius_m)
-    aspect_raw = (sidewall_m / width_m) * 100.0
-    aspect = int(round(aspect_raw / 5.0)) * 5
-    aspect = max(20, min(85, aspect))
-    rim_in = round((rim_radius_m * 2.0) / 0.0254)
-    rim_in = max(10, min(25, rim_in))
-    return f"{width_mm}/{aspect}R{rim_in}"
+    w_m = width_mm / 1000.0
+
+    target_rim_r = rim_radius_m if (rim_radius_m and rim_radius_m > 0.0) else (radius_m * 0.65)
+    target_rim_r = min(target_rim_r, radius_m)
+
+    best_score = float("inf")
+    best_aspect = 35
+    best_di = 180
+
+    for aspect in range(5, 105, 5):
+        sidewall_m = w_m * (aspect / 100.0)
+        needed_rim_r = radius_m - sidewall_m
+        di = int(round((needed_rim_r * 2.0 / 0.0254) * 10.0))
+        di = max(100, min(255, di))
+        actual_rim_r = (di / 10.0) * 0.0254 * 0.5
+        actual_r = actual_rim_r + sidewall_m
+        r_err = abs(actual_r - radius_m)
+        rim_err = abs(actual_rim_r - target_rim_r)
+        # Prioritize exact outer radius match (within ~1.27 mm), then closeness to visual rim radius
+        score = r_err + 0.015 * rim_err
+        if score < best_score:
+            best_score = score
+            best_aspect = aspect
+            best_di = di
+
+    rim_str = f"{best_di // 10}" if (best_di % 10 == 0) else f"{best_di / 10.0:.1f}"
+    return f"{width_mm}/{best_aspect}R{rim_str}"
 
 
 def apply_turbo_boost(
@@ -314,6 +507,10 @@ def load_car_data(car_dir: Path | str) -> CarData:
             meta = json.loads(ui_json.read_text(encoding="utf-8", errors="replace"))
             cd.name = str(meta.get("name") or "").strip()
             cd.brand = str(meta.get("brand") or "").strip()
+            cd.ui_class = str(meta.get("class") or "").strip()
+            raw_tags = meta.get("tags")
+            if isinstance(raw_tags, list):
+                cd.ui_tags = [str(t).strip().lower() for t in raw_tags if str(t).strip()]
             if meta.get("year"):
                 try:
                     cd.year = int(meta["year"])
@@ -332,9 +529,27 @@ def load_car_data(car_dir: Path | str) -> CarData:
         cd.weight_kg = _float(basic, "totalmass")
         cd.inertia = _vec3(basic, "inertia")
         gfx = ini.get("graphics", {})
+        cd.graphics_offset = _vec3(gfx, "graphics_offset")
         eyes = _vec3(gfx, "drivereyes")
         if eyes:
             cd.driver_eyes = eyes
+
+    # suspensions.ini (wheelbase, track widths, CG front weight split)
+    if "suspensions.ini" in raw_text:
+        sini = parse_ac_ini(raw_text["suspensions.ini"])
+        sbasic = sini.get("basic", {})
+        wb = _float(sbasic, "wheelbase")
+        if wb and 1.0 <= wb <= 6.0:
+            cd.wheelbase_m = wb
+        cg = _float(sbasic, "cg_location")
+        if cg is not None and 0.05 <= cg <= 0.95:
+            cd.cg_location = cg
+        ft = _float(sini.get("front", {}), "track")
+        if ft and 0.8 <= ft <= 3.0:
+            cd.front_track_m = ft
+        rt = _float(sini.get("rear", {}), "track")
+        if rt and 0.8 <= rt <= 3.0:
+            cd.rear_track_m = rt
 
     # cameras.ini / driver3d.ini fallback for seat position
     if cd.driver_eyes is None and "driver3d.ini" in raw_text:
@@ -397,15 +612,21 @@ def load_car_data(car_dir: Path | str) -> CarData:
         tini = parse_ac_ini(raw_text["tyres.ini"])
         front = tini.get("front", {})
         rear = tini.get("rear", {})
+        cd.front_tire_width_m = _float(front, "width")
+        cd.front_tire_radius_m = _float(front, "radius")
+        cd.front_rim_radius_m = _float(front, "rim_radius")
+        cd.rear_tire_width_m = _float(rear, "width")
+        cd.rear_tire_radius_m = _float(rear, "radius")
+        cd.rear_rim_radius_m = _float(rear, "rim_radius")
         cd.front_tire = _format_tire_size(
-            _float(front, "width"),
-            _float(front, "radius"),
-            _float(front, "rim_radius"),
+            cd.front_tire_width_m,
+            cd.front_tire_radius_m,
+            cd.front_rim_radius_m,
         )
         cd.rear_tire = _format_tire_size(
-            _float(rear, "width"),
-            _float(rear, "radius"),
-            _float(rear, "rim_radius"),
+            cd.rear_tire_width_m,
+            cd.rear_tire_radius_m,
+            cd.rear_rim_radius_m,
         )
 
     # aero.ini (prefer WING_0 body CD_GAIN * LUT_AOA_CD(0) when LUT exists, else raw CD_GAIN)
@@ -427,5 +648,6 @@ def load_car_data(car_dir: Path | str) -> CarData:
 
     if not cd.name:
         cd.name = folder_name.replace("_", " ").title()
+    cd.brand = infer_car_brand(cd.brand, cd.name, folder_name)
 
     return cd
