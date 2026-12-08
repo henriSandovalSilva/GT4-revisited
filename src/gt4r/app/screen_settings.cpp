@@ -406,7 +406,7 @@ private:
             ui.text_scaled(r.x + 5.0f, name_y, Ui::clip_scaled(settings_detail::to_upper_utf8(c.title), title_max, TextScale::Tab),
                            TextScale::Tab, kInk1);
             if (is_applied) {
-                ui.fill_circle(r.right() - 6.0f, name_y + tab_h * 0.5f, 2.0f, kGtEmerald);
+                ui.fill_circle(r.right() - 6.0f, name_y + tab_h * 0.5f, 2.0f, kGtRed);
             }
 
             const std::string spec_line = c.headline.empty() ? c.spec : (c.headline + " · " + c.spec);
@@ -563,7 +563,7 @@ private:
             build(app);
             return;
         }
-        // "Personalizado" / "Custom": open the Advanced drawer and focus its first graphics setting.
+        // "Manual": open the Advanced drawer and focus its first graphics setting.
         advanced_open_[kDisplay] = true;
         build(app);
         focus_ = Focus::Rows;

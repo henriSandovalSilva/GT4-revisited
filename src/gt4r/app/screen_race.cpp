@@ -7464,8 +7464,8 @@ private:
 #if GT3R_XR
                     if (gt3r::xr::Session* xr = app.xr()) {
                         gt3r::xr::Settings s = xr->settings();
-                        if (b.id == 0) s.hud_distance = std::clamp(std::round((s.hud_distance + b.delta) * 10.0f) / 10.0f, 0.8f, 3.5f);
-                        else if (b.id == 1) s.hud_width = std::clamp(std::round((s.hud_width + b.delta) * 10.0f) / 10.0f, 0.6f, 2.4f);
+                        if (b.id == 0) s.hud_width = std::clamp(std::round((s.hud_width + b.delta) * 10.0f) / 10.0f, 0.6f, 2.4f);
+                        else if (b.id == 1) s.hud_distance = std::clamp(std::round((s.hud_distance + b.delta) * 10.0f) / 10.0f, 0.8f, 3.5f);
                         else if (b.id == 2) s.hud_drop = std::clamp(std::round((s.hud_drop - b.delta) * 25.0f) / 25.0f, -0.40f, 0.40f);
                         else if (b.id == 3) s.hud_offset_x = std::clamp(std::round((s.hud_offset_x + b.delta) * 20.0f) / 20.0f, -0.60f, 0.60f);
                         app.set_xr_settings(s);
@@ -7519,14 +7519,14 @@ private:
 
     void draw_pause_presets_row(Ui& ui, const PausePanelLayout& lay, float r1y, float r1h) {
         using namespace ui_v4;
-        constexpr float kPadX = 8.0f;
-        constexpr float kActionGap = 5.0f;
+        const float pad_x = lay.has_vr ? 14.0f : 8.0f;
+        constexpr float kActionGap = 6.0f;
         constexpr float kSegGap = 2.0f;
 
         const std::string_view cfg_lbl = lay.has_vr ? tr(lay.pt, "Config VR", "VR Settings")
                                                     : tr(lay.pt, "Ajustes", "Settings");
         const float cfg_w = std::ceil(Ui::text_scaled_width(cfg_lbl, TextScale::Meta)) + 16.0f;
-        const gt3r::UiRect cfg_r{lay.px + lay.pw - kPadX - cfg_w, r1y, cfg_w, r1h};
+        const gt3r::UiRect cfg_r{lay.px + lay.pw - pad_x - cfg_w, r1y, cfg_w, r1h};
         draw_pause_action_button(ui, lay, {cfg_r, cfg_lbl, PauseActionTone::Settings});
         pause_hud_buttons_.push_back({cfg_r, PauseHudButton::Kind::OpenSettings, 0, 0});
 
@@ -7544,11 +7544,11 @@ private:
         (void)kActionGap;
 #endif
 
-        const float action_div_x = actions_left - 8.0f;
+        const float action_div_x = actions_left - 11.0f;
         ui.fill(action_div_x, r1y + 3.0f, 1.0f, r1h - 6.0f, kHair2);
 
-        const float presets_x = lay.px + kPadX;
-        const float presets_w = std::max(120.0f, (action_div_x - 7.0f) - presets_x);
+        const float presets_x = lay.px + pad_x;
+        const float presets_w = std::max(120.0f, (action_div_x - 10.0f) - presets_x);
         const float seg_w = std::floor((presets_w - kSegGap * 3.0f) / 4.0f);
         for (int i = 0; i < 4; ++i) {
             const gt3r::UiRect r{presets_x + float(i) * (seg_w + kSegGap), r1y, seg_w, r1h};
@@ -7571,12 +7571,12 @@ private:
 
     void draw_pause_toggles_row(Ui& ui, const PausePanelLayout& lay, float div1_y, float r2h) {
         using namespace ui_v4;
-        constexpr float kPadX = 8.0f;
+        const float pad_x = lay.has_vr ? 14.0f : 8.0f;
         constexpr float kTogGap = 2.0f;
-        constexpr float kDotR = 2.0f; // 4u diameter = 8px at 720p (ui-ux-guard dot calibre)
+        constexpr float kDotR = 2.2f; // crisp ~8-9px indicator at 720p (hollow ring OFF vs solid dot ON)
         constexpr float kDotGap = 5.0f;
 
-        ui.fill(lay.px + kPadX, div1_y, lay.pw - kPadX * 2.0f, 1.0f, kHair1);
+        ui.fill(lay.px + pad_x, div1_y, lay.pw - pad_x * 2.0f, 1.0f, kHair1);
 
         const char* toggle_names[5] = {
             tr(lay.pt, "Mapa", "Map"), tr(lay.pt, "Tempos", "Times"), tr(lay.pt, "Painel", "Gauges"),
@@ -7584,10 +7584,12 @@ private:
         };
         const bool toggle_vals[5] = {hud_map_, hud_time_, hud_meter_, hud_mirror_, hud_telemetry_};
         const float r2y = div1_y + 2.0f;
-        const float tog_w = std::floor((lay.pw - kPadX * 2.0f - kTogGap * 4.0f) / 5.0f);
-        const Color kDotOff{kInk3.r, kInk3.g, kInk3.b, 86};
+        const float tog_w = std::floor((lay.pw - pad_x * 2.0f - kTogGap * 4.0f) / 5.0f);
+        // Elevated off-state luminance so toggles stay legible at the bottom of Quest 3 lenses under FFR 1.
+        const Color kOffRing{186, 198, 218, 224};
+        const Color kOffText{186, 198, 218, 255};
         for (int i = 0; i < 5; ++i) {
-            const gt3r::UiRect r{lay.px + kPadX + float(i) * (tog_w + kTogGap), r2y, tog_w, r2h};
+            const gt3r::UiRect r{lay.px + pad_x + float(i) * (tog_w + kTogGap), r2y, tog_w, r2h};
             const bool on = toggle_vals[i];
             const bool hov = lay.hovering && r.contains(lay.mx, lay.my);
             if (i > 0) ui.fill(r.x - 1.0f, r.y + 3.0f, 1.0f, r.h - 6.0f, kHair1);
@@ -7597,9 +7599,15 @@ private:
             const float tw = Ui::text_scaled_width(lbl, TextScale::Body);
             const float content_w = kDotR * 2.0f + kDotGap + tw;
             const float start_x = std::floor(r.x + (r.w - content_w) * 0.5f);
-            ui.fill_circle(start_x + kDotR, r.y + r.h * 0.5f, kDotR, on ? kGtEmerald : kDotOff);
+            const float dot_cx = start_x + kDotR;
+            const float dot_cy = r.y + r.h * 0.5f;
+            if (on) {
+                ui.fill_circle(dot_cx, dot_cy, kDotR, kGtEmerald);
+            } else {
+                draw_circle_ring(ui, dot_cx, dot_cy, kDotR, 0.9f, hov ? kInk1 : kOffRing);
+            }
             ui.text_scaled(start_x + kDotR * 2.0f + kDotGap, std::floor(r.y + (r.h - lay.body_h) * 0.5f),
-                           lbl, TextScale::Body, on ? kInk1 : hov ? kInk2 : kInk3);
+                           lbl, TextScale::Body, (on || hov) ? kInk1 : kOffText);
             pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Toggle, i, 0});
         }
     }
@@ -7607,20 +7615,21 @@ private:
 #if GT3R_XR
     void draw_pause_vr_steppers_row(App& app, Ui& ui, const PausePanelLayout& lay, float div2_y) {
         using namespace ui_v4;
-        constexpr float kPadX = 8.0f;
+        const float pad_x = lay.has_vr ? 14.0f : 8.0f;
         constexpr float kColGap = 8.0f;
         constexpr float kStepBtnW = 17.0f;
-        constexpr float kStepBtnH = 14.0f;
+        constexpr float kStepBtnH = 12.5f;
 
         const gt3r::xr::Settings& st = app.xr()->settings();
-        ui.fill(lay.px + kPadX, div2_y, lay.pw - kPadX * 2.0f, 1.0f, kHair1);
-        const float r3_lbl_y = div2_y + 3.0f;
-        const float r3_btn_y = div2_y + 13.0f;
-        const float col_w = std::floor((lay.pw - kPadX * 2.0f - kColGap * 3.0f) / 4.0f);
+        ui.fill(lay.px + pad_x, div2_y, lay.pw - pad_x * 2.0f, 1.0f, kHair1);
+        const float r3_lbl_y = div2_y + 2.5f;
+        const float r3_btn_y = div2_y + 10.5f;
+        const float col_w = std::floor((lay.pw - pad_x * 2.0f - kColGap * 3.0f) / 4.0f);
         struct VrCtrl { const char* name; float val; float step; const char* fmt; };
+        // Order matches Settings > VR & Display (Tamanho, Distância, Altura, Lateral).
         const VrCtrl ctrls[4] = {
-            {tr(lay.pt, "Distância", "Distance"), st.hud_distance, 0.10f, "%.1fm"},
             {tr(lay.pt, "Tamanho", "Size"),       st.hud_width,    0.10f, "%.1fm"},
+            {tr(lay.pt, "Distância", "Distance"), st.hud_distance, 0.10f, "%.1fm"},
             {tr(lay.pt, "Altura", "Height"),     -st.hud_drop,     0.04f, "%+.2fm"},
             {tr(lay.pt, "Lateral", "Offset"),     st.hud_offset_x, 0.05f, "%+.2fm"},
         };
@@ -7631,9 +7640,9 @@ private:
                                      hot ? kInk1 : kInk2);
         };
         for (int i = 0; i < 4; ++i) {
-            const float cx = lay.px + kPadX + float(i) * (col_w + kColGap);
+            const float cx = lay.px + pad_x + float(i) * (col_w + kColGap);
             if (i > 0) {
-                ui.fill(cx - kColGap * 0.5f, div2_y + 3.0f, 1.0f, (lay.py + lay.ph - 4.0f) - (div2_y + 3.0f), kHair1);
+                ui.fill(cx - kColGap * 0.5f, div2_y + 2.5f, 1.0f, (lay.py + lay.ph - 3.0f) - (div2_y + 2.5f), kHair1);
             }
             const gt3r::UiRect minus_r{cx, r3_btn_y, kStepBtnW, kStepBtnH};
             const gt3r::UiRect plus_r{cx + col_w - kStepBtnW, r3_btn_y, kStepBtnW, kStepBtnH};
@@ -7667,8 +7676,8 @@ private:
         const float W = ui.width();
         lay.pw = std::min(W - 24.0f, 540.0f);
         // Stay strictly in the safe band y >= 282 below the native GT4 Pause menu (~y=278):
-        // VR panel is 72u tall -> py = 284 (6u clear margin below Exit); flat panel is 44u -> py = 312.
-        lay.ph = lay.has_vr ? 72.0f : 44.0f;
+        // Compact 67u VR panel -> py = 289 (11u clear below Exit, letting rear bumper breathe); flat 44u -> py = 312.
+        lay.ph = lay.has_vr ? 67.0f : 44.0f;
         lay.px = std::floor((W - lay.pw) * 0.5f);
         lay.py = std::max(282.0f, std::floor(Ui::kHeight - lay.ph - 4.0f));
         lay.meta_h = Ui::text_scaled_height(TextScale::Meta);

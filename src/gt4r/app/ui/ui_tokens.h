@@ -92,6 +92,34 @@ inline void draw_play_icon(Ui& ui, float x, float y, float w, float h, Color c) 
     SDL_RenderGeometry(ui.renderer(), nullptr, verts, 3, nullptr, 0);
 }
 
+inline void draw_circle_ring(Ui& ui, float cx, float cy, float r, float thickness, Color c) {
+    if (r <= 0.0f || thickness <= 0.0f || c.a == 0) return;
+    constexpr int kSegs = 20;
+    constexpr float kTwoPi = 6.28318530718f;
+    const float r_in = std::max(0.0f, r - thickness);
+    const SDL_FColor fc{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+    SDL_Vertex verts[(kSegs + 1) * 2];
+    int indices[kSegs * 6];
+    for (int i = 0; i <= kSegs; ++i) {
+        const float a = float(i) * kTwoPi / float(kSegs);
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        verts[i * 2 + 0] = {{cx + ca * r, cy + sa * r}, fc, {0.0f, 0.0f}};
+        verts[i * 2 + 1] = {{cx + ca * r_in, cy + sa * r_in}, fc, {0.0f, 0.0f}};
+    }
+    for (int i = 0; i < kSegs; ++i) {
+        const int b = i * 2;
+        indices[i * 6 + 0] = b + 0;
+        indices[i * 6 + 1] = b + 1;
+        indices[i * 6 + 2] = b + 2;
+        indices[i * 6 + 3] = b + 2;
+        indices[i * 6 + 4] = b + 1;
+        indices[i * 6 + 5] = b + 3;
+    }
+    SDL_SetRenderDrawBlendMode(ui.renderer(), SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(ui.renderer(), nullptr, verts, (kSegs + 1) * 2, indices, kSegs * 6);
+}
+
 // ---------------------------------------------------------------------------
 // Directional scrims (1:1 stops with V4 CSS, pure SDL_RenderGeometry, 0 blur)
 
@@ -225,22 +253,19 @@ inline void draw_btn_race(Ui& ui, const UiRect& r, std::string_view label,
     const UiRect b{r.x, r.y + dy, r.w, r.h};
 
     const bool hot = focused || hovered;
-    const Color top_c = pressed ? kGtRed : hot ? kGtRedHoverTop : Color{216, 28, 42, 255};
-    const Color bot_c = pressed ? Color{176, 20, 32, 255} : hot ? kGtRedHoverBot : Color{180, 18, 30, 255};
+    const Color fill_c = pressed ? Color{186, 22, 34, 255}
+                       : hot     ? kGtRedBright
+                                 : kGtRed;
 
-    // High-contrast outer focus ring separated by a 1u dark gap so active CTA reads instantly at 2 m in VR.
+    // Solid motorsport fill + single clean outer focus ring separated by a crisp dark gap (no inner double border).
     if (focused) {
-        ui.frame_round(b.x - 1.0f, b.y - 1.0f, b.w + 2.0f, b.h + 2.0f, kRadius + 0.5f, 1.0f, Color{6, 8, 12, 235});
-        ui.frame_round(b.x - 2.5f, b.y - 2.5f, b.w + 5.0f, b.h + 5.0f, kRadius + 1.5f, 1.5f, Color{255, 255, 255, 240});
+        ui.frame_round(b.x - 1.5f, b.y - 1.5f, b.w + 3.0f, b.h + 3.0f, kRadius + 0.5f, 1.5f, Color{6, 8, 12, 235});
+        ui.frame_round(b.x - 3.0f, b.y - 3.0f, b.w + 6.0f, b.h + 6.0f, kRadius + 1.5f, 1.5f, Color{255, 255, 255, 235});
     }
 
-    ui.fill_grad_v(b.x + 0.5f, b.y + 0.5f, std::max(0.0f, b.w - 1.0f), std::max(0.0f, b.h - 1.0f), top_c, bot_c);
-    // Crisp hairline border + top specular edge (matches V4 .btn-race)
-    ui.frame_round(b.x, b.y, b.w, b.h, kRadius, 1.0f,
-                   focused ? Color{255, 255, 255, 195} : hovered ? kBtnFocusRing : kBtnBorder);
-    if (!pressed && b.w > 4.0f) {
-        ui.fill(b.x + 1.0f, b.y + 1.0f, b.w - 2.0f, 1.0f,
-                hot ? Color{255, 255, 255, 165} : Color{255, 255, 255, 84});
+    ui.fill_round(b.x, b.y, b.w, b.h, kRadius, fill_c);
+    if (!focused) {
+        ui.frame_round(b.x, b.y, b.w, b.h, kRadius, 1.0f, hovered ? kBtnFocusRing : kBtnBorder);
     }
 
     const float icon_w = 6.0f;

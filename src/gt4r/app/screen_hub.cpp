@@ -10,6 +10,7 @@
 #include "gt4r/app/showroom_stage.h"
 #include "gt4r/app/ui/ui_tokens.h"
 #include "gt4r/app/ui_lang.h"
+#include "gt4r/app/updates.h"
 #include "gt4r/settings/wheel_choice.h"
 
 #include "base/log.h"
@@ -194,6 +195,7 @@ std::pair<Color, Color> marque_livery_colors(std::string_view label, std::string
     };
     if (has("bmw")) return {Color{30, 124, 232, 255}, ui_v4::kGtRed};               // BMW M Blue + M Red
     if (has("ferrari")) return {ui_v4::kGtRed, Color{242, 197, 36, 255}};           // Rosso Corsa + Giallo
+    if (has("red bull") || has("redbull")) return {Color{26, 52, 132, 255}, ui_v4::kGtRed};
     if (has("renault") || has("alpine")) return {Color{58, 169, 232, 255}, Color{242, 197, 36, 255}};
     if (has("mercedes") || has("amg")) return {Color{212, 220, 232, 255}, Color{0, 200, 184, 255}};
     if (has("audi")) return {Color{232, 236, 244, 255}, ui_v4::kGtRed};             // Silver + Audi Sport Red
@@ -497,10 +499,20 @@ HubHeroState read_hero_state(App& app, CarCatalog* catalog, bool pt) {
                 h.car_maker = c->maker;
             }
             const std::vector<CarCatalog::Paint>& paints = catalog->paints(h.car_label);
+            bool mod_without_paints = false;
+            if (app.db()) {
+                if (const db::ModCarDef* mc = app.db()->mod_cars().def(h.car_label)) {
+                    const bool has_own_model = !mc->model_file.empty() || !mc->model_menu.empty() || !mc->model_race.empty() ||
+                                               !mc->model_time[0].empty() || !mc->model_time[1].empty() || !mc->model_time[2].empty();
+                    mod_without_paints = has_own_model && mc->paints.empty();
+                }
+            }
             if (!paints.empty()) {
                 h.paint = std::clamp(h.paint, 0, int(paints.size()) - 1);
-                paint_rgb = paints[size_t(h.paint)].rgb;
-                has_paint_rgb = true;
+                if (!mod_without_paints) {
+                    paint_rgb = paints[size_t(h.paint)].rgb;
+                    has_paint_rgb = true;
+                }
             }
         }
         if (h.car_name.empty() && app.db()) {
@@ -577,7 +589,7 @@ public:
     }
 
     bool menu_input_any_device() const override { return true; }
-    bool update_prompts() const override { return true; }
+    bool update_prompts() const override { return false; }
 
     void update(App& app, double dt) override {
         if (!app.disc()) return;
@@ -855,7 +867,11 @@ private:
             case 7: app.push(make_game_screen(app)); break;
             case 30: app.push(make_quick_race_screen(app, app.disc()->info().game != Game::Prologue)); break;
             case 26: app.push(make_quick_race_screen(app, false)); break;
-            case 28: app.push(make_online_game_screen(app)); break;
+            case 28:
+                if (Updates::enabled(app) && updates().state() == Updates::State::Idle) updates().check_now(app);
+                if (updates().required()) updates().open_dialog();
+                app.push(make_online_game_screen(app));
+                break;
             case 8: app.push(make_controls_screen(app)); break;
             case 9: app.push(make_saves_screen(app)); break;
             case 22: app.push(make_save_editor(app)); break;

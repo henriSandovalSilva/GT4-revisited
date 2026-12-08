@@ -30,14 +30,16 @@ struct VrProfile {
     float eye_scale;
     int screen_resolution;
     bool dynamic_resolution;
+    int foveation;
 };
 
 // Curated VR graphics profiles. Compositor sharpening (XR_FB_composition_layer_settings)
 // stays active on the 3D projection layer in xr_session.cpp.
+// High matches the Wave 15.2 Quest 3 default (72 Hz, 1.00x eye scale, 4x MSAA, 1440p 2D, FFR 1).
 constexpr VrProfile kProfiles[] = {
-    {72, 4, 1.15f, 1440, false}, // Ultra (72 Hz, Time Trial / maximum sharpness)
-    {72, 4, 1.00f, 1080, false}, // High (72 Hz, balanced for 6-car races)
-    {90, 2, 1.00f, 1080, false}, // Performance (90 Hz, maximum fluidity)
+    {72, 4, 1.15f, 1440, false, 1}, // Ultra (72 Hz, Time Trial / maximum sharpness)
+    {72, 4, 1.00f, 1440, false, 1}, // High (72 Hz, balanced default for 6-car races)
+    {90, 2, 1.00f, 1080, false, 1}, // Performance (90 Hz, maximum fluidity)
 };
 
 // Track the eye scale active when this VR session opened so we only show a restart notice when it actually differs.
@@ -87,7 +89,8 @@ int detect_profile(App& app, const gt3r::xr::Session& session) {
         const bool scale_ok = std::fabs(s.eye_scale - p.eye_scale) < 0.015f;
         const bool screen_ok = s.screen_resolution == p.screen_resolution;
         const bool dyn_ok = s.dynamic_resolution == p.dynamic_resolution;
-        if (hz_ok && msaa_ok && scale_ok && screen_ok && dyn_ok) return int(i);
+        const bool ffr_ok = !session.foveation_supported() || s.foveation == p.foveation;
+        if (hz_ok && msaa_ok && scale_ok && screen_ok && dyn_ok && ffr_ok) return int(i);
     }
     return -1;
 }
@@ -155,11 +158,11 @@ VrProfileState vr_profile_state(App& app, bool pt) {
             out.active_index == 2,
         },
         {
-            tr(pt, "Personalizado", "Custom"),
+            "Manual",
             out.active_index == 3 ? (std::to_string(s.refresh_hz) + " Hz") : std::string(),
             out.active_index == 3
                 ? (std::to_string(scale_pct) + "% · " + (active_msaa > 1 ? std::to_string(active_msaa) + "x" : "Off"))
-                : tr(pt, "Ajuste manual", "Manual setup"),
+                : tr(pt, "Ajuste fino", "Fine-tune"),
             tr(pt, "Ajuste fino no bloco Avançado abaixo (taxa de atualização, resolução por olho, MSAA e FFR).",
                "Fine-tune individual knobs in the Advanced section below (refresh rate, eye scale, MSAA and FFR)."),
             out.active_index == 3,
@@ -183,6 +186,7 @@ void vr_apply_profile(App& app, int index) {
     n.eye_scale = p.eye_scale;
     n.screen_resolution = p.screen_resolution;
     n.dynamic_resolution = p.dynamic_resolution;
+    if (session->foveation_supported()) n.foveation = p.foveation;
     app.set_xr_settings(n);
 }
 
@@ -193,7 +197,7 @@ std::string vr_active_profile_label(App& app, bool pt) {
     if (p == 0) return "Ultra 72 Hz";
     if (p == 1) return tr(pt, "Alto 72 Hz", "High 72 Hz");
     if (p == 2) return "Performance 90 Hz";
-    return std::to_string(x->settings().refresh_hz) + " Hz " + tr(pt, "(Personalizado)", "(Custom)");
+    return std::to_string(x->settings().refresh_hz) + " Hz (Manual)";
 }
 
 void vr_display_rows(App& app, SettingsList& primary, SettingsList& advanced) {
@@ -262,8 +266,13 @@ void vr_display_rows(App& app, SettingsList& primary, SettingsList& advanced) {
         std::vector<std::string> theme_names;
         theme_names.reserve(gt3r::xr::kLoftThemeCount);
         for (int ti = 0; ti < gt3r::xr::kLoftThemeCount; ++ti) {
-            const auto& info = gt3r::xr::loft_theme_info(static_cast<gt3r::xr::LoftTheme>(ti));
-            theme_names.emplace_back(pt ? info.name_pt : info.name_en);
+            const auto theme = static_cast<gt3r::xr::LoftTheme>(ti);
+            if (pt && theme == gt3r::xr::LoftTheme::F1Garage) {
+                theme_names.emplace_back("Box F1");
+            } else {
+                const auto& info = gt3r::xr::loft_theme_info(theme);
+                theme_names.emplace_back(pt ? info.name_pt : info.name_en);
+            }
         }
         const size_t cur_theme = std::min(size_t(s.loft_theme), size_t(gt3r::xr::kLoftThemeCount - 1));
         vr.choice(tr(pt, "Ambiente VR dos menus", "VR menu room"), theme_names, cur_theme,

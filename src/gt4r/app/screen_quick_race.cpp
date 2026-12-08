@@ -1120,6 +1120,17 @@ private:
         return specs_cache_.emplace(label, read_car_specs(app_.db(), label)).first->second;
     }
 
+    // Custom-model AC mods without an explicit [paints] section inherit dummy GT4 donor color tables;
+    // hide those fake swatches instead of presenting donor grays/oranges on baked AC liveries.
+    bool car_has_real_paints(const std::string& label) const {
+        if (!app_.db()) return true;
+        const db::ModCarDef* mc = app_.db()->mod_cars().def(label);
+        if (!mc) return true;
+        const bool has_own_model = !mc->model_file.empty() || !mc->model_menu.empty() || !mc->model_race.empty() ||
+                                   !mc->model_time[0].empty() || !mc->model_time[1].empty() || !mc->model_time[2].empty();
+        return !(has_own_model && mc->paints.empty());
+    }
+
     const TrackPreview& track_meta(const std::string& label) {
         auto it = track_cache_.find(label);
         if (it != track_cache_.end() && it->second.loaded) return it->second;
@@ -1282,10 +1293,14 @@ private:
         custom_.car.label = label;
         custom_.car.paint = 0;
         car_win_anchor_ = true;
+        if (focus_zone_ == FocusZone::Paint && (!car_has_real_paints(label) || cars_->paints(label).size() <= 1)) {
+            focus_zone_ = FocusZone::Carousel;
+        }
         keep_custom();
     }
 
     void select_paint(int idx) {
+        if (!car_has_real_paints(custom_.car.label)) return;
         const std::vector<CarCatalog::Paint>& paints = cars_->paints(custom_.car.label);
         if (paints.empty()) return;
         const int clamped = std::clamp(idx, 0, int(paints.size()) - 1);
@@ -1486,7 +1501,8 @@ private:
             ask_name();
             return;
         }
-        if (!is_track && focus_zone_ != FocusZone::LaunchBar && m.pressed(PadButton::Square)) {
+        if (!is_track && focus_zone_ != FocusZone::LaunchBar && m.pressed(PadButton::Square) &&
+            car_has_real_paints(custom_.car.label)) {
             const std::vector<CarCatalog::Paint>& paints = cars_->paints(custom_.car.label);
             if (paints.size() > 1) select_paint((custom_.car.paint + 1) % int(paints.size()));
             return;
@@ -1502,7 +1518,9 @@ private:
             return;
         }
 
-        const bool has_paints = !is_track && cars_->paints(custom_.car.label).size() > 1;
+        const bool has_paints = !is_track && car_has_real_paints(custom_.car.label) &&
+                                cars_->paints(custom_.car.label).size() > 1;
+        if (focus_zone_ == FocusZone::Paint && !has_paints) focus_zone_ = FocusZone::Carousel;
         const int vert = m.vertical();
         if (vert != 0) {
             if (vert < 0) {
@@ -1759,8 +1777,8 @@ private:
         win_start = std::clamp(win_start, 0, max_start);
         const int vis_count = std::min(kCarouselWin, std::max(0, int(items.size()) - win_start));
 
-        const float car_y = 248.0f;
-        const float car_h = 49.0f;
+        const float car_y = 245.0f;
+        const float car_h = 54.0f;
         const bool show_nav = int(items.size()) > kCarouselWin;
         const float nav_w = 17.0f;
         const float nav_gap = 4.0f;
@@ -1977,8 +1995,9 @@ private:
         const float body_h = Ui::text_scaled_height(TextScale::Body);
         const float tab_h = Ui::text_scaled_height(TextScale::Tab);
 
+        const bool real_paints = car_has_real_paints(custom_.car.label);
         const std::vector<CarCatalog::Paint>& paints = cars_->paints(custom_.car.label);
-        const bool has_paints = !paints.empty();
+        const bool has_paints = real_paints && !paints.empty();
 
         const float perf_row_h = std::max(tab_h, 12.0f) + 2.0f;
         const float sub_block = subline.empty() ? 0.0f : (body_h + 8.0f);
@@ -2029,7 +2048,7 @@ private:
         const float lw = std::ceil(Ui::text_scaled_width(orbit_lbl, TextScale::Meta));
         const float pill_w = gw + 4.0f + lw + 12.0f;
         const float pill_h = 18.0f;
-        const UiRect pill{ui.width() - ui_v4::kMarginX - pill_w, 224.0f, pill_w, pill_h};
+        const UiRect pill{ui.width() - ui_v4::kMarginX - pill_w, 222.0f, pill_w, pill_h};
         ui.fill_round(pill.x, pill.y, pill.w, pill.h, ui_v4::kRadius, ui_v4::kPlateDark);
         ui.frame_round(pill.x, pill.y, pill.w, pill.h, ui_v4::kRadius, 1.0f, ui_v4::kHair1);
         (void)ui_v4::draw_prompt_pair(ui, pill.x + 6.0f, pill.y + pill.h * 0.5f, "RS", orbit_lbl, true);
@@ -2100,27 +2119,40 @@ private:
     void render_track_tile(Ui& ui, const UiRect& r, const std::string& label, bool active, bool pt) {
         const TrackPreview& meta = track_meta(label);
         const float pad_x = 6.0f;
-        const float pad_y = 6.0f;
+        const float pad_top = 5.0f;
+        const float pad_bot = 4.5f;
 
         const char* origin = is_mod_course(label) ? "AC MOD" : "GT4";
-        ui.text_scaled(r.x + pad_x, r.y + pad_y, origin, TextScale::Meta, active ? ui_v4::kInk2 : ui_v4::kInk3);
+        ui.text_scaled(r.x + pad_x, r.y + pad_top, origin, TextScale::Meta, active ? ui_v4::kInk2 : ui_v4::kInk3);
 
         if (!meta.outline.empty()) {
-            const UiRect mini_box{r.right() - 36.0f, r.y + 4.0f, 30.0f, 18.0f};
+            const UiRect mini_box{r.right() - 36.0f, r.y + 3.0f, 30.0f, 17.0f};
             draw_track_outline(ui, mini_box, meta, OutlineStyle{1.2f, active ? 1.0f : 0.80f, false, pt});
         }
 
         const float tab_h = Ui::text_scaled_height(TextScale::Tab);
         const float meta_h = Ui::text_scaled_height(TextScale::Meta);
+        const float text_w = std::max(24.0f, r.w - pad_x * 2.0f);
         const bool has_len = meta.length_km.has_value();
-        const float name_y = has_len ? (r.bottom() - pad_y - meta_h - 2.0f - tab_h) : (r.bottom() - pad_y - tab_h);
-        ui.text_scaled(r.x + pad_x, name_y, Ui::clip_scaled(course_name(label), r.w - pad_x * 2.0f, TextScale::Tab),
-                       TextScale::Tab, ui_v4::kInk1);
+        const float meta_y = r.bottom() - pad_bot - meta_h;
+
+        std::vector<std::string> lines = Ui::wrap_scaled(course_name(label), text_w, TextScale::Tab);
+        if (lines.empty()) lines.push_back(course_name(label));
+        if (lines.size() > 2) {
+            lines.resize(2);
+            lines[1] = Ui::clip_scaled(lines[1], text_w, TextScale::Tab);
+        }
+        const float line_step = tab_h + 1.8f;
+        const float block_h = float(lines.size()) * tab_h + (lines.size() > 1 ? 1.8f : 0.0f);
+        const float name_bottom = has_len ? (meta_y - 2.5f) : (r.bottom() - pad_bot);
+        const float name_y = std::floor(name_bottom - block_h);
+        for (size_t li = 0; li < lines.size(); ++li) {
+            ui.text_scaled(r.x + pad_x, name_y + float(li) * line_step, lines[li], TextScale::Tab, ui_v4::kInk1);
+        }
 
         if (has_len) {
             const std::string len_txt = format_km(*meta.length_km, pt);
-            ui.text_scaled(r.x + pad_x, r.bottom() - pad_y - meta_h,
-                           Ui::clip_scaled(len_txt, r.w - pad_x * 2.0f, TextScale::Meta),
+            ui.text_scaled(r.x + pad_x, meta_y, Ui::clip_scaled(len_txt, text_w, TextScale::Meta),
                            TextScale::Meta, active ? ui_v4::kInk2 : ui_v4::kInk3);
         }
     }
@@ -2128,11 +2160,12 @@ private:
     void render_car_tile(App& app, Ui& ui, const UiRect& r, const std::string& label, bool active) {
         const bool pt = ui_pt(app.config());
         const CarCatalog::Car* car = cars_->find(label);
+        const bool real_paints = car_has_real_paints(label);
         const std::vector<CarCatalog::Paint>& paints = cars_->paints(label);
         const int p_idx = (label == custom_.car.label) ? std::clamp(custom_.car.paint, 0, std::max(0, int(paints.size()) - 1)) : 0;
 
-        Color liv = ui_v4::kInk3;
-        if (!paints.empty()) {
+        Color liv = active ? ui_v4::kGtRed : ui_v4::kHair3;
+        if (real_paints && !paints.empty()) {
             const auto& rgb = paints[size_t(p_idx)].rgb;
             liv = Color{rgb[0], rgb[1], rgb[2], 255};
         }
@@ -2140,27 +2173,52 @@ private:
 
         const float pad_l = 7.0f;
         const float pad_r = 5.0f;
-        const float pad_y = 6.0f;
+        const float pad_top = 5.0f;
+        const float pad_bot = 4.5f;
 
         std::string tag = is_mod_car(label) ? std::string("AC MOD")
                                             : (car && !car->maker.empty() ? upper_utf8(car->maker) : std::string("GT4"));
-        const float tag_max = std::max(28.0f, r.w - pad_l - 44.0f);
-        ui.text_scaled(r.x + pad_l, r.y + pad_y, Ui::clip_scaled(tag, tag_max, TextScale::Meta), TextScale::Meta,
+        const float tag_max = std::max(28.0f, r.w - pad_l - 42.0f);
+        ui.text_scaled(r.x + pad_l, r.y + pad_top, Ui::clip_scaled(tag, tag_max, TextScale::Meta), TextScale::Meta,
                        active ? ui_v4::kInk2 : ui_v4::kInk3);
 
-        car_icons_.draw(app, label, {r.right() - pad_r, r.y + 3.0f, 38.0f, 21.0f, u8(active ? 255 : 228)});
+        car_icons_.draw(app, label, {r.right() - pad_r, r.y + 2.5f, 36.0f, 17.5f, u8(active ? 255 : 228)});
 
         const float tab_h = Ui::text_scaled_height(TextScale::Tab);
         const float meta_h = Ui::text_scaled_height(TextScale::Meta);
-        const float name_y = r.bottom() - pad_y - meta_h - 2.0f - tab_h;
-        ui.text_scaled(r.x + pad_l, name_y, Ui::clip_scaled(car ? car->name : label, r.w - pad_l - pad_r, TextScale::Tab),
-                       TextScale::Tab, ui_v4::kInk1);
+        const float text_w = std::max(24.0f, r.w - pad_l - pad_r);
+        const float meta_y = r.bottom() - pad_bot - meta_h;
 
-        const int pc = int(paints.size());
+        const std::string display_name = car ? car->name : label;
+        std::vector<std::string> lines = Ui::wrap_scaled(display_name, text_w, TextScale::Tab);
+        if (lines.empty()) lines.push_back(display_name);
+        if (lines.size() > 2) {
+            lines.resize(2);
+            lines[1] = Ui::clip_scaled(lines[1], text_w, TextScale::Tab);
+        }
+        const float line_step = tab_h + 1.8f;
+        const float block_h = float(lines.size()) * tab_h + (lines.size() > 1 ? 1.8f : 0.0f);
+        const float name_y = std::floor(meta_y - 2.5f - block_h);
+        for (size_t li = 0; li < lines.size(); ++li) {
+            ui.text_scaled(r.x + pad_l, name_y + float(li) * line_step, lines[li], TextScale::Tab, ui_v4::kInk1);
+        }
+
+        const CarSpecs& sp = specs_of(label);
+        const int yr = sp.year.value_or(car ? car->year : 0);
         std::string meta_txt;
-        if (car && car->year >= 1880 && car->year <= 2100) meta_txt = std::to_string(car->year) + " · ";
-        meta_txt += std::to_string(pc) + (pc == 1 ? tr(pt, " pintura", " paint") : tr(pt, " pinturas", " paints"));
-        ui.text_scaled(r.x + pad_l, r.bottom() - pad_y - meta_h, Ui::clip_scaled(meta_txt, r.w - pad_l - pad_r, TextScale::Meta),
+        if (yr >= 1880 && yr <= 2100) meta_txt = std::to_string(yr);
+        if (real_paints) {
+            const int pc = int(paints.size());
+            if (!meta_txt.empty()) meta_txt += " · ";
+            meta_txt += std::to_string(pc) + (pc == 1 ? tr(pt, " pintura", " paint") : tr(pt, " pinturas", " paints"));
+        } else {
+            const std::string pwr = sp.power_text(pt);
+            if (!pwr.empty() && pwr != "\xE2\x80\x94") {
+                if (!meta_txt.empty()) meta_txt += " · ";
+                meta_txt += pwr;
+            }
+        }
+        ui.text_scaled(r.x + pad_l, meta_y, Ui::clip_scaled(meta_txt, text_w, TextScale::Meta),
                        TextScale::Meta, active ? ui_v4::kInk2 : ui_v4::kInk3);
     }
 

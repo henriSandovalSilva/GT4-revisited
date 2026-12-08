@@ -390,10 +390,11 @@ bool App::init(int argc, char** argv) {
         // screen under it ([game] start = hub: the home screen).
         else if (start_ == "game" || (start_.empty() && config_.get("game", "start").value_or("game") != "hub")) push(make_game_screen(*this));
     } else push(make_setup_screen());
-    // The update check and the Discord status: scripted runs reach neither unless asked (GT4R_UPDATE_CHECK=1, GT4R_DISCORD=1).
+    // Never hit the relay server automatically at boot (keeps offline/Quest 3 Hub clean even with Wi-Fi on);
+    // version checks run explicitly when entering Online or via Settings > Disc > Check now (or GT4R_UPDATE_CHECK=1).
     const char* uc = SDL_getenv("GT4R_UPDATE_CHECK");
     const char* dc = SDL_getenv("GT4R_DISCORD");
-    updates().startup(*this, !scripted_ || (uc && *uc == '1'));
+    updates().startup(*this, uc && *uc == '1');
     discord_status().startup(*this, !scripted_ || (dc && *dc == '1'));
     last_ticks_ = start_ticks_ = SDL_GetTicksNS();
     return true;

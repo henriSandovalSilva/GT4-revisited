@@ -63,10 +63,13 @@ void Updates::startup(App& app, bool network) {
     url_ = cfg.get("online", "update_url").value_or("");
     if (!web_url(url_)) url_.clear();
     checked_ = cfg.get("online", "update_checked").value_or("");
-    update_due(); // the answer kept may already call for the prompt
-    // The online races' server is asked at startup (none when the player chose none).
-    const std::string chosen = online_server(cfg);
-    if (network && enabled(app) && !chosen.empty()) start(app, chosen);
+    startup_due_ = false;
+    // Only arm automatic startup prompts / network check when explicitly requested by the caller.
+    if (network) {
+        update_due();
+        const std::string chosen = online_server(cfg);
+        if (enabled(app) && !chosen.empty()) start(app, chosen);
+    }
 }
 
 void Updates::check_now(App& app) { start(app, server(app)); }

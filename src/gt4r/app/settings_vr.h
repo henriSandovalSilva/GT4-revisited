@@ -12,7 +12,7 @@
 namespace gt4r {
 
 struct VrProfileCard {
-    std::string title;    // "Ultra", "Alto", "Performance", "Personalizado"
+    std::string title;    // "Ultra", "Alto", "Performance", "Manual"
     std::string headline; // "72 Hz", "90 Hz"
     std::string spec;     // "115% · 4x MSAA"
     std::string desc;     // 1-line contextual explanation for the bottom strip
