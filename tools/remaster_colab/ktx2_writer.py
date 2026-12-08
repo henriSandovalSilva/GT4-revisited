@@ -401,6 +401,19 @@ def preserve_alpha_coverage(
     return Image.fromarray(out, mode="RGBA")
 
 
+def is_alpha_cutout(image: Image.Image) -> bool:
+    """Return True only for real cutouts (min_a == 0 and max_a >= 250).
+
+    PS2/GT4 textures often carry partial alpha (max_a < 250) for reflectivity or soft foliage
+    weights; running alpha-coverage rescaling on them blows up mip alpha and causes mip popping.
+    """
+    arr = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+    if arr.size == 0:
+        return False
+    alpha = arr[:, :, 3]
+    return int(alpha.min()) == 0 and int(alpha.max()) >= 250
+
+
 def build_mip_chain(
     image: Image.Image,
     *,
@@ -408,16 +421,16 @@ def build_mip_chain(
 ) -> list[Image.Image]:
     """Generate a full mipmap chain from base resolution down to 1x1.
 
-    When `alpha_cutoff` is set (default 0.5) and mip 0 has partial alpha coverage
-    (0 < coverage < 1), each downscaled mip level applies Castaño alpha-coverage
-    preservation while keeping the underlying premultiplied downscale chain unscaled.
+    When `alpha_cutoff` is set (default 0.5) and mip 0 is a real cutout (`min_a == 0` and
+    `max_a >= 250`) with partial coverage (0 < coverage < 1), each downscaled mip level applies
+    Castaño alpha-coverage preservation while keeping the underlying premultiplied chain unscaled.
     """
     base = image.convert("RGBA")
     w, h = base.size
     levels = [base]
 
     target_cov: float | None = None
-    if alpha_cutoff is not None and 0.0 < alpha_cutoff < 1.0:
+    if alpha_cutoff is not None and 0.0 < alpha_cutoff < 1.0 and is_alpha_cutout(base):
         cov0 = alpha_coverage(base, alpha_cutoff)
         if 0.0 < cov0 < 1.0:
             target_cov = cov0
@@ -526,19 +539,25 @@ def image_to_ktx2(
 ) -> bytes:
     """Convert a PIL Image to a complete KTX2 v2 ASTC 4x4/6x6 byte payload with mipmaps."""
     base = image.convert("RGBA")
+    effective_block_size = block_size
+    effective_quality = quality
+    if is_alpha_cutout(base):
+        effective_block_size = "4x4"
+        if effective_quality.lower() in ("fastest", "fast"):
+            effective_quality = "medium"
     mip_images = build_mip_chain(base, alpha_cutoff=alpha_cutoff) if generate_mipmaps else [base]
     encoded = [
         encode_image_level_astc(
             mip,
-            block_size=block_size,
+            block_size=effective_block_size,
             srgb=srgb,
-            quality=quality,
+            quality=effective_quality,
             astcenc_bin=astcenc_bin,
             allow_fallback=allow_fallback,
         )
         for mip in mip_images
     ]
-    return write_ktx2(encoded, base.width, base.height, block_size=block_size, srgb=srgb)
+    return write_ktx2(encoded, base.width, base.height, block_size=effective_block_size, srgb=srgb)
 
 
 def parse_ktx2_header(data: bytes) -> dict:

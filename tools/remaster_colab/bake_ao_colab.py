@@ -29,6 +29,7 @@ import argparse
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -71,6 +72,37 @@ GLTF_TYPE_COMPS = {
 NON_OCCLUDER_PREFIXES = ("SKY_", "COL_", "WALL_", "START_", "CP_", "AI_LINE")
 NON_VISUAL_PREFIXES = ("SKY_", "WALL_", "START_", "CP_", "AI_LINE")
 
+NON_OCCLUDER_DECAL_TOKENS = (
+    "decal",
+    "skid",
+    "groove",
+    "overlay",
+    "shadow_plane",
+    "shadowplane",
+    "blob_shadow",
+    "marking",
+    "road_line",
+    "roadline",
+    "track_line",
+    "trackline",
+    "paint_line",
+    "sticker",
+    "badge",
+)
+
+INTERIOR_NODE_TOKENS = (
+    "interior",
+    "cockpit",
+    "steering_wheel",
+    "steering",
+    "dashboard",
+    "dash",
+    "cabin",
+    "console",
+)
+
+_LOD_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])lod[_-]?([0-9]+)(?:$|[^a-z0-9])", re.IGNORECASE)
+
 
 @dataclass
 class BakeConfig:
@@ -78,12 +110,15 @@ class BakeConfig:
     max_distance: float = 25.0
     ray_bias: float = 0.02
     ground_bounce: float = 0.35
-    ao_min: float = 0.22
+    ao_min: float = 0.45
+    interior_ao_min: float = 0.60
     ao_power: float = 1.0
+    srgb_encode: bool = True
     sky_vis_col: bool = False
     col_height_offset: float = 0.35
     col_sky_min: float = 0.12
-    backend: str = "auto"  # "auto" | "warp" | "numpy"
+    backend: str = "auto"  # "auto" | "cuda" | "warp" | "numpy"
+    require_cuda: bool = False
 
 
 @dataclass
@@ -170,6 +205,62 @@ def _collect_node_world_matrices(doc: dict[str, Any]) -> list[tuple[int, str, np
     for root in roots:
         walk(root, identity)
     return result
+
+
+def _parse_lod_from_name(name: str) -> int | None:
+    """Extract numeric LOD index (0, 1, 2, ...) from a node name, or None if unspecified."""
+    if not name:
+        return None
+    m = _LOD_TOKEN_RE.search(name)
+    if m is not None:
+        return int(m.group(1))
+    return None
+
+
+def _collect_node_lod_groups(doc: dict[str, Any]) -> dict[int, int]:
+    """Map every visited node index to its inherited LOD group (0 = LOD0/default, 1 = LOD1, 2 = LOD2, ...)."""
+    nodes = doc.get("nodes") or []
+    scenes = doc.get("scenes") or []
+    if not nodes:
+        return {}
+
+    if scenes:
+        scene_idx = int(doc.get("scene", 0))
+        scene_idx = max(0, min(scene_idx, len(scenes) - 1))
+        roots = [int(i) for i in (scenes[scene_idx].get("nodes") or [])]
+    else:
+        children_set: set[int] = set()
+        for n in nodes:
+            for c in n.get("children") or []:
+                children_set.add(int(c))
+        roots = [i for i in range(len(nodes)) if i not in children_set]
+
+    lod_map: dict[int, int] = {}
+
+    def walk(idx: int, parent_lod: int) -> None:
+        if idx < 0 or idx >= len(nodes) or idx in lod_map:
+            return
+        node = nodes[idx]
+        own_lod = _parse_lod_from_name(str(node.get("name", "")))
+        cur_lod = own_lod if own_lod is not None else parent_lod
+        lod_map[idx] = cur_lod
+        for child in node.get("children") or []:
+            walk(int(child), cur_lod)
+
+    for root in roots:
+        walk(root, 0)
+    return lod_map
+
+
+def _is_interior_target(node_name: str, doc: dict[str, Any], prim: dict[str, Any]) -> bool:
+    """Return True if node or material represents a car cockpit/interior/steering wheel."""
+    parts = [node_name.lower()]
+    materials = doc.get("materials") or []
+    mat_idx = prim.get("material")
+    if mat_idx is not None and 0 <= int(mat_idx) < len(materials):
+        parts.append(str(materials[int(mat_idx)].get("name", "")).lower())
+    combined = " ".join(parts)
+    return any(tok in combined for tok in INTERIOR_NODE_TOKENS)
 
 
 def _read_accessor(doc: dict[str, Any], bin_data: bytes | bytearray, acc_idx: int) -> np.ndarray:
@@ -374,22 +465,48 @@ def _raycast_numpy(
     return hits
 
 
-def _try_init_warp(backend: str) -> tuple[Any | None, str]:
-    """Return (warp_module, device_str) if Warp is requested and usable, else (None, 'numpy')."""
-    if backend == "numpy":
+def _try_init_warp(backend: str, *, require_cuda: bool = False) -> tuple[Any | None, str]:
+    """Return (warp_module, device_str) if Warp CUDA is usable, else (None, 'numpy').
+
+    Never silently falls back to CPU when `backend` is `'cuda'` or `'warp'` or `require_cuda=True`.
+    """
+    b = str(backend or "auto").strip().lower()
+    if b == "numpy":
+        if require_cuda:
+            raise RuntimeError(
+                "CUDA GPU is required (--require-cuda) but --backend numpy was explicitly requested."
+            )
         return None, "numpy"
+
+    strict_cuda = require_cuda or b in ("cuda", "warp")
     try:
         import warp as wp  # type: ignore[import-not-found]
-    except Exception:
-        if backend == "warp":
-            raise RuntimeError("NVIDIA Warp (`warp-lang`) was requested via --backend warp but is not installed.")
+    except Exception as exc:
+        if strict_cuda:
+            raise RuntimeError(
+                f"NVIDIA Warp CUDA was required (backend={b!r}, require_cuda={require_cuda}) "
+                f"but `warp-lang` is not installed: {exc}"
+            ) from exc
+        print(
+            "[bake_ao_colab] WARNING: `warp-lang` not installed; falling back to NumPy CPU. "
+            "Pass --require-cuda or --backend cuda to fail fast.",
+            file=sys.stderr,
+        )
         return None, "numpy"
 
     wp.init()
     if wp.is_cuda_available():
         return wp, "cuda:0"
-    if backend == "warp":
-        return wp, "cpu"
+    if strict_cuda:
+        raise RuntimeError(
+            f"CUDA GPU was required (backend={b!r}, require_cuda={require_cuda}) "
+            "but NVIDIA Warp reports wp.is_cuda_available() == False. Refusing silent CPU fallback."
+        )
+    print(
+        "[bake_ao_colab] WARNING: NVIDIA Warp found no CUDA GPU; falling back to NumPy CPU. "
+        "Pass --require-cuda or --backend cuda to fail fast.",
+        file=sys.stderr,
+    )
     return None, "numpy"
 
 
@@ -408,6 +525,7 @@ def _make_warp_kernels(wp: Any):
         ground_bounce: float,
         ao_min: float,
         ao_power: float,
+        srgb_encode: int,
         out_ao: wp.array(dtype=float),
     ):
         tid = wp.tid()
@@ -428,7 +546,9 @@ def _make_warp_kernels(wp: Any):
             ls = samples[s]
             d = wp.normalize(tangent * ls[0] + bitangent * ls[1] + n * ls[2])
             # Skylight (d.y >= 0) carries weight 1.0; ground hemisphere carries neutral bounce.
-            w = 1.0 if d[1] >= 0.0 else ground_bounce
+            w = ground_bounce
+            if d[1] >= 0.0:
+                w = 1.0
             weight_sum = weight_sum + w
             q = wp.mesh_query_ray(mesh_id, origin, d, max_distance)
             if not q.result:
@@ -436,7 +556,12 @@ def _make_warp_kernels(wp: Any):
 
         raw_ao = accum / wp.max(weight_sum, 1e-6)
         shaped = wp.pow(wp.clamp(raw_ao, 0.0, 1.0), ao_power)
-        out_ao[tid] = ao_min + (1.0 - ao_min) * shaped
+        if srgb_encode != 0:
+            floor_lin = wp.pow(wp.clamp(ao_min, 0.0, 1.0), 2.2)
+            ao_lin = floor_lin + (1.0 - floor_lin) * shaped
+            out_ao[tid] = wp.pow(wp.clamp(ao_lin, 0.0, 1.0), 1.0 / 2.2)
+        else:
+            out_ao[tid] = ao_min + (1.0 - ao_min) * shaped
 
     @wp.kernel
     def bake_sky_vis_kernel(
@@ -474,6 +599,8 @@ def _bake_ao_numpy(
     tri_e2: np.ndarray,
     local_samples: np.ndarray,
     cfg: BakeConfig,
+    *,
+    ao_min_override: float | None = None,
 ) -> np.ndarray:
     num_verts = len(positions)
     num_samples = len(local_samples)
@@ -504,7 +631,12 @@ def _bake_ao_numpy(
     unoccluded = (~hits_2d).astype(np.float32)
     raw_ao = np.sum(unoccluded * weights, axis=1) / np.maximum(np.sum(weights, axis=1), 1e-6)
     shaped = np.power(np.clip(raw_ao, 0.0, 1.0), float(cfg.ao_power))
-    return (float(cfg.ao_min) + (1.0 - float(cfg.ao_min)) * shaped).astype(np.float32)
+    eff_ao_min = float(cfg.ao_min if ao_min_override is None else ao_min_override)
+    if cfg.srgb_encode:
+        floor_lin = float(np.clip(eff_ao_min, 0.0, 1.0)) ** 2.2
+        ao_lin = floor_lin + (1.0 - floor_lin) * shaped
+        return np.power(np.clip(ao_lin, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
+    return (eff_ao_min + (1.0 - eff_ao_min) * shaped).astype(np.float32)
 
 
 def _bake_sky_vis_numpy(
@@ -540,6 +672,28 @@ def _is_material_blend(doc: dict[str, Any], prim: dict[str, Any]) -> bool:
         return False
     mat = materials[mat_idx]
     return str(mat.get("alphaMode", "OPAQUE")).upper() == "BLEND"
+
+
+def _is_non_occluder_primitive(doc: dict[str, Any], prim: dict[str, Any], node_name: str = "") -> bool:
+    """Return True if a primitive must be excluded from the AO occluder BVH.
+
+    Excludes BLEND (glass), MASK (trees, fences, grilles — avoids solid box shadows),
+    and coplanar decals/overlays/skidmarks (avoids black self-intersection patches).
+    """
+    materials = doc.get("materials") or []
+    mat_idx = prim.get("material")
+    mat_name = ""
+    if mat_idx is not None and 0 <= int(mat_idx) < len(materials):
+        mat = materials[int(mat_idx)]
+        alpha_mode = str(mat.get("alphaMode", "OPAQUE")).upper()
+        if alpha_mode in ("BLEND", "MASK"):
+            return True
+        mat_name = str(mat.get("name", "")).lower()
+
+    combined = f"{node_name.lower()} {mat_name}"
+    if any(tok in combined for tok in NON_OCCLUDER_DECAL_TOKENS):
+        return True
+    return False
 
 
 def _append_color_accessor(
@@ -610,11 +764,13 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
         return glb_bytes, stats
 
     visited = _collect_node_world_matrices(doc)
+    node_lods = _collect_node_lod_groups(doc)
 
-    # Pass 1: Build world-space occluder mesh from opaque visual primitives.
-    occ_verts_list: list[np.ndarray] = []
-    occ_tris_list: list[np.ndarray] = []
-    vert_base = 0
+    # Pass 1: Build isolated world-space occluder meshes per LOD group (LOD0, LOD1, LOD2, ...)
+    # so overlapping car LOD meshes never self-occlude each other with black patches.
+    occ_verts_by_lod: dict[int, list[np.ndarray]] = {}
+    occ_tris_by_lod: dict[int, list[np.ndarray]] = {}
+    vert_base_by_lod: dict[int, int] = {}
 
     for node_idx, node_name, world in visited:
         node = nodes[node_idx]
@@ -624,6 +780,7 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
         uname = node_name.upper()
         if any(uname.startswith(p) for p in NON_OCCLUDER_PREFIXES):
             continue
+        lod_group = node_lods.get(node_idx, 0)
         mesh = meshes[int(mesh_idx)]
         for prim in mesh.get("primitives") or []:
             if int(prim.get("mode", 4)) != 4:
@@ -631,7 +788,7 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
             attrs = prim.get("attributes") or {}
             if "POSITION" not in attrs:
                 continue
-            if _is_material_blend(doc, prim):
+            if _is_non_occluder_primitive(doc, prim, node_name):
                 continue
 
             local_pos = _read_accessor(doc, bin_data, int(attrs["POSITION"])).astype(np.float32)
@@ -639,46 +796,55 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
             if len(tris) == 0:
                 continue
             world_pos = _transform_points(local_pos, world)
-            occ_verts_list.append(world_pos)
-            occ_tris_list.append(tris + vert_base)
-            vert_base += len(world_pos)
+            vbase = vert_base_by_lod.get(lod_group, 0)
+            occ_verts_by_lod.setdefault(lod_group, []).append(world_pos)
+            occ_tris_by_lod.setdefault(lod_group, []).append(tris + vbase)
+            vert_base_by_lod[lod_group] = vbase + len(world_pos)
 
-    if occ_verts_list:
-        occ_verts = np.ascontiguousarray(np.concatenate(occ_verts_list, axis=0), dtype=np.float32)
-        occ_tris = np.ascontiguousarray(np.concatenate(occ_tris_list, axis=0), dtype=np.int32)
-    else:
-        occ_verts = np.zeros((0, 3), dtype=np.float32)
-        occ_tris = np.zeros((0, 3), dtype=np.int32)
+    occ_by_lod: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for lod_group, vlist in occ_verts_by_lod.items():
+        ov = np.ascontiguousarray(np.concatenate(vlist, axis=0), dtype=np.float32)
+        ot = np.ascontiguousarray(np.concatenate(occ_tris_by_lod[lod_group], axis=0), dtype=np.int32)
+        occ_by_lod[lod_group] = (ov, ot)
 
-    stats.occluder_triangles = int(len(occ_tris))
+    stats.occluder_triangles = int(sum(len(ot) for _, ot in occ_by_lod.values()))
 
     # Initialize raycast backend (NVIDIA Warp on Colab GPU or NumPy fallback).
-    wp, wp_device = _try_init_warp(cfg.backend)
+    wp, wp_device = _try_init_warp(cfg.backend, require_cuda=cfg.require_cuda)
     local_samples = _cosine_hemisphere_samples(cfg.num_samples)
     sky_samples = _upper_sky_hemisphere_samples(cfg.num_samples)
 
-    wp_mesh = None
+    wp_meshes_by_lod: dict[int, Any] = {}
     wp_ao_kernel = None
     wp_sky_kernel = None
     wp_local_samples = None
     wp_sky_samples = None
-    tri_v0 = tri_e1 = tri_e2 = np.zeros((0, 3), dtype=np.float32)
+    numpy_tris_by_lod: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    empty_tri_tuple = (
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.float32),
+    )
 
-    if wp is not None and len(occ_tris) > 0:
+    if wp is not None and stats.occluder_triangles > 0:
         stats.backend_used = f"warp:{wp_device}"
         wp_ao_kernel, wp_sky_kernel = _make_warp_kernels(wp)
-        wp_mesh = wp.Mesh(
-            points=wp.array(occ_verts, dtype=wp.vec3, device=wp_device),
-            indices=wp.array(occ_tris.reshape(-1), dtype=wp.int32, device=wp_device),
-        )
+        for lod_group, (ov, ot) in occ_by_lod.items():
+            if len(ot) > 0:
+                wp_meshes_by_lod[lod_group] = wp.Mesh(
+                    points=wp.array(ov, dtype=wp.vec3, device=wp_device),
+                    indices=wp.array(ot.reshape(-1), dtype=wp.int32, device=wp_device),
+                )
         wp_local_samples = wp.array(local_samples, dtype=wp.vec3, device=wp_device)
         wp_sky_samples = wp.array(sky_samples, dtype=wp.vec3, device=wp_device)
     else:
         stats.backend_used = "numpy"
-        if len(occ_tris) > 0:
-            tri_v0 = occ_verts[occ_tris[:, 0]]
-            tri_e1 = occ_verts[occ_tris[:, 1]] - tri_v0
-            tri_e2 = occ_verts[occ_tris[:, 2]] - tri_v0
+        for lod_group, (ov, ot) in occ_by_lod.items():
+            if len(ot) > 0:
+                tv0 = ov[ot[:, 0]]
+                te1 = ov[ot[:, 1]] - tv0
+                te2 = ov[ot[:, 2]] - tv0
+                numpy_tris_by_lod[lod_group] = (tv0, te1, te2)
 
     # Ensure instanced meshes do not overwrite each other's baked vertex colors.
     mesh_use_count: dict[int, int] = {}
@@ -754,14 +920,16 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
             world_pos = _transform_points(local_pos, world)
 
             if is_col:
-                if wp is not None and wp_mesh is not None and wp_sky_kernel is not None:
+                col_wp_mesh = wp_meshes_by_lod.get(0)
+                col_v0, col_e1, col_e2 = numpy_tris_by_lod.get(0, empty_tri_tuple)
+                if wp is not None and col_wp_mesh is not None and wp_sky_kernel is not None:
                     wp_pos = wp.array(world_pos, dtype=wp.vec3, device=wp_device)
                     wp_out = wp.zeros(len(world_pos), dtype=float, device=wp_device)
                     wp.launch(
                         wp_sky_kernel,
                         dim=len(world_pos),
                         inputs=[
-                            wp_mesh.id,
+                            col_wp_mesh.id,
                             wp_pos,
                             wp_sky_samples,
                             len(sky_samples),
@@ -775,7 +943,7 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                     wp.synchronize()
                     sky_vis = wp_out.numpy().astype(np.float32)
                 else:
-                    sky_vis = _bake_sky_vis_numpy(world_pos, tri_v0, tri_e1, tri_e2, sky_samples, cfg)
+                    sky_vis = _bake_sky_vis_numpy(world_pos, col_v0, col_e1, col_e2, sky_samples, cfg)
 
                 rgb = np.stack([sky_vis, sky_vis, sky_vis], axis=1)
                 attrs["COLOR_0"] = _append_vec3_color_accessor(doc, bin_buf, rgb)
@@ -791,7 +959,12 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                     tris = _read_primitive_indices(doc, bin_data, prim, len(local_pos))
                     world_nrm = _compute_smooth_normals(world_pos, tris)
 
-                if wp is not None and wp_mesh is not None and wp_ao_kernel is not None:
+                lod_group = node_lods.get(node_idx, 0)
+                eff_ao_min = cfg.interior_ao_min if _is_interior_target(node_name, doc, prim) else cfg.ao_min
+                lod_wp_mesh = wp_meshes_by_lod.get(lod_group)
+                lod_v0, lod_e1, lod_e2 = numpy_tris_by_lod.get(lod_group, empty_tri_tuple)
+
+                if wp is not None and lod_wp_mesh is not None and wp_ao_kernel is not None:
                     wp_pos = wp.array(world_pos, dtype=wp.vec3, device=wp_device)
                     wp_nrm = wp.array(world_nrm, dtype=wp.vec3, device=wp_device)
                     wp_out = wp.zeros(len(world_pos), dtype=float, device=wp_device)
@@ -799,7 +972,7 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                         wp_ao_kernel,
                         dim=len(world_pos),
                         inputs=[
-                            wp_mesh.id,
+                            lod_wp_mesh.id,
                             wp_pos,
                             wp_nrm,
                             wp_local_samples,
@@ -807,8 +980,9 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                             float(cfg.ray_bias),
                             float(cfg.max_distance),
                             float(cfg.ground_bounce),
-                            float(cfg.ao_min),
+                            float(eff_ao_min),
                             float(cfg.ao_power),
+                            1 if cfg.srgb_encode else 0,
                             wp_out,
                         ],
                         device=wp_device,
@@ -816,7 +990,16 @@ def bake_glb_bytes(glb_bytes: bytes, config: BakeConfig | None = None) -> tuple[
                     wp.synchronize()
                     ao = wp_out.numpy().astype(np.float32)
                 else:
-                    ao = _bake_ao_numpy(world_pos, world_nrm, tri_v0, tri_e1, tri_e2, local_samples, cfg)
+                    ao = _bake_ao_numpy(
+                        world_pos,
+                        world_nrm,
+                        lod_v0,
+                        lod_e1,
+                        lod_e2,
+                        local_samples,
+                        cfg,
+                        ao_min_override=eff_ao_min,
+                    )
 
                 # Multiply existing RGB vertex colors if present; preserve VEC4 vertex alpha
                 # when COLOR_0 is already VEC4, otherwise write VEC3 so material alpha stays untouched.
@@ -875,8 +1058,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-distance", type=float, default=25.0, help="Maximum raycast distance in meters (default: 25.0)")
     p.add_argument("--ray-bias", type=float, default=0.02, help="Normal offset bias to avoid self-intersection (default: 0.02)")
     p.add_argument("--ground-bounce", type=float, default=0.35, help="Neutral ground bounce weight for downward rays (default: 0.35)")
-    p.add_argument("--ao-min", type=float, default=0.22, help="Minimum AO floor to avoid crushed blacks (default: 0.22)")
+    p.add_argument("--ao-min", type=float, default=0.45, help="Minimum exterior AO floor in sRGB (default: 0.45)")
+    p.add_argument("--interior-ao-min", type=float, default=0.60, help="Minimum interior/cockpit AO floor in sRGB (default: 0.60)")
     p.add_argument("--ao-power", type=float, default=1.0, help="AO contrast exponent (default: 1.0)")
+    p.add_argument("--linear-ao", action="store_true", help="Disable sRGB gamma encoding on COLOR_0 output")
     p.add_argument(
         "--sky-vis-col",
         action="store_true",
@@ -884,7 +1069,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--col-height-offset", type=float, default=0.35, help="Vertical ray origin offset above COL_* road (default: 0.35m)")
     p.add_argument("--col-sky-min", type=float, default=0.12, help="Minimum sky visibility under deep tunnels/bridges (default: 0.12)")
-    p.add_argument("--backend", choices=("auto", "warp", "numpy"), default="auto", help="Raycast backend (default: auto)")
+    p.add_argument("--backend", choices=("auto", "cuda", "warp", "numpy"), default="auto", help="Raycast backend (default: auto)")
+    p.add_argument("--require-cuda", action="store_true", help="Fail fast if NVIDIA Warp CUDA GPU is unavailable (no CPU fallback)")
     return p
 
 
@@ -896,11 +1082,14 @@ def main(argv: list[str] | None = None) -> int:
         ray_bias=args.ray_bias,
         ground_bounce=args.ground_bounce,
         ao_min=args.ao_min,
+        interior_ao_min=args.interior_ao_min,
         ao_power=args.ao_power,
+        srgb_encode=not args.linear_ao,
         sky_vis_col=args.sky_vis_col,
         col_height_offset=args.col_height_offset,
         col_sky_min=args.col_sky_min,
         backend=args.backend,
+        require_cuda=args.require_cuda,
     )
     stats = bake_glb_file(args.input, args.output, config=cfg)
     print(

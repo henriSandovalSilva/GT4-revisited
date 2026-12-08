@@ -7,51 +7,105 @@ import configparser
 import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .acd_parser import load_car_data
+from .acd_parser import CarData, load_car_data, parse_ac_ini
 from .ai_parser import generate_checkpoints_from_ai_line, parse_fast_lane, write_ai_line_csv
 from .glb_writer import ConversionReport, convert_car_kn5_to_glb, convert_track_kn5_to_glb, parse_surfaces_ini_text
 from .ini_gen import DEFAULT_CAR_DONOR, generate_car_ini, generate_course_ini, generate_mod_ini, sanitize_label
 from .kn5_parser import EncryptedKn5Error, Kn5Error, Kn5File, Kn5Material, Kn5Node, Kn5Texture, parse_kn5
 
 
-def _find_car_kn5(car_dir: Path) -> Path:
+_SKIN_EXTS = {".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp"}
+_SKIN_UI_IGNORE = {"preview.jpg", "preview.png", "preview.dds", "livery.png", "livery.jpg"}
+_GENERIC_BRAND_TOKENS = {
+    "car", "cars", "team", "racing", "motorsport", "formula", "asw", "mod",
+    "gt2", "gt3", "gt4", "tcr", "wtcr", "dtm", "wrc", "lms", "evo", "cup",
+    "stage", "rhd", "lhd", "acc", "trr", "t78", "ks", "msf", "vhe", "gue", "cky",
+}
+
+
+def _find_car_lods_from_ini(car_dir: Path, car_data: Optional[CarData]) -> Tuple[Optional[Path], Dict[str, Path]]:
+    """Read AC data/lods.ini [LOD_0..2] FILE entries when available."""
+    if car_data is None or "lods.ini" not in car_data.raw_files:
+        return (None, {})
+    ini = parse_ac_ini(car_data.raw_files["lods.ini"])
+    main_kn5: Optional[Path] = None
+    lods: Dict[str, Path] = {}
+    for sec_name, slot in (("lod_0", "main"), ("lod_1", "lod1"), ("lod_2", "lod2")):
+        fname = ini.get(sec_name, {}).get("file", "").strip().replace("\\", "/")
+        if not fname:
+            continue
+        p = car_dir / fname
+        if not p.is_file():
+            # Case-insensitive fallback inside car_dir
+            target_l = Path(fname).name.lower()
+            p = next((c for c in sorted(car_dir.glob("*.kn5")) if c.name.lower() == target_l), p)
+        if p.is_file() and "collider" not in p.stem.lower():
+            if slot == "main":
+                main_kn5 = p
+            elif p != main_kn5:
+                lods[slot] = p
+    return (main_kn5, lods)
+
+
+def _find_car_kn5(car_dir: Path, car_data: Optional[CarData] = None) -> Path:
     """Locate the main (highest-detail) .kn5 in an AC car directory."""
+    ini_main, _ = _find_car_lods_from_ini(car_dir, car_data)
+    if ini_main is not None:
+        return ini_main
     candidates = sorted(car_dir.glob("*.kn5"))
     if not candidates:
         raise FileNotFoundError(f"No .kn5 file found in {car_dir}")
-    # Prefer non-collider, non-LOD_B/C/D files
+    # Prefer non-collider, non-LOD_B/C/D, non-LodB/C/D and non-LOD_1/2/3 files
+    lod_suffixes = (
+        "_lod_b", "_lod_c", "_lod_d", "_lodb", "_lodc", "_lodd",
+        "_b", "_c", "_d", "_lod_1", "_lod_2", "_lod_3",
+    )
     for p in candidates:
         stem_l = p.stem.lower()
         if "collider" in stem_l:
             continue
-        if any(stem_l.endswith(suf) for suf in ("_lod_b", "_lod_c", "_lod_d", "_b", "_c", "_d")):
+        if any(stem_l.endswith(suf) for suf in lod_suffixes):
             continue
         return p
     return candidates[0]
 
 
-def _find_car_lod_kn5s(car_dir: Path, main_kn5: Path) -> Dict[str, Path]:
-    """Locate native AC car LOD_B (lod1) and LOD_C (lod2) .kn5 files alongside main_kn5."""
+def _find_car_lod_kn5s(
+    car_dir: Path,
+    main_kn5: Path,
+    car_data: Optional[CarData] = None,
+) -> Dict[str, Path]:
+    """Locate native AC car LOD1 (LOD_B / LOD_1) and LOD2 (LOD_C / LOD_2) .kn5 files."""
+    _, ini_lods = _find_car_lods_from_ini(car_dir, car_data)
+    found: Dict[str, Path] = {k: v for k, v in ini_lods.items() if v != main_kn5}
+    if "lod1" in found and "lod2" in found:
+        return found
+
     candidates = [
         p for p in sorted(car_dir.glob("*.kn5"))
         if p != main_kn5 and "collider" not in p.stem.lower()
     ]
     if not candidates:
-        return {}
+        return found
 
     base_stem = main_kn5.stem.lower()
-    for suf in ("_lod_a", "_a"):
+    for suf in ("_lod_a", "_loda", "_lod_0", "_lod0", "_a", "_0"):
         if base_stem.endswith(suf):
             base_stem = base_stem[: -len(suf)]
             break
 
     by_stem = {p.stem.lower(): p for p in candidates}
-    found: Dict[str, Path] = {}
-    for lod_name, suffixes in (("lod1", ("_lod_b", "_b")), ("lod2", ("_lod_c", "_c"))):
+    for lod_name, suffixes in (
+        ("lod1", ("_lod_b", "_lodb", "_lod_1", "_lod1", "_b")),
+        ("lod2", ("_lod_c", "_lodc", "_lod_2", "_lod2", "_c")),
+    ):
+        if lod_name in found:
+            continue
         match: Optional[Path] = None
         for suf in suffixes:
             exact = by_stem.get(f"{base_stem}{suf}")
@@ -69,6 +123,203 @@ def _find_car_lod_kn5s(car_dir: Path, main_kn5: Path) -> Dict[str, Path]:
         if match is not None:
             found[lod_name] = match
     return found
+
+
+def _kn5_referenced_texture_names(kn5: Kn5File) -> Tuple[set[str], set[str]]:
+    names = {t.name.lower() for t in kn5.textures if t.name}
+    for m in kn5.materials:
+        for tm in m.textures:
+            if tm.texture:
+                names.add(tm.texture.lower())
+    stems = {Path(n).stem.lower() for n in names}
+    return (names, stems)
+
+
+def _select_car_skin(
+    car_dir: Path,
+    kn5: Kn5File,
+    car_data: Optional[CarData],
+    requested_skin: Optional[str] = None,
+) -> Optional[Path]:
+    """Select an AC skin folder under car_dir/skins/ (explicit --skin or smart default)."""
+    if requested_skin is not None and requested_skin.strip().lower() == "none":
+        return None
+    skins_dir = car_dir / "skins"
+    if not skins_dir.is_dir():
+        if requested_skin:
+            raise FileNotFoundError(f"Requested skin '{requested_skin}' not found: no skins/ directory in {car_dir}")
+        return None
+
+    skin_dirs = sorted(p for p in skins_dir.iterdir() if p.is_dir())
+    if not skin_dirs:
+        if requested_skin:
+            raise FileNotFoundError(f"Requested skin '{requested_skin}' not found: skins/ is empty in {car_dir}")
+        return None
+
+    if requested_skin:
+        req_l = requested_skin.strip().lower()
+        for sd in skin_dirs:
+            if sd.name.lower() == req_l:
+                return sd
+        matches = [sd for sd in skin_dirs if req_l in sd.name.lower()]
+        if matches:
+            return matches[0]
+        avail = ", ".join(sd.name for sd in skin_dirs[:10])
+        raise FileNotFoundError(f"Requested skin '{requested_skin}' not found in {skins_dir} (available: {avail})")
+
+    kn5_names, kn5_stems = _kn5_referenced_texture_names(kn5)
+
+    # Extract brand/model tokens to prefer e.g. Ferrari skin over BMW skin in multi-team F1 packs
+    raw_tokens: List[str] = []
+    for src in (car_dir.name, car_data.brand if car_data else "", car_data.name if car_data else ""):
+        raw_tokens.extend(t.lower() for t in re.split(r"[^A-Za-z0-9]+", src) if len(t) >= 3)
+    brand_tokens = {t for t in raw_tokens if t not in _GENERIC_BRAND_TOKENS and not t.isdigit()}
+
+    scored: List[Tuple[Tuple[int, int, int, int, str], Path]] = []
+    for sd in skin_dirs:
+        match_count = 0
+        for fp in sd.iterdir():
+            if not fp.is_file() or fp.suffix.lower() not in _SKIN_EXTS:
+                continue
+            fl = fp.name.lower()
+            if fl in kn5_names:
+                match_count += 1
+            elif fl not in _SKIN_UI_IGNORE and fp.stem.lower() in kn5_stems:
+                match_count += 1
+        if match_count == 0:
+            continue
+
+        skinname = ""
+        team = ""
+        priority = 9999
+        ui_skin = sd / "ui_skin.json"
+        if ui_skin.is_file():
+            try:
+                meta = json.loads(ui_skin.read_text(encoding="utf-8", errors="replace"))
+                skinname = str(meta.get("skinname") or "").strip().lower()
+                team = str(meta.get("team") or "").strip().lower()
+                if meta.get("priority") is not None:
+                    try:
+                        priority = int(meta["priority"])
+                    except (ValueError, TypeError):
+                        pass
+            except json.JSONDecodeError:
+                pass
+
+        sdl = sd.name.lower()
+        is_default = ("default" in sdl) or (skinname == "default")
+        haystack = f"{sdl} {team} {skinname}"
+        matches_brand = any(tok in haystack for tok in brand_tokens) if brand_tokens else False
+        tier = 0 if (is_default and matches_brand) else (1 if matches_brand else (2 if is_default else 3))
+        score = (tier, 0 if is_default else 1, priority, -match_count, sdl)
+        scored.append((score, sd))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0])
+    return scored[0][1]
+
+
+def _select_track_skin(track_dir: Path, requested_skin: Optional[str] = None) -> Optional[Path]:
+    """Select an AC track skin folder under track_dir/skins/ (defaults to skins/default if present)."""
+    if requested_skin is not None and requested_skin.strip().lower() == "none":
+        return None
+    skins_dir = track_dir / "skins"
+    if not skins_dir.is_dir():
+        if requested_skin:
+            raise FileNotFoundError(f"Requested track skin '{requested_skin}' not found: no skins/ in {track_dir}")
+        return None
+
+    if requested_skin:
+        req_l = requested_skin.strip().lower()
+        candidates = [p for p in skins_dir.iterdir() if p.is_dir()]
+        cm_dir = skins_dir / "cm_skins"
+        if cm_dir.is_dir():
+            candidates.extend(p for p in cm_dir.iterdir() if p.is_dir())
+        for sd in sorted(candidates):
+            if sd.name.lower() == req_l:
+                return sd
+        for sd in sorted(candidates):
+            if req_l in sd.name.lower():
+                return sd
+        raise FileNotFoundError(f"Requested track skin '{requested_skin}' not found in {skins_dir}")
+
+    default_dir = skins_dir / "default"
+    if default_dir.is_dir():
+        has_img = any(fp.is_file() and fp.suffix.lower() in _SKIN_EXTS for fp in default_dir.iterdir())
+        if has_img:
+            return default_dir
+    return None
+
+
+def _apply_skin_to_kn5(kn5: Kn5File, skin_dir: Path) -> int:
+    """Overlay matching texture files from skin_dir onto kn5.textures in-place. Returns count applied."""
+    ext_rank = {".dds": 0, ".png": 1, ".tga": 2, ".bmp": 3, ".jpg": 4, ".jpeg": 5}
+    by_name: Dict[str, Path] = {}
+    by_stem: Dict[str, Path] = {}
+    for fp in sorted(skin_dir.iterdir()):
+        if not fp.is_file() or fp.suffix.lower() not in _SKIN_EXTS:
+            continue
+        fl = fp.name.lower()
+        by_name[fl] = fp
+        if fl not in _SKIN_UI_IGNORE:
+            st = fp.stem.lower()
+            prev = by_stem.get(st)
+            if prev is None or ext_rank.get(fp.suffix.lower(), 9) < ext_rank.get(prev.suffix.lower(), 9):
+                by_stem[st] = fp
+
+    applied = 0
+    seen_names: set[str] = set()
+    for tex in kn5.textures:
+        tl = tex.name.lower()
+        seen_names.add(tl)
+        src = by_name.get(tl) or by_stem.get(Path(tex.name).stem.lower())
+        if src is not None:
+            data = src.read_bytes()
+            if data:
+                tex.data = data
+                tex.active = 1
+                applied += 1
+
+    # Also satisfy material texture references that were absent from kn5.textures
+    for mat in kn5.materials:
+        for tm in mat.textures:
+            if not tm.texture:
+                continue
+            tl = tm.texture.lower()
+            if tl in seen_names:
+                continue
+            src = by_name.get(tl) or by_stem.get(Path(tm.texture).stem.lower())
+            if src is not None:
+                data = src.read_bytes()
+                if data:
+                    kn5.textures.append(Kn5Texture(name=tm.texture, active=1, data=data))
+                    seen_names.add(tl)
+                    applied += 1
+    return applied
+
+
+def _fill_missing_textures_from_dir(kn5: Kn5File, tex_dir: Path) -> int:
+    """Populate empty/missing KN5 texture slots from an unpacked car/track texture/ folder."""
+    if not tex_dir.is_dir():
+        return 0
+    by_name = {fp.name.lower(): fp for fp in tex_dir.iterdir() if fp.is_file() and fp.suffix.lower() in _SKIN_EXTS}
+    if not by_name:
+        return 0
+    filled = 0
+    existing = {t.name.lower(): t for t in kn5.textures}
+    for t in kn5.textures:
+        if not t.data and t.name.lower() in by_name:
+            t.data = by_name[t.name.lower()].read_bytes()
+            t.active = 1
+            filled += 1
+    for mat in kn5.materials:
+        for tm in mat.textures:
+            if tm.texture and tm.texture.lower() not in existing and tm.texture.lower() in by_name:
+                kn5.textures.append(Kn5Texture(name=tm.texture, active=1, data=by_name[tm.texture.lower()].read_bytes()))
+                existing[tm.texture.lower()] = kn5.textures[-1]
+                filled += 1
+    return filled
 
 
 def _find_track_kn5(track_dir: Path, layout: Optional[str] = None) -> Path:
@@ -132,6 +383,7 @@ def _parse_models_ini(
     ini_candidates.append(track_dir / "models.ini")
     if not layout:
         ini_candidates.append(track_dir / "models_gp.ini")
+        ini_candidates.extend(sorted(track_dir.glob("models_*.ini")))
     models_ini = next((p for p in ini_candidates if p.is_file()), None)
     if models_ini is None:
         return []
@@ -142,7 +394,7 @@ def _parse_models_ini(
     for section in cfg.sections():
         if not section.upper().startswith("MODEL_"):
             continue
-        file_rel = cfg.get(section, "FILE", fallback="").strip()
+        file_rel = cfg.get(section, "FILE", fallback="").strip().replace("\\", "/")
         if not file_rel:
             continue
         kn5_path = track_dir / file_rel
@@ -297,17 +549,26 @@ def convert_car_dir(
     donor: str = DEFAULT_CAR_DONOR,
     max_tex: int = 1024,
     wheel: Optional[str] = None,
+    skin: Optional[str] = None,
 ) -> ConversionReport:
     car_data = load_car_data(car_dir)
     car_label = sanitize_label(label or car_dir.name, fallback="ac_car")
-    kn5_path = _find_car_kn5(car_dir)
+    kn5_path = _find_car_kn5(car_dir, car_data=car_data)
     kn5 = parse_kn5(kn5_path)
+    _fill_missing_textures_from_dir(kn5, car_dir / "texture")
+
+    skin_dir = _select_car_skin(car_dir, kn5, car_data, requested_skin=skin)
+    skin_applied = _apply_skin_to_kn5(kn5, skin_dir) if skin_dir is not None else 0
 
     lod_kn5s: Dict[str, Kn5File] = {}
     lod_warnings: List[str] = []
-    for lod_name, lod_path in _find_car_lod_kn5s(car_dir, kn5_path).items():
+    for lod_name, lod_path in _find_car_lod_kn5s(car_dir, kn5_path, car_data=car_data).items():
         try:
-            lod_kn5s[lod_name] = parse_kn5(lod_path)
+            lod_kn5 = parse_kn5(lod_path)
+            _fill_missing_textures_from_dir(lod_kn5, car_dir / "texture")
+            if skin_dir is not None:
+                _apply_skin_to_kn5(lod_kn5, skin_dir)
+            lod_kn5s[lod_name] = lod_kn5
         except (Kn5Error, OSError) as exc:
             lod_warnings.append(f"Skipped {lod_name} ({lod_path.name}): {exc}")
 
@@ -319,6 +580,9 @@ def convert_car_dir(
     report = convert_car_kn5_to_glb(
         kn5, glb_path, max_tex_dim=max_tex, lod_kn5s=lod_kn5s or None
     )
+    if skin_dir is not None:
+        report.skin_used = skin_dir.name
+        report.skin_textures_applied = skin_applied
     report.warnings.extend(lod_warnings)
     ini_text = generate_car_ini(
         label=car_label,
@@ -354,10 +618,14 @@ def convert_track_dir(
     donor: str = "tsukuba",
     layout: Optional[str] = None,
     max_tex: int = 2048,
+    skin: Optional[str] = None,
 ) -> ConversionReport:
     track_label = sanitize_label(label or _default_track_label(track_dir, layout), fallback="ac_track")
     track_name = _read_track_name(track_dir, track_label, layout=layout)
     kn5 = _load_track_kn5(track_dir, layout=layout)
+
+    skin_dir = _select_track_skin(track_dir, requested_skin=skin)
+    skin_applied = _apply_skin_to_kn5(kn5, skin_dir) if skin_dir is not None else 0
 
     courses_out = out_dir / "courses"
     courses_out.mkdir(parents=True, exist_ok=True)
@@ -382,6 +650,9 @@ def convert_track_dir(
         synthetic_checkpoints=synth_cps,
         extra_col_rules=surface_rules,
     )
+    if skin_dir is not None:
+        report.skin_used = skin_dir.name
+        report.skin_textures_applied = skin_applied
 
     ini_text = generate_course_ini(
         label=track_label,
@@ -415,6 +686,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_car.add_argument("--label", type=str, default=None, help="Override GT4 car label")
     p_car.add_argument("--donor", type=str, default=DEFAULT_CAR_DONOR, help="GT4 donor car label")
     p_car.add_argument("--wheel", type=str, default=None, help="Optional [model] wheel label")
+    p_car.add_argument("--skin", type=str, default=None, help="Skin folder under skins/ (default: auto; 'none' to disable)")
     p_car.add_argument("--max-tex", type=int, default=1024, help="Max PNG texture dimension (default: 1024)")
 
     p_trk = sub.add_parser("track", help="Convert an Assetto Corsa track folder")
@@ -423,6 +695,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trk.add_argument("--label", type=str, default=None, help="Override GT4 course label")
     p_trk.add_argument("--donor", type=str, default="tsukuba", help="GT4 donor course label")
     p_trk.add_argument("--layout", type=str, default=None, help="Optional AC track layout subfolder")
+    p_trk.add_argument("--skin", type=str, default=None, help="Skin folder under skins/ (default: skins/default if present; 'none' to disable)")
     p_trk.add_argument("--max-tex", type=int, default=2048, help="Max PNG texture dimension (default: 2048)")
 
     args = parser.parse_args(argv)
@@ -444,12 +717,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 donor=args.donor,
                 max_tex=args.max_tex,
                 wheel=args.wheel,
+                skin=args.skin,
             )
+            skin_info = f", skin={rep.skin_used}({rep.skin_textures_applied})" if rep.skin_used else ""
             print(
                 f"ac2gt4 car OK -> {out_dir} "
                 f"(meshes={rep.meshes_written}, textures={rep.textures_written}, "
-                f"steering_wheel={rep.has_steering_wheel}, interior={rep.has_interior}, "
-                f"lods={rep.lods_written})"
+                f"failed_tex={rep.failed_textures}, steering_wheel={rep.has_steering_wheel}, "
+                f"interior={rep.has_interior}, lods={rep.lods_written}{skin_info})"
             )
         else:
             rep = convert_track_dir(
@@ -459,11 +734,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 donor=args.donor,
                 layout=args.layout,
                 max_tex=args.max_tex,
+                skin=args.skin,
             )
+            skin_info = f", skin={rep.skin_used}({rep.skin_textures_applied})" if rep.skin_used else ""
             print(
                 f"ac2gt4 track OK -> {out_dir} "
-                f"(meshes={rep.meshes_written}, textures={rep.textures_written}, "
-                f"col_tris={rep.col_triangles_after}, starts={rep.start_markers}, checkpoints={rep.checkpoints})"
+                f"(meshes={rep.meshes_written}, batched={rep.batched_nodes_before}->{rep.batched_nodes_after}, "
+                f"textures={rep.textures_written}, failed_tex={rep.failed_textures}, "
+                f"col_tris={rep.col_triangles_after}, starts={rep.start_markers}, checkpoints={rep.checkpoints}{skin_info})"
             )
         for w in rep.warnings:
             print(f"warning: {w}", file=sys.stderr)

@@ -369,7 +369,16 @@ def load_car_data(car_dir: Path | str) -> CarData:
         elif traction in ("AWD", "AWD2", "4WD"):
             cd.drive_type = "AWD"
         elif traction in ("RWD",):
-            cd.drive_type = "MR" if "f1" in folder_name.lower() or "formula" in folder_name.lower() else "FR"
+            cg_loc = None
+            if "suspensions.ini" in raw_text:
+                sini = parse_ac_ini(raw_text["suspensions.ini"])
+                cg_loc = _float(sini.get("basic", {}), "cg_location")
+            if cg_loc is not None and 0.05 < cg_loc < 0.47:
+                cd.drive_type = "MR"
+            elif any(tok in folder_name.lower() for tok in ("f1", "formula", "f200", "248f1", "r26", "458", "720s", "r8", "huayra", "zonda")):
+                cd.drive_type = "MR"
+            else:
+                cd.drive_type = "FR"
 
         gears_sec = dini.get("gears", {})
         count = int(_float(gears_sec, "count", 0) or 0)
@@ -399,13 +408,22 @@ def load_car_data(car_dir: Path | str) -> CarData:
             _float(rear, "rim_radius"),
         )
 
-    # aero.ini (sum of wing CD_GAIN * LUT_0 / AREA rough estimate)
+    # aero.ini (prefer WING_0 body CD_GAIN * LUT_AOA_CD(0) when LUT exists, else raw CD_GAIN)
     if "aero.ini" in raw_text:
         aini = parse_ac_ini(raw_text["aero.ini"])
         w0 = aini.get("wing_0", {})
         cd_gain = _float(w0, "cd_gain")
-        if cd_gain is not None and 0.1 <= cd_gain <= 2.5:
-            cd.cd = cd_gain
+        if cd_gain is not None:
+            lut_name = w0.get("lut_aoa_cd", "").strip().lower()
+            cd_val = cd_gain
+            if lut_name and lut_name in raw_text:
+                pts = parse_lut(raw_text[lut_name])
+                if pts:
+                    # Pick value closest to 0 degrees AoA
+                    _, base_cd = min(pts, key=lambda pair: abs(pair[0]))
+                    cd_val = cd_gain * base_cd
+            if 0.1 <= cd_val <= 2.5:
+                cd.cd = cd_val
 
     if not cd.name:
         cd.name = folder_name.replace("_", " ").title()

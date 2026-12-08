@@ -309,6 +309,7 @@ class TestAc2Gt4(unittest.TestCase):
             (track_dir / "ai" / "fast_lane.ai").write_bytes(write_fast_lane_bytes(ai_pts))
 
             tex_png = _make_png(64, 64, (90, 90, 95, 255))
+            stand_png = _make_png(64, 64, (140, 140, 150, 255))
             mat = Kn5Material(
                 name="asphalt",
                 shader="ksPerPixel",
@@ -316,6 +317,14 @@ class TestAc2Gt4(unittest.TestCase):
                 alpha_tested=False,
                 depth_mode=0,
                 textures=[Kn5TextureMapping("txDiffuse", 0, "road.png")],
+            )
+            mat_stand = Kn5Material(
+                name="stand",
+                shader="ksPerPixel",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                textures=[Kn5TextureMapping("txDiffuse", 0, "stand.png")],
             )
             root = Kn5Node(
                 node_class=1,
@@ -326,7 +335,7 @@ class TestAc2Gt4(unittest.TestCase):
                     _quad_mesh("1GRASS_01", 0, y=-0.05, size=40.0),
                     _quad_mesh("1SAND_01", 0, y=-0.05, size=15.0),
                     _quad_mesh("1WALL_01", 0, y=1.0, size=10.0),
-                    _quad_mesh("GRANDSTAND_01", 0, y=2.0, size=30.0),
+                    _quad_mesh("GRANDSTAND_01", 1, y=2.0, size=30.0),
                     Kn5Node(node_class=1, name="AC_START_0", matrix=_translation_mat4(200.0, 0.0, 0.0)),
                     Kn5Node(node_class=1, name="AC_START_1", matrix=_translation_mat4(196.0, 0.0, -8.0)),
                     # Only 1 AC_TIME gate (< 3) -> should trigger synthetic CP_* from fast_lane.ai
@@ -334,7 +343,12 @@ class TestAc2Gt4(unittest.TestCase):
                     Kn5Node(node_class=1, name="AC_TIME_0_R", matrix=_translation_mat4(208.0, 0.0, 0.0)),
                 ],
             )
-            kn5 = Kn5File(version=5, textures=[Kn5Texture("road.png", 1, tex_png)], materials=[mat], root=root)
+            kn5 = Kn5File(
+                version=5,
+                textures=[Kn5Texture("road.png", 1, tex_png), Kn5Texture("stand.png", 1, stand_png)],
+                materials=[mat, mat_stand],
+                root=root,
+            )
             (track_dir / "spa_test.kn5").write_bytes(write_kn5_bytes(kn5))
 
             out_dir = root_tmp / "out_track_mod"
@@ -355,7 +369,7 @@ class TestAc2Gt4(unittest.TestCase):
             self.assertIn("COL_GRASS_1GRASS_01", names)
             self.assertIn("COL_GRAVEL_1SAND_01", names)
             self.assertIn("WALL_1WALL_01", names)
-            self.assertIn("VIS_1ROAD_01", names)
+            self.assertIn("BATCH_asphalt", names)
             self.assertIn("GRANDSTAND_01", names)
             self.assertIn("START_0", names)
             self.assertIn("START_1", names)
@@ -738,6 +752,478 @@ class TestAc2Gt4(unittest.TestCase):
             )
             self.assertTrue((out_dir / "courses" / "custom_park.glb").is_file())
             self.assertTrue((out_dir / "courses" / "custom_park.ini").is_file())
+
+    def test_kn5_rejects_tail_encrypted_csp_mod_and_strips_nul_strings(self) -> None:
+        # CSP KN5 encryption appends __AC_SHADERS_PATCH_KN5ENC_v1__ at the tail of a valid sc6969 v6 file.
+        mat = Kn5Material(
+            name="REDBULL_PAINT\x00\x00\x00",
+            shader="ksPerPixel",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+        )
+        kn5 = Kn5File(version=6, textures=[], materials=[mat], root=Kn5Node(node_class=1, name="ROOT\x00JUNK"))
+        raw = write_kn5_bytes(kn5)
+
+        parsed = parse_kn5_bytes(raw)
+        self.assertEqual(parsed.materials[0].name, "REDBULL_PAINT")
+        self.assertEqual(parsed.root.name, "ROOT")
+
+        tail_encrypted = raw + b"__AC_SHADERS_PATCH_KN5ENC_v1__" + struct.pack("<II", 0x12345678, 1)
+        with self.assertRaises(EncryptedKn5Error):
+            parse_kn5_bytes(tail_encrypted)
+
+    def test_dds_dx10_srgb_formats_decode_and_failures_warn(self) -> None:
+        from tools.ac2gt4.tex_opt import decode_texture_image, optimize_texture_to_png
+
+        # Build a valid 4x4 DX10 BC1_UNORM_SRGB (DXGI=72) DDS with solid red RGB565 (0xF800)
+        hdr = bytearray(148)
+        hdr[0:4] = b"DDS "
+        struct.pack_into("<I", hdr, 4, 124)       # dwSize
+        struct.pack_into("<I", hdr, 8, 0x1007)    # DDSD_CAPS|HEIGHT|WIDTH|PIXELFORMAT
+        struct.pack_into("<II", hdr, 12, 4, 4)    # height=4, width=4
+        struct.pack_into("<I", hdr, 76, 32)       # ddspf.dwSize
+        struct.pack_into("<I", hdr, 80, 0x4)      # DDPF_FOURCC
+        hdr[84:88] = b"DX10"
+        struct.pack_into("<I", hdr, 108, 0x1000)  # DDSCAPS_TEXTURE
+        struct.pack_into("<IIIII", hdr, 128, 72, 3, 0, 1, 0)  # DXGI_FORMAT_BC1_UNORM_SRGB, TEXTURE2D
+        bc1_red_block = struct.pack("<HHI", 0xF800, 0xF800, 0x00000000)
+        dds_bc1_srgb = bytes(hdr) + bc1_red_block
+
+        im, err = decode_texture_image(dds_bc1_srgb, name="red_bc1_srgb.dds")
+        self.assertIsNone(err)
+        self.assertIsNotNone(im)
+        assert im is not None
+        self.assertEqual(im.size, (4, 4))
+        px = im.convert("RGB").getpixel((0, 0))
+        self.assertGreater(px[0], 220)
+        self.assertLess(px[1], 20)
+        self.assertLess(px[2], 20)
+
+        # Build a 2x2 DX10 B8G8R8A8_UNORM_SRGB (DXGI=91) uncompressed DDS (solid blue RGBA=(20, 40, 230, 255))
+        hdr2 = bytearray(hdr)
+        struct.pack_into("<II", hdr2, 12, 2, 2)
+        struct.pack_into("<I", hdr2, 128, 91)
+        bgra_payload = bytes([230, 40, 20, 255] * 4)
+        im2, err2 = decode_texture_image(bytes(hdr2) + bgra_payload, name="blue_bgra_srgb.dds")
+        self.assertIsNone(err2)
+        self.assertIsNotNone(im2)
+        assert im2 is not None
+        self.assertEqual(im2.convert("RGB").getpixel((0, 0)), (20, 40, 230))
+
+        # Corrupt payload must NEVER fail silently: must record a warning
+        warns: List[str] = []
+        _png, w, h = optimize_texture_to_png(b"NOT_A_TEXTURE", name="broken.dds", warnings_out=warns)
+        self.assertEqual((w, h), (1, 1))
+        self.assertEqual(len(warns), 1)
+        self.assertIn("broken.dds", warns[0])
+
+    def test_car_skins_auto_selection_lods_ini_and_use_detail_compositing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            car_dir = root_tmp / "ferrari_248_test"
+            (car_dir / "data").mkdir(parents=True)
+            (car_dir / "data" / "car.ini").write_text(
+                "[INFO]\nSCREEN_NAME=Ferrari 248 F1\n[BASIC]\nTOTALMASS=605\n", encoding="utf-8"
+            )
+            (car_dir / "data" / "lods.ini").write_text(
+                "[LOD_0]\nFILE=f248_LOD_0.kn5\nIN=0\nOUT=15\n[LOD_1]\nFILE=f248_LOD_1.kn5\nIN=15\nOUT=100\n",
+                encoding="utf-8",
+            )
+
+            # Base KN5 has gray template AO with alpha=0 (for paint) and alpha=255 (for white badge corner)
+            ao_img = Image.new("RGBA", (32, 32), (240, 240, 240, 0))
+            for y in range(8):
+                for x in range(8):
+                    ao_img.putpixel((x, y), (250, 250, 250, 255))
+            ao_buf = io.BytesIO()
+            ao_img.save(ao_buf, format="PNG")
+            ao_bytes = ao_buf.getvalue()
+
+            gray_template = _make_png(32, 32, (140, 140, 140, 255))
+            unused_normal = _make_png(32, 32, (128, 128, 255, 255))
+            unused_damage = _make_png(32, 32, (50, 50, 50, 255))
+
+            # Material 0: direct skin override (ferrari_top -> should get _paint suffix)
+            mat_direct = Kn5Material(
+                name="ferrari_top",
+                shader="ksPerPixelMultiMap_damage_dirt",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                properties=[
+                    Kn5MaterialProperty("fresnelMaxLevel", 0.4, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                    Kn5MaterialProperty("useDetail", 0.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                ],
+                textures=[
+                    Kn5TextureMapping("txDiffuse", 0, "FER_C.png"),
+                    Kn5TextureMapping("txNormal", 1, "NM_C.png"),
+                    Kn5TextureMapping("txDamage", 2, "DMG_C.png"),
+                ],
+            )
+            # Material 1: useDetail=1 metallic paint (ao * metal_detail where alpha=0, white badge where alpha=255)
+            mat_detail = Kn5Material(
+                name="carpaint_detail",
+                shader="ksPerPixelMultiMap",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                properties=[
+                    Kn5MaterialProperty("useDetail", 1.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                    Kn5MaterialProperty("detailUVMultiplier", 40.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                ],
+                textures=[
+                    Kn5TextureMapping("txDiffuse", 0, "ao_base.png"),
+                    Kn5TextureMapping("txDetail", 1, "metal_detail.png"),
+                ],
+            )
+            # Material 2: glass with bogus ksEmissive=(2,2,2) -> must NOT export emissiveFactor
+            mat_glass = Kn5Material(
+                name="MAT_VETRO",
+                shader="ksPerPixelReflection",
+                blend_mode=1,
+                alpha_tested=False,
+                depth_mode=0,
+                properties=[
+                    Kn5MaterialProperty("ksEmissive", 0.0, (0, 0), (2.0, 2.0, 2.0), (0, 0, 0, 0)),
+                ],
+                textures=[Kn5TextureMapping("txDiffuse", 0, "FER_C.png")],
+            )
+            # Material 3: brake LED with ksEmissive=(2,0,0) -> clamped to [1,0,0]
+            mat_led = Kn5Material(
+                name="LED_REAR_LIGHT",
+                shader="ksPerPixel",
+                blend_mode=0,
+                alpha_tested=False,
+                depth_mode=0,
+                properties=[
+                    Kn5MaterialProperty("ksEmissive", 0.0, (0, 0), (2.0, 0.0, 0.0), (0, 0, 0, 0)),
+                ],
+                textures=[],
+            )
+
+            kn5_0 = Kn5File(
+                version=6,
+                textures=[
+                    Kn5Texture("FER_C.png", 1, gray_template),
+                    Kn5Texture("ao_base.png", 1, ao_bytes),
+                    Kn5Texture("metal_detail.png", 1, gray_template),
+                    Kn5Texture("NM_C.png", 1, unused_normal),
+                    Kn5Texture("DMG_C.png", 1, unused_damage),
+                ],
+                materials=[mat_direct, mat_detail, mat_glass, mat_led],
+                root=Kn5Node(
+                    node_class=1,
+                    name="ROOT",
+                    children=[
+                        _quad_mesh("CHASSIS", 0),
+                        _quad_mesh("SIDE_POD", 1),
+                        _quad_mesh("WINDSCREEN", 2),
+                        _quad_mesh("REAR_LED", 3),
+                        _quad_mesh("DAMAGE_GLASS_0", 2),  # Must be stripped!
+                        _quad_mesh("RIM_BLUR_LF", 0),     # Must be stripped!
+                    ],
+                ),
+            )
+            kn5_1 = Kn5File(
+                version=6,
+                textures=[Kn5Texture("FER_C.png", 1, gray_template)],
+                materials=[mat_direct],
+                root=Kn5Node(node_class=1, name="ROOT_LOD1", children=[_quad_mesh("CHASSIS_LOD1", 0)]),
+            )
+            (car_dir / "f248_LOD_0.kn5").write_bytes(write_kn5_bytes(kn5_0))
+            (car_dir / "f248_LOD_1.kn5").write_bytes(write_kn5_bytes(kn5_1))
+
+            # Create two skins: alphabetical first is BMW (blue), brand+default is Schumacher_Default (red)
+            bmw_skin = car_dir / "skins" / "bmw_sauber"
+            bmw_skin.mkdir(parents=True)
+            (bmw_skin / "ui_skin.json").write_text(json.dumps({"team": "BMW Sauber"}), encoding="utf-8")
+            (bmw_skin / "FER_C.png").write_bytes(_make_png(32, 32, (20, 40, 220, 255)))
+
+            fer_skin = car_dir / "skins" / "Schumacher_Default"
+            fer_skin.mkdir(parents=True)
+            (fer_skin / "ui_skin.json").write_text(json.dumps({"skinname": "Default", "team": "Ferrari"}), encoding="utf-8")
+            (fer_skin / "FER_C.png").write_bytes(_make_png(32, 32, (210, 20, 20, 255)))
+            (fer_skin / "metal_detail.png").write_bytes(_make_png(16, 16, (200, 10, 10, 255)))
+
+            out_dir = root_tmp / "out_f248"
+            rc = cli_main(["car", str(car_dir), "-o", str(out_dir)])
+            self.assertEqual(rc, 0)
+
+            doc, bin_chunk = _parse_glb_chunks((out_dir / "cars" / "ferrari_248_test.glb").read_bytes())
+            node_names = {n["name"] for n in doc["nodes"]}
+            self.assertIn("lod1", node_names)
+            self.assertNotIn("DAMAGE_GLASS_0", node_names)
+            self.assertNotIn("RIM_BLUR_LF", node_names)
+
+            # Unused normal/damage maps must NOT be embedded
+            img_names = [im["name"] for im in doc["images"]]
+            self.assertNotIn("NM_C.png", img_names)
+            self.assertNotIn("DMG_C.png", img_names)
+
+            mats_by_prefix = {m["name"]: m for m in doc["materials"]}
+            self.assertIn("ferrari_top_paint", mats_by_prefix)
+            self.assertIn("MAT_VETRO_glass", mats_by_prefix)
+            self.assertTrue(mats_by_prefix["MAT_VETRO_glass"].get("doubleSided"))
+            self.assertNotIn("emissiveFactor", mats_by_prefix["MAT_VETRO_glass"])
+            self.assertEqual(mats_by_prefix["LED_REAR_LIGHT_brake"]["emissiveFactor"], [1.0, 0.0, 0.0])
+
+            # Verify Schumacher_Default red skin was applied to FER_C.png (and exported as RGB opaque)
+            fer_mat = mats_by_prefix["ferrari_top_paint"]
+            fer_img_idx = doc["textures"][fer_mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]
+            bv = doc["bufferViews"][doc["images"][fer_img_idx]["bufferView"]]
+            with Image.open(io.BytesIO(bin_chunk[bv["byteOffset"] : bv["byteOffset"] + bv["byteLength"]])) as im:
+                self.assertEqual(im.mode, "RGB")
+                r, g, b = im.getpixel((16, 16))
+                self.assertGreater(r, 180)
+                self.assertLess(g, 40)
+
+            # Verify useDetail composited metal_detail red on alpha=0 paint AND kept alpha=255 badge white!
+            det_mat = mats_by_prefix["carpaint_detail"]
+            det_img_idx = doc["textures"][det_mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]
+            bv2 = doc["bufferViews"][doc["images"][det_img_idx]["bufferView"]]
+            with Image.open(io.BytesIO(bin_chunk[bv2["byteOffset"] : bv2["byteOffset"] + bv2["byteLength"]])) as im2:
+                self.assertEqual(im2.mode, "RGB")
+                pr, pg, pb = im2.getpixel((20, 20))  # paint area (alpha=0)
+                self.assertGreater(pr, 150)
+                self.assertLess(pg, 25)
+                br, bg, bb = im2.getpixel((2, 2))    # badge area (alpha=255)
+                self.assertGreater(br, 230)
+                self.assertGreater(bg, 230)
+                self.assertGreater(bb, 230)
+
+            # Explicit --skin bmw_sauber overrides auto-selection
+            out_bmw = root_tmp / "out_bmw"
+            self.assertEqual(cli_main(["car", str(car_dir), "-o", str(out_bmw), "--skin", "bmw_sauber"]), 0)
+            doc_b, bin_b = _parse_glb_chunks((out_bmw / "cars" / "ferrari_248_test.glb").read_bytes())
+            fer_b = next(m for m in doc_b["materials"] if m["name"] == "ferrari_top_paint")
+            idx_b = doc_b["textures"][fer_b["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]
+            bvb = doc_b["bufferViews"][doc_b["images"][idx_b]["bufferView"]]
+            with Image.open(io.BytesIO(bin_b[bvb["byteOffset"] : bvb["byteOffset"] + bvb["byteLength"]])) as imb:
+                r, g, b = imb.getpixel((16, 16))
+                self.assertGreater(b, 180)
+                self.assertLess(r, 40)
+
+    def test_track_batching_compaction_winding_walls_sky_lod_and_alpha_props(self) -> None:
+        # Construct a mesh with 5000 vertices where only 4 are referenced (compaction test)
+        bloated_positions = [(float(i), 0.0, 0.0) for i in range(5000)]
+        bloated_positions[0] = (-5.0, 0.0, -5.0)
+        bloated_positions[1] = (5.0, 0.0, -5.0)
+        bloated_positions[2] = (5.0, 0.0, 5.0)
+        bloated_positions[3] = (-5.0, 0.0, 5.0)
+        bloated_mesh = Kn5Node(
+            node_class=2,
+            name="BLOATED_WALL_VIS",
+            material_id=0,
+            positions=bloated_positions,
+            normals=[(0.0, 1.0, 0.0)] * 5000,
+            uvs=[(0.0, 0.0)] * 5000,
+            indices=[0, 1, 2, 0, 2, 3],
+        )
+        # Mirrored parent dummy (det = -1) to test world-space winding flip
+        mirror_mat = (
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            10.0, 0.0, 0.0, 1.0,
+        )
+        mirrored_dummy = Kn5Node(node_class=1, name="MIRROR", matrix=mirror_mat, children=[_quad_mesh("MIRROR_QUAD", 0)])
+        distant_lod = _quad_mesh("DISTANT_LOD_DUP", 0)
+        distant_lod.lod_in = 120.0
+
+        # Duplicate material across multi-KN5 should deduplicate with material 0
+        mat0 = Kn5Material(name="road_mat", shader="ksPerPixel", blend_mode=0, alpha_tested=False, depth_mode=0,
+                           textures=[Kn5TextureMapping("txDiffuse", 0, "road.png")])
+        mat0_dup = Kn5Material(name="road_mat_dup", shader="ksPerPixel", blend_mode=0, alpha_tested=False, depth_mode=0,
+                               textures=[Kn5TextureMapping("txDiffuse", 0, "road.png")])
+        mat_blend = Kn5Material(
+            name="groove_mat", shader="ksPerPixelAlpha", blend_mode=1, alpha_tested=False, depth_mode=0,
+            properties=[Kn5MaterialProperty("alpha", 0.4, (0, 0), (0, 0, 0), (0, 0, 0, 0))],
+            textures=[Kn5TextureMapping("txDiffuse", 0, "fence.png")],
+        )
+        mat_mask = Kn5Material(
+            name="tree_mat", shader="ksTree", blend_mode=0, alpha_tested=True, depth_mode=0,
+            properties=[Kn5MaterialProperty("ksAlphaRef", 0.35, (0, 0), (0, 0, 0), (0, 0, 0, 0))],
+            textures=[Kn5TextureMapping("txDiffuse", 0, "fence.png")],
+        )
+
+        # Two nearby BLEND nodes (same 160m cell) and one far BLEND node (400m away)
+        b_near1 = Kn5Node(node_class=1, name="B1", matrix=_translation_mat4(10.0, 0.0, 10.0), children=[_quad_mesh("FENCE_1", 2)])
+        b_near2 = Kn5Node(node_class=1, name="B2", matrix=_translation_mat4(25.0, 0.0, 10.0), children=[_quad_mesh("FENCE_2", 2)])
+        b_far = Kn5Node(node_class=1, name="B3", matrix=_translation_mat4(400.0, 0.0, 0.0), children=[_quad_mesh("FENCE_FAR", 2)])
+
+        root = Kn5Node(
+            node_class=1,
+            name="ROOT",
+            children=[
+                bloated_mesh,
+                mirrored_dummy,
+                _quad_mesh("1ROAD_A", 1),  # uses mat0_dup -> merges with mat0!
+                distant_lod,               # lod_in=120 -> skipped!
+                b_near1,
+                b_near2,
+                b_far,
+                _quad_mesh("TREE_CARD", 3),
+                _quad_mesh("SKY_DOME", 0),
+                _quad_mesh("1WALL_A", 0),
+                _quad_mesh("1WALL_B", 0),
+            ],
+        )
+        kn5 = Kn5File(
+            version=5,
+            textures=[
+                Kn5Texture("road.png", 1, _make_png(16, 16, (80, 80, 80, 255))),
+                Kn5Texture("fence.png", 1, _make_png(16, 16, (200, 200, 200, 128))),
+                Kn5Texture("unused_nm.png", 1, _make_png(16, 16, (128, 128, 255, 255))),
+            ],
+            materials=[mat0, mat0_dup, mat_blend, mat_mask],
+            root=root,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "batched_track.glb"
+            rep = convert_track_kn5_to_glb(kn5, glb_path)
+            self.assertGreaterEqual(rep.vertices_compacted, 4996)
+            self.assertGreater(rep.batched_nodes_before, rep.batched_nodes_after)
+            # 4 opaque nodes + 2 walls share deduplicated mat0 -> 1 BATCH_road_mat; 3 blend nodes -> 2 spatial chunks; 1 tree -> 4 total!
+            self.assertEqual(rep.batched_nodes_after, 4)
+
+            doc, bin_chunk = _parse_glb_chunks(glb_path.read_bytes())
+            names = [n["name"] for n in doc["nodes"]]
+            self.assertIn("SKY_DOME", names)
+            self.assertIn("WALL_TRACK", names)
+            self.assertNotIn("DISTANT_LOD_DUP", names)
+            # Unused normal map pruned; road.png + fence.png embedded (2 images)
+            self.assertEqual(len(doc["images"]), 2)
+            # Duplicate road_mat_dup collapsed into road_mat (3 unique materials total)
+            self.assertEqual(len(doc["materials"]), 3)
+
+            # Check alpha property on BLEND material and ksAlphaRef + doubleSided on ksTree MASK material
+            m_blend = next(m for m in doc["materials"] if m["name"] == "groove_mat")
+            self.assertAlmostEqual(m_blend["pbrMetallicRoughness"]["baseColorFactor"][3], 0.4, places=3)
+            m_tree = next(m for m in doc["materials"] if m["name"] == "tree_mat")
+            self.assertEqual(m_tree["alphaMode"], "MASK")
+            self.assertAlmostEqual(m_tree["alphaCutoff"], 0.35, places=3)
+            self.assertTrue(m_tree.get("doubleSided"))
+
+            # Verify WALL_TRACK has POSITION only (no NORMAL or TEXCOORD_0)
+            wall_node = next(n for n in doc["nodes"] if n["name"] == "WALL_TRACK")
+            wall_attrs = doc["meshes"][wall_node["mesh"]]["primitives"][0]["attributes"]
+            self.assertIn("POSITION", wall_attrs)
+            self.assertNotIn("NORMAL", wall_attrs)
+            self.assertNotIn("TEXCOORD_0", wall_attrs)
+
+            # Verify mirrored triangle winding was flipped so all normals point consistently (+Y cross product)
+            batch_node = next(n for n in doc["nodes"] if n["name"] == "BATCH_road_mat")
+            bpr = doc["meshes"][batch_node["mesh"]]["primitives"][0]
+            pa = doc["accessors"][bpr["attributes"]["POSITION"]]
+            pbv = doc["bufferViews"][pa["bufferView"]]
+            poff = pbv.get("byteOffset", 0)
+            verts = [struct.unpack_from("<3f", bin_chunk, poff + i * 12) for i in range(pa["count"])]
+            ia = doc["accessors"][bpr["indices"]]
+            ibv = doc["bufferViews"][ia["bufferView"]]
+            ioff = ibv.get("byteOffset", 0)
+            fmt = "<H" if ia["componentType"] == 5123 else "<I"
+            step = 2 if ia["componentType"] == 5123 else 4
+            idxs = [struct.unpack_from(fmt, bin_chunk, ioff + i * step)[0] for i in range(ia["count"])]
+            # 5 quads * 2 tris = 10 tris (bloated + mirror + 1ROAD_A + 1WALL_A + 1WALL_B; distant_lod skipped, SKY separate)
+            self.assertEqual(len(idxs), 30)
+            # Every triangle in our +Y quads must have consistent cross-product Y sign (no inverted mirrored face)
+            signs = set()
+            for t in range(0, len(idxs), 3):
+                a, b, c = verts[idxs[t]], verts[idxs[t + 1]], verts[idxs[t + 2]]
+                uy, uz = b[1] - a[1], b[2] - a[2]
+                ux = b[0] - a[0]
+                vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                ny = uz * vx - ux * vz
+                signs.add(1 if ny > 0 else -1)
+            self.assertEqual(len(signs), 1)
+
+    def test_use_detail_downscale_preserves_zero_alpha_rgb_and_decal_glass_auto_alpha(self) -> None:
+        # Regression 1: Pillow RGBA.resize() premultiplies RGB by alpha=0 and zeroes the image unless
+        # RGB and alpha mask are resized separately. Test 64x64 AO (alpha=0) downscaled to 32x32!
+        ao_64 = _make_png(64, 64, (240, 240, 240, 0))
+        det_64 = _make_png(64, 64, (40, 120, 220, 255))
+
+        # Regression 2: Decal with blend=0, AT=False and transparent background promoted to MASK;
+        # Glass with blend=0, AT=False and translucent alpha promoted to BLEND.
+        decal_im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        for y in range(8, 24):
+            for x in range(8, 24):
+                decal_im.putpixel((x, y), (255, 255, 0, 255))
+        dbuf = io.BytesIO()
+        decal_im.save(dbuf, format="PNG")
+        glass_png = _make_png(16, 16, (60, 70, 75, 110))
+
+        mat_paint = Kn5Material(
+            name="r26_paint",
+            shader="ksPerPixelMultiMap",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+            properties=[
+                Kn5MaterialProperty("useDetail", 1.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+                Kn5MaterialProperty("detailUVMultiplier", 1.0, (0, 0), (0, 0, 0), (0, 0, 0, 0)),
+            ],
+            textures=[
+                Kn5TextureMapping("txDiffuse", 0, "ao.png"),
+                Kn5TextureMapping("txDetail", 1, "livery_det.png"),
+            ],
+        )
+        mat_decal = Kn5Material(
+            name="add_decal",
+            shader="ksPerPixel",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+            textures=[Kn5TextureMapping("txDiffuse", 0, "add_decal_da.png")],
+        )
+        mat_glass = Kn5Material(
+            name="Glass",
+            shader="ksPerPixelReflection",
+            blend_mode=0,
+            alpha_tested=False,
+            depth_mode=0,
+            textures=[Kn5TextureMapping("txDiffuse", 0, "glass.png")],
+        )
+        kn5 = Kn5File(
+            version=6,
+            textures=[
+                Kn5Texture("ao.png", 1, ao_64),
+                Kn5Texture("livery_det.png", 1, det_64),
+                Kn5Texture("add_decal_da.png", 1, dbuf.getvalue()),
+                Kn5Texture("glass.png", 1, glass_png),
+            ],
+            materials=[mat_paint, mat_decal, mat_glass],
+            root=Kn5Node(
+                node_class=1,
+                name="ROOT",
+                children=[
+                    _quad_mesh("BODY", 0),
+                    _quad_mesh("DECAL_OVERLAY", 1),
+                    _quad_mesh("VISOR", 2),
+                ],
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "r26_reg.glb"
+            convert_car_kn5_to_glb(kn5, glb_path, max_tex_dim=32)
+            doc, bin_chunk = _parse_glb_chunks(glb_path.read_bytes())
+            mats = {m["name"]: m for m in doc["materials"]}
+
+            # Downscaled 64->32 AO*detail must stay blue (NOT wiped to 0,0,0!)
+            p_tex = mats["r26_paint"]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            p_img = doc["images"][doc["textures"][p_tex]["source"]]
+            pbv = doc["bufferViews"][p_img["bufferView"]]
+            with Image.open(io.BytesIO(bin_chunk[pbv["byteOffset"] : pbv["byteOffset"] + pbv["byteLength"]])) as im:
+                self.assertEqual(im.size, (32, 32))
+                r, g, b = im.convert("RGB").getpixel((16, 16))
+                self.assertGreater(b, 180, f"Zero-alpha AO downscale got wiped: {(r, g, b)}")
+                self.assertGreater(g, 90)
+
+            self.assertEqual(mats["add_decal"].get("alphaMode"), "MASK")
+            self.assertTrue(mats["add_decal"].get("doubleSided"))
+            self.assertEqual(mats["Glass"].get("alphaMode"), "BLEND")
+            self.assertTrue(mats["Glass"].get("doubleSided"))
 
 
 if __name__ == "__main__":

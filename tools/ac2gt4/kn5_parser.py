@@ -140,9 +140,13 @@ class _Reader:
             raise Kn5Error(f"Absurd string length in KN5: {length}")
         raw = self.read_exact(length)
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return raw.decode("latin-1", errors="replace")
+            text = raw.decode("latin-1", errors="replace")
+        # Strip embedded C-string NUL terminators present in some community KN5 exports
+        if "\x00" in text:
+            text = text.split("\x00", 1)[0]
+        return text
 
 
 def _read_node(r: _Reader, depth: int = 0) -> Kn5Node:
@@ -236,8 +240,9 @@ def parse_kn5_bytes(data: bytes) -> Kn5File:
     if len(data) < 10:
         raise Kn5Error("File too small to be a valid KN5")
 
-    head_probe = data[:64]
-    if KN5_ENC_MARKER in head_probe:
+    head_probe = data[:128]
+    tail_probe = data[-256:] if len(data) > 128 else b""
+    if KN5_ENC_MARKER in head_probe or KN5_ENC_MARKER in tail_probe:
         raise EncryptedKn5Error(
             "Encrypted KN5 detected (__AC_SHADERS_PATCH_KN5ENC_v1__). "
             "ac2gt4 only converts open/unencrypted Assetto Corsa mods."

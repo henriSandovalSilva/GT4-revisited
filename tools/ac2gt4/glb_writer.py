@@ -9,13 +9,14 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+from PIL import Image
 
 from .ai_parser import SyntheticCheckpoint
 from .kn5_parser import Kn5File, Kn5Material, Kn5Node
-from .tex_opt import optimize_texture_to_png
+from .tex_opt import decode_texture_image, encode_image_to_png, _make_fallback_png
 
 
 # GT4 Runway uses u16 vertex indices and pushes 3 unshared vertices per collision triangle
@@ -77,6 +78,12 @@ class ConversionReport:
     lods_written: List[str] = field(default_factory=list)
     start_markers: int = 0
     checkpoints: int = 0
+    skin_used: Optional[str] = None
+    skin_textures_applied: int = 0
+    failed_textures: int = 0
+    batched_nodes_before: int = 0
+    batched_nodes_after: int = 0
+    vertices_compacted: int = 0
     warnings: List[str] = field(default_factory=list)
 
 
@@ -137,35 +144,61 @@ class _GlbBuilder:
     def add_mesh(
         self,
         name: str,
-        positions: Sequence[Tuple[float, float, float]],
-        normals: Sequence[Tuple[float, float, float]],
-        uvs: Sequence[Tuple[float, float]],
-        indices: Sequence[int],
+        positions: Any,
+        normals: Any,
+        uvs: Any,
+        indices: Any,
         material_idx: Optional[int] = None,
-    ) -> int:
-        vcount = len(positions)
-        if vcount == 0 or len(indices) < 3:
-            raise ValueError(f"Empty mesh '{name}'")
+        report: Optional[ConversionReport] = None,
+    ) -> Optional[int]:
+        pos_arr = np.asarray(positions, dtype=np.float32)
+        if pos_arr.ndim != 2 or pos_arr.shape[1] != 3 or len(pos_arr) == 0:
+            return None
+        vcount = int(pos_arr.shape[0])
 
-        # POSITION
-        pos_buf = bytearray(vcount * 12)
-        min_p = [float("inf"), float("inf"), float("inf")]
-        max_p = [float("-inf"), float("-inf"), float("-inf")]
-        for i, (x, y, z) in enumerate(positions):
-            struct.pack_into("<3f", pos_buf, i * 12, x, y, z)
-            if x < min_p[0]: min_p[0] = x
-            if y < min_p[1]: min_p[1] = y
-            if z < min_p[2]: min_p[2] = z
-            if x > max_p[0]: max_p[0] = x
-            if y > max_p[1]: max_p[1] = y
-            if z > max_p[2]: max_p[2] = z
+        idx_raw = np.asarray(indices, dtype=np.int64).ravel()
+        tri_count = len(idx_raw) // 3
+        if tri_count <= 0:
+            return None
+        tris = idx_raw[: tri_count * 3].reshape(-1, 3)
 
-        pos_bv = self.add_buffer_view(bytes(pos_buf), target=34962)
+        # Drop out-of-range and degenerate triangles
+        valid_mask = (
+            (tris[:, 0] >= 0) & (tris[:, 0] < vcount)
+            & (tris[:, 1] >= 0) & (tris[:, 1] < vcount)
+            & (tris[:, 2] >= 0) & (tris[:, 2] < vcount)
+            & (tris[:, 0] != tris[:, 1])
+            & (tris[:, 1] != tris[:, 2])
+            & (tris[:, 2] != tris[:, 0])
+        )
+        tris = tris[valid_mask]
+        if len(tris) == 0:
+            return None
+
+        # Compact vertex buffer to only referenced indices (AC multi-part KN5 exports frequently
+        # share a 500k-vertex buffer across tiny 2-triangle sub-meshes).
+        flat_idx = tris.ravel()
+        uniq_v, remap = np.unique(flat_idx, return_inverse=True)
+        compact_count = int(len(uniq_v))
+        if compact_count < vcount:
+            if report is not None:
+                report.vertices_compacted += vcount - compact_count
+            pos_out = pos_arr[uniq_v]
+            idx_out = remap
+        else:
+            pos_out = pos_arr
+            idx_out = flat_idx
+
+        pos_out = np.nan_to_num(pos_out, nan=0.0, posinf=0.0, neginf=0.0).astype("<f4", copy=False)
+        min_p = [float(x) for x in pos_out.min(axis=0)]
+        max_p = [float(x) for x in pos_out.max(axis=0)]
+
+        pos_bv = self.add_buffer_view(np.ascontiguousarray(pos_out).tobytes(), target=34962)
         pos_acc = len(self._accessors)
         self._accessors.append({
             "bufferView": pos_bv,
             "componentType": 5126,
-            "count": vcount,
+            "count": compact_count,
             "type": "VEC3",
             "min": min_p,
             "max": max_p,
@@ -174,49 +207,56 @@ class _GlbBuilder:
         attrs: dict = {"POSITION": pos_acc}
 
         # NORMAL
-        if len(normals) == vcount:
-            nrm_buf = bytearray(vcount * 12)
-            for i, (nx, ny, nz) in enumerate(normals):
-                struct.pack_into("<3f", nrm_buf, i * 12, nx, ny, nz)
-            nrm_bv = self.add_buffer_view(bytes(nrm_buf), target=34962)
+        if normals is not None and len(normals) == vcount:
+            nrm_arr = np.asarray(normals, dtype=np.float32)
+            nrm_out = nrm_arr[uniq_v] if compact_count < vcount else nrm_arr
+            nrm_out = np.nan_to_num(nrm_out, nan=0.0, posinf=0.0, neginf=0.0)
+            lengths = np.linalg.norm(nrm_out, axis=1, keepdims=True)
+            zero_mask = (lengths[:, 0] < 1e-6)
+            if np.any(zero_mask):
+                nrm_out = nrm_out.copy()
+                nrm_out[zero_mask] = (0.0, 1.0, 0.0)
+                lengths = np.linalg.norm(nrm_out, axis=1, keepdims=True)
+            nrm_out = (nrm_out / np.maximum(lengths, 1e-6)).astype("<f4", copy=False)
+            nrm_bv = self.add_buffer_view(np.ascontiguousarray(nrm_out).tobytes(), target=34962)
             nrm_acc = len(self._accessors)
             self._accessors.append({
                 "bufferView": nrm_bv,
                 "componentType": 5126,
-                "count": vcount,
+                "count": compact_count,
                 "type": "VEC3",
             })
             attrs["NORMAL"] = nrm_acc
 
         # TEXCOORD_0
-        if len(uvs) == vcount:
-            uv_buf = bytearray(vcount * 8)
-            for i, (u, v) in enumerate(uvs):
-                struct.pack_into("<2f", uv_buf, i * 8, u, v)
-            uv_bv = self.add_buffer_view(bytes(uv_buf), target=34962)
+        if uvs is not None and len(uvs) == vcount:
+            uv_arr = np.asarray(uvs, dtype=np.float32)
+            uv_out = uv_arr[uniq_v] if compact_count < vcount else uv_arr
+            uv_out = np.nan_to_num(uv_out, nan=0.0, posinf=0.0, neginf=0.0).astype("<f4", copy=False)
+            uv_bv = self.add_buffer_view(np.ascontiguousarray(uv_out).tobytes(), target=34962)
             uv_acc = len(self._accessors)
             self._accessors.append({
                 "bufferView": uv_bv,
                 "componentType": 5126,
-                "count": vcount,
+                "count": compact_count,
                 "type": "VEC2",
             })
             attrs["TEXCOORD_0"] = uv_acc
 
         # INDICES
-        max_idx = max(indices)
+        max_idx = int(idx_out.max())
         if max_idx <= 65535:
-            idx_bytes = struct.pack(f"<{len(indices)}H", *indices)
+            idx_bytes = np.ascontiguousarray(idx_out, dtype="<u2").tobytes()
             comp_type = 5123
         else:
-            idx_bytes = struct.pack(f"<{len(indices)}I", *indices)
+            idx_bytes = np.ascontiguousarray(idx_out, dtype="<u4").tobytes()
             comp_type = 5125
         idx_bv = self.add_buffer_view(idx_bytes, target=34963)
         idx_acc = len(self._accessors)
         self._accessors.append({
             "bufferView": idx_bv,
             "componentType": comp_type,
-            "count": len(indices),
+            "count": int(len(idx_out)),
             "type": "SCALAR",
         })
 
@@ -294,73 +334,388 @@ class _GlbBuilder:
         return bytes(out)
 
 
-def _build_materials_and_textures(
-    kn5: Kn5File,
-    builder: _GlbBuilder,
-    max_tex_dim: int,
-    report: ConversionReport,
-    tex_by_name: Optional[Dict[str, int]] = None,
-) -> Dict[int, int]:
-    """Convert KN5 textures & materials into glTF embedded PNGs & PBR materials."""
-    if tex_by_name is None:
-        tex_by_name = {}
-    for kn5_tex in kn5.textures:
-        if not kn5_tex.data:
-            continue
-        key = kn5_tex.name.lower()
-        if key in tex_by_name:
-            continue
-        png_bytes, _w, _h = optimize_texture_to_png(kn5_tex.data, max_dim=max_tex_dim, name=kn5_tex.name)
-        tex_idx = builder.add_image_png(png_bytes, kn5_tex.name)
-        tex_by_name[key] = tex_idx
-    report.textures_written = len(tex_by_name)
+_CAR_NON_PAINT_TOKENS = (
+    "glass", "window", "vetro", "vidro", "vitre", "windscreen", "windshield",
+    "chrome", "cromat", "metal", "alu", "steel", "titanium", "exhaust",
+    "brake", "tail", "fren", "lamp", "light", "fanali", "led", "lcd", "display", "gauge", "needle",
+    "carbon", "carb", "cf_", "tyre", "tire", "tread", "rubber", "gomma",
+    "wheel", "rim", "cerchion", "spoke", "hub", "disc", "caliper", "pinz",
+    "interior", "cockpit", "int_", "seat", "carpet", "leather", "alca", "suede", "cloth", "fabric", "tessuto",
+    "plastic", "plastica", "screw", "bolt", "mirror", "specchiet", "decal", "logo", "loghi",
+    "plate", "grille", "grigli", "grid", "mesh", "shadow", "damage", "driver", "helmet", "glove", "suit",
+    "engine", "motore", "motor", "susp", "wishbone", "spring", "damper", "pedal",
+)
 
-    mat_map: Dict[int, int] = {}
-    for idx, km in enumerate(kn5.materials):
-        mat_name = km.name or f"mat_{idx}"
+_DOUBLE_SIDED_NAME_TOKENS = (
+    "fence", "tree", "bush", "leaf", "leaves", "foliage", "grass", "hedge", "shrub",
+    "flag", "banner", "net", "grille", "grigli", "grid", "railing", "wire",
+    "glass", "window", "vetro", "windscreen", "windshield", "rotor", "decal",
+)
+
+
+def _apply_car_role_hint(mat_name: str, km: Kn5Material) -> str:
+    """Preserve or append gt3r gltf.cpp role_of() suffixes for AC car materials."""
+    ml = mat_name.lower()
+    shader_l = km.shader.lower()
+    if any(tok in ml for tok in ("paint", "body", "glass", "window", "chrome", "metal", "brake", "tail", "head", "lamp", "light")):
+        if "rear_light" in ml or "taillight" in ml:
+            return f"{mat_name}_brake"
+        return mat_name
+
+    if "windscreen" in shader_l or any(tok in ml for tok in ("vetro", "vidro", "vitre", "windshield")):
+        return f"{mat_name}_glass"
+    if any(tok in ml for tok in ("luci_posteriori", "stop_light", "fanali_post", "fren")):
+        return f"{mat_name}_brake"
+    if any(tok in ml for tok in ("cromat", "titanium", "exhaust", "muffler")):
+        return f"{mat_name}_metal"
+
+    if km.blend_mode == 0 and not km.alpha_tested and not any(tok in ml for tok in _CAR_NON_PAINT_TOKENS):
+        fresnel = km.get_property("fresnelMaxLevel")
+        fresnel_max = fresnel.value_a if fresnel is not None else 0.0
+        is_damage_paint = "damage_dirt" in shader_l
+        is_glossy_multimap = ("multimap" in shader_l or "reflection" in shader_l) and fresnel_max >= 0.25
+        if is_damage_paint or is_glossy_multimap:
+            return f"{mat_name}_paint"
+    return mat_name
+
+
+def _composite_detail_texture(
+    diff_img: Image.Image,
+    detail_img: Image.Image,
+    detail_mult: float,
+    max_tex_dim: int,
+) -> Image.Image:
+    """Apply AC ksPerPixelMultiMap detail blending: lerp(diff.rgb, diff.rgb * detail.rgb, 1 - diff.a)."""
+    diff_rgba = diff_img.convert("RGBA")
+    # In DX11/AC, alpha=255 means 0% detail (pure diffuse, e.g. decals/logos/opaque carbon).
+    if diff_rgba.getchannel("A").getextrema()[0] >= 254:
+        return diff_img
+
+    dw, dh = diff_rgba.size
+    tw, th = detail_img.size
+
+    def _resize_diff_rgb_and_mask(target_w: int, target_h: int) -> Tuple[np.ndarray, np.ndarray]:
+        # CRITICAL: Resize RGB and the alpha detail-mask separately! Pillow's RGBA resizer
+        # premultiplies RGB by alpha internally, which wipes all RGB channels to 0 on AC AO maps
+        # where alpha=0 (meaning 100% detail, NOT transparent!).
+        rgb_im = diff_rgba.convert("RGB")
+        a_im = diff_rgba.getchannel("A")
+        if rgb_im.size != (target_w, target_h):
+            rgb_im = rgb_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            a_im = a_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        return (
+            np.asarray(rgb_im, dtype=np.float32),
+            np.asarray(a_im, dtype=np.float32)[..., np.newaxis],
+        )
+
+    if 0.0 < detail_mult <= 1.5:
+        # 1:1 UV-mapped detail livery (e.g. Renault R26 c_renault_06_paint_d.dds over diffuse.dds AO)
+        w = max(dw, tw)
+        h = max(dh, th)
+        if max_tex_dim > 0 and max(w, h) > max_tex_dim:
+            scale = max_tex_dim / float(max(w, h))
+            w = max(1, int(round(w * scale)))
+            h = max(1, int(round(h * scale)))
+        rgb, alpha_ch = _resize_diff_rgb_and_mask(w, h)
+        det_rgb = detail_img.convert("RGB")
+        if det_rgb.size != (w, h):
+            det_rgb = det_rgb.resize((w, h), Image.Resampling.LANCZOS)
+        det_arr = np.asarray(det_rgb, dtype=np.float32) / 255.0
+    else:
+        w, h = dw, dh
+        if max_tex_dim > 0 and max(w, h) > max_tex_dim:
+            scale = max_tex_dim / float(max(w, h))
+            w = max(1, int(round(w * scale)))
+            h = max(1, int(round(h * scale)))
+        rgb, alpha_ch = _resize_diff_rgb_and_mask(w, h)
+
+        det_rgb = detail_img.convert("RGB")
+        det_raw = np.asarray(det_rgb, dtype=np.float32)
+        det_std = float(det_raw.std())
+        if detail_mult <= 1e-4 or detail_mult > 16.0 or det_std < 12.0 or (min(w, h) / max(detail_mult, 1.0)) < 16.0:
+            # Uniform metallic flake paint (e.g. Ferrari 458 metal_detail.dds) or ultra-high-frequency
+            # micro-detail (e.g. carbon weave at mult=600): modulate by exact mean RGB without moire.
+            det_arr = (det_raw.mean(axis=(0, 1), keepdims=True) / 255.0).reshape(1, 1, 3)
+        else:
+            reps = max(1, int(round(detail_mult)))
+            tile_w = max(1, int(round(w / float(reps))))
+            tile_h = max(1, int(round(h / float(reps))))
+            tile_arr = np.asarray(det_rgb.resize((tile_w, tile_h), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+            tiled = np.tile(tile_arr, ((h + tile_h - 1) // tile_h, (w + tile_w - 1) // tile_w, 1))
+            det_arr = tiled[:h, :w, :]
+
+    mask = 1.0 - (alpha_ch / 255.0)
+    out_rgb = rgb * (1.0 - mask + mask * det_arr)
+    out_u8 = np.clip(np.rint(out_rgb), 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(out_u8, mode="RGB")
+
+
+class _MaterialTexResolver:
+    """Lazy, deduplicating KN5 -> glTF material & texture resolver.
+
+    Only decodes and embeds textures actually referenced by emitted geometry (pruning unused
+    normal/damage/dust/stripped-wheel maps), applies AC useDetail compositing, and reports
+    every decode failure via ConversionReport.warnings.
+    """
+
+    def __init__(
+        self,
+        builder: _GlbBuilder,
+        max_tex_dim: int,
+        report: ConversionReport,
+        is_car: bool = False,
+        dedup_materials: bool = False,
+    ) -> None:
+        self._builder = builder
+        self._max_tex_dim = max_tex_dim
+        self._report = report
+        self._is_car = is_car
+        self._dedup_materials = dedup_materials
+        self._raw_textures: Dict[str, Tuple[str, bytes]] = {}
+        self._decoded_cache: Dict[str, Optional[Image.Image]] = {}
+        self._failed_reported: Set[str] = set()
+        self._encoded_tex_cache: Dict[Tuple, int] = {}
+        self._dedup_mat_cache: Dict[str, int] = {}
+
+    def register_kn5_textures(self, kn5: Kn5File) -> None:
+        for kn5_tex in kn5.textures:
+            if not kn5_tex.data:
+                continue
+            key = kn5_tex.name.lower()
+            if key not in self._raw_textures:
+                self._raw_textures[key] = (kn5_tex.name, kn5_tex.data)
+
+    def _get_decoded(self, tex_name: str) -> Optional[Image.Image]:
+        key = tex_name.lower()
+        if key in self._decoded_cache:
+            return self._decoded_cache[key]
+        entry = self._raw_textures.get(key)
+        if entry is None:
+            return None
+        orig_name, raw = entry
+        img, err = decode_texture_image(raw, name=orig_name)
+        self._decoded_cache[key] = img
+        if img is None and key not in self._failed_reported:
+            self._failed_reported.add(key)
+            self._report.failed_textures += 1
+            if err:
+                self._report.warnings.append(err)
+        return img
+
+    def _encode_plain_texture(self, tex_name: str, keep_alpha: bool) -> Optional[int]:
+        key = tex_name.lower()
+        if key not in self._raw_textures:
+            return None
+        cache_key = ("plain", key, keep_alpha)
+        if cache_key in self._encoded_tex_cache:
+            return self._encoded_tex_cache[cache_key]
+        orig_name = self._raw_textures[key][0]
+        img = self._get_decoded(tex_name)
+        if img is None:
+            png_bytes, _w, _h = _make_fallback_png()
+        else:
+            png_bytes, _w, _h = encode_image_to_png(img, max_dim=self._max_tex_dim, keep_alpha=keep_alpha)
+        tex_idx = self._builder.add_image_png(png_bytes, orig_name)
+        self._encoded_tex_cache[cache_key] = tex_idx
+        self._report.textures_written = len(self._builder._images)
+        return tex_idx
+
+    def _encode_detail_composite(
+        self,
+        diff_name: str,
+        detail_name: str,
+        detail_mult: float,
+    ) -> Optional[int]:
+        diff_key = diff_name.lower()
+        det_key = detail_name.lower()
+        if diff_key not in self._raw_textures:
+            return self._encode_plain_texture(detail_name, keep_alpha=False)
+        if det_key not in self._raw_textures:
+            return self._encode_plain_texture(diff_name, keep_alpha=False)
+
+        diff_img = self._get_decoded(diff_name)
+        det_img = self._get_decoded(detail_name)
+        if diff_img is None and det_img is None:
+            return self._encode_plain_texture(diff_name, keep_alpha=False)
+        if diff_img is None:
+            return self._encode_plain_texture(detail_name, keep_alpha=False)
+        if det_img is None:
+            return self._encode_plain_texture(diff_name, keep_alpha=False)
+
+        # If diffuse has no detail-mask alpha (< 254), detail has zero effect in AC -> reuse plain diffuse.
+        diff_rgba = diff_img.convert("RGBA")
+        if diff_rgba.getchannel("A").getextrema()[0] >= 254:
+            return self._encode_plain_texture(diff_name, keep_alpha=False)
+
+        mult_bucket = round(float(detail_mult), 2)
+        cache_key = ("detail", diff_key, det_key, mult_bucket)
+        if cache_key in self._encoded_tex_cache:
+            return self._encoded_tex_cache[cache_key]
+
+        comp_img = _composite_detail_texture(diff_img, det_img, detail_mult, self._max_tex_dim)
+        png_bytes, _w, _h = encode_image_to_png(comp_img, max_dim=self._max_tex_dim, keep_alpha=False)
+        comp_name = f"{Path(self._raw_textures[diff_key][0]).stem}__{Path(self._raw_textures[det_key][0]).stem}.png"
+        tex_idx = self._builder.add_image_png(png_bytes, comp_name)
+        self._encoded_tex_cache[cache_key] = tex_idx
+        self._report.textures_written = len(self._builder._images)
+        return tex_idx
+
+    def resolve_material(self, kn5: Kn5File, mat_id: int, local_cache: Dict[int, int]) -> Optional[int]:
+        if mat_id < 0 or mat_id >= len(kn5.materials):
+            return None
+        if mat_id in local_cache:
+            return local_cache[mat_id]
+
+        km = kn5.materials[mat_id]
+        mat_name = km.name or f"mat_{mat_id}"
         shader_l = km.shader.lower()
-        # Preserve role hints for GT4's gltf.cpp role_of()
-        if "windscreen" in shader_l and "glass" not in mat_name.lower():
+        if self._is_car:
+            mat_name = _apply_car_role_hint(mat_name, km)
+        elif "windscreen" in shader_l and "glass" not in mat_name.lower():
             mat_name = f"{mat_name}_glass"
 
+        is_blend = (km.blend_mode == 1) or ("perpixelalpha" in shader_l and not km.alpha_tested)
+        is_mask = (not is_blend) and (
+            km.alpha_tested
+            or km.blend_mode == 2
+            or shader_l.endswith("_at")
+            or "_at_" in shader_l
+        )
+
+        diff_tex = km.get_texture("txDiffuse")
+        detail_tex = km.get_texture("txDetail")
+
+        # Some AC mods (e.g. Renault R26 add_decal / steeringwheel_decal / Glass) rely on CSP
+        # ext_config.ini to turn on alpha test/blend for decal/glass materials left with blend=0
+        # in the KN5. Without promoting them, floating decal overlays render as solid black sheets.
+        if not is_blend and not is_mask and diff_tex and diff_tex.lower() in self._raw_textures:
+            ml_probe = mat_name.lower()
+            dt_l = diff_tex.lower()
+            is_decal_hint = ("decal" in ml_probe) or dt_l.endswith("_da.dds") or dt_l.endswith("_da.png")
+            is_glass_hint = any(tok in ml_probe for tok in ("glass", "window", "vetro", "windscreen", "windshield"))
+            if is_decal_hint or is_glass_hint:
+                probe_img = self._get_decoded(diff_tex)
+                if probe_img is not None and probe_img.mode in ("RGBA", "LA", "PA"):
+                    a_arr = np.asarray(probe_img.convert("RGBA").getchannel("A"), dtype=np.uint8)
+                    a_min = int(a_arr.min())
+                    if is_decal_hint and a_min <= 16 and float((a_arr < 128).mean()) >= 0.05:
+                        is_mask = True
+                    elif is_glass_hint and a_min < 220 and float(a_arr.mean()) < 240.0:
+                        is_blend = True
+
+        needs_alpha = is_blend or is_mask
+
+        # Derive reasonable PBR metallic/roughness from AC specular/fresnel properties
+        ks_spec = km.get_property("ksSpecular")
+        ks_exp = km.get_property("ksSpecularEXP")
+        fresnel = km.get_property("fresnelMaxLevel")
+        spec_v = ks_spec.value_a if ks_spec is not None else 0.15
+        exp_v = ks_exp.value_a if ks_exp is not None else 20.0
+        fres_v = fresnel.value_a if fresnel is not None else 0.1
+        metallic = float(min(0.95, max(0.05, fres_v * 0.6)))
+        roughness = float(min(0.95, max(0.12, 1.0 - min(1.0, math.log1p(max(0.0, exp_v)) / 6.2))))
+        if spec_v < 0.05:
+            roughness = max(roughness, 0.85)
+
+        base_alpha = 1.0
+        if is_blend:
+            alpha_prop = km.get_property("alpha")
+            if alpha_prop is not None and 0.0 < alpha_prop.value_a < 0.999:
+                base_alpha = round(float(alpha_prop.value_a), 4)
+
         pbr: dict = {
-            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-            "metallicFactor": 0.1,
-            "roughnessFactor": 0.7,
+            "baseColorFactor": [1.0, 1.0, 1.0, base_alpha],
+            "metallicFactor": round(metallic, 3),
+            "roughnessFactor": round(roughness, 3),
         }
-        for slot_name in ("txDiffuse", "txDetail", "txMaps"):
-            diff_tex = km.get_texture(slot_name)
-            if diff_tex and diff_tex.lower() in tex_by_name:
-                pbr["baseColorTexture"] = {"index": tex_by_name[diff_tex.lower()]}
-                break
+
+        use_det_prop = km.get_property("useDetail")
+        use_detail = (
+            (not needs_alpha)
+            and use_det_prop is not None
+            and use_det_prop.value_a > 0.5
+            and detail_tex is not None
+            and detail_tex.lower() in self._raw_textures
+        )
+
+        tex_idx: Optional[int] = None
+        if use_detail and diff_tex and diff_tex.lower() in self._raw_textures:
+            mult_prop = km.get_property("detailUVMultiplier")
+            detail_mult = mult_prop.value_a if mult_prop is not None else 1.0
+            tex_idx = self._encode_detail_composite(diff_tex, detail_tex, detail_mult)
+        elif diff_tex and diff_tex.lower() in self._raw_textures:
+            tex_idx = self._encode_plain_texture(diff_tex, keep_alpha=needs_alpha)
+        elif detail_tex and detail_tex.lower() in self._raw_textures:
+            tex_idx = self._encode_plain_texture(detail_tex, keep_alpha=needs_alpha)
+
+        if tex_idx is not None:
+            pbr["baseColorTexture"] = {"index": tex_idx}
 
         ks_diff = km.get_property("ksDiffuse")
         # In AC shaders, ksDiffuse scales HDR sun response (often 0.10..0.45); applying it raw to
-        # textured glTF materials crushes albedo in GT4's normalized lighting. Keep [1,1,1,1] when
+        # textured glTF materials crushes albedo in GT4's normalized lighting. Keep [1,1,1,a] when
         # a baseColorTexture is present and only use ksDiffuse for untextured materials.
         if "baseColorTexture" not in pbr and ks_diff is not None and 0.05 <= ks_diff.value_a <= 1.0:
-            v = ks_diff.value_a
-            pbr["baseColorFactor"] = [v, v, v, 1.0]
+            v = round(float(ks_diff.value_a), 4)
+            pbr["baseColorFactor"] = [v, v, v, base_alpha]
 
         mat_dict: dict = {
             "name": mat_name,
             "pbrMetallicRoughness": pbr,
         }
-        if km.blend_mode == 1:
+        if is_blend:
             mat_dict["alphaMode"] = "BLEND"
-        elif km.alpha_tested or km.blend_mode == 2:
+        elif is_mask:
             mat_dict["alphaMode"] = "MASK"
-            mat_dict["alphaCutoff"] = 0.5
+            ar_prop = km.get_property("ksAlphaRef")
+            cutoff = 0.5
+            if ar_prop is not None and 0.05 <= ar_prop.value_a <= 0.95:
+                cutoff = round(float(ar_prop.value_a), 4)
+            mat_dict["alphaCutoff"] = cutoff
 
-        mat_map[idx] = builder.add_material(mat_dict)
+        # Emissive factor (skip glass/windscreen where some AC mods set dummy ksEmissive=(2,2,2))
+        ml = mat_name.lower()
+        if "glass" not in ml and "window" not in ml and "windscreen" not in shader_l:
+            em_prop = km.get_property("ksEmissive")
+            if em_prop is not None and max(em_prop.value_c) > 0.01:
+                mat_dict["emissiveFactor"] = [
+                    round(min(1.0, max(0.0, float(c))), 4) for c in em_prop.value_c
+                ]
 
-    report.materials_written += len(mat_map)
-    return mat_map
+        if (
+            is_mask
+            or "kstree" in shader_l
+            or "ksgrass" in shader_l
+            or "windscreen" in shader_l
+            or any(tok in ml for tok in _DOUBLE_SIDED_NAME_TOKENS)
+        ):
+            mat_dict["doubleSided"] = True
+
+        if self._dedup_materials:
+            # Deduplicate identical track materials (ignoring only material name) so batched
+            # multi-KN5 scenery shares one glTF material index and fewer GPU state switches.
+            sig_dict = {k: v for k, v in mat_dict.items() if k != "name"}
+            sig = json.dumps(sig_dict, sort_keys=True, separators=(",", ":"))
+            existing = self._dedup_mat_cache.get(sig)
+            if existing is not None:
+                local_cache[mat_id] = existing
+                return existing
+            gl_idx = self._builder.add_material(mat_dict)
+            self._dedup_mat_cache[sig] = gl_idx
+        else:
+            gl_idx = self._builder.add_material(mat_dict)
+
+        local_cache[mat_id] = gl_idx
+        self._report.materials_written = len(self._builder._materials)
+        return gl_idx
 
 
 # ---- Car conversion ----------------------------------------------------------------
 
-_CAR_STRIP_RE = re.compile(r"^(WHEEL_|DRIVER|COLLIDER)", re.IGNORECASE)
+_CAR_STRIP_RE = re.compile(
+    r"^(WHEEL_|DRIVER|COLLIDER|DAMAGE_GLASS|GEO_DAMAGE|RIM_BLUR|TYRE_BLUR|TIRE_BLUR|DISC_BLUR|BODY_SHADOW|AC_CREW|PIT_CREW)",
+    re.IGNORECASE,
+)
 _CAR_STEER_RE = re.compile(r"^(STEER_HR|STEER_LR|STEERING_WHEEL)$", re.IGNORECASE)
 _CAR_INTERIOR_RE = re.compile(r"^(COCKPIT_HR|COCKPIT_LR|INTERIOR)$", re.IGNORECASE)
 
@@ -373,7 +728,9 @@ def _emit_kn5_subtree_local(
     node: Kn5Node,
     parent_local: Tuple[float, ...],
     builder: _GlbBuilder,
-    mat_map: Dict[int, int],
+    kn5: Kn5File,
+    resolver: _MaterialTexResolver,
+    mat_cache: Dict[int, int],
     report: ConversionReport,
     out_children: List[int],
     skip_names: Sequence[re.Pattern] = (),
@@ -387,20 +744,23 @@ def _emit_kn5_subtree_local(
 
     local_m = _mat4_mul(parent_local, node.matrix) if node.node_class == 1 else parent_local
     if node.node_class in (2, 3) and node.is_visible and node.is_renderable and node.positions and len(node.indices) >= 3:
+        mat_idx = resolver.resolve_material(kn5, node.material_id, mat_cache)
         mesh_idx = builder.add_mesh(
             name=node.name or "mesh",
             positions=node.positions,
             normals=node.normals,
             uvs=node.uvs,
             indices=node.indices,
-            material_idx=mat_map.get(node.material_id),
+            material_idx=mat_idx,
+            report=report,
         )
-        report.meshes_written += 1
-        n_idx = builder.add_node(name=node.name or "mesh", matrix=local_m, mesh_idx=mesh_idx, is_root=False)
-        out_children.append(n_idx)
+        if mesh_idx is not None:
+            report.meshes_written += 1
+            n_idx = builder.add_node(name=node.name or "mesh", matrix=local_m, mesh_idx=mesh_idx, is_root=False)
+            out_children.append(n_idx)
 
     for ch in node.children:
-        _emit_kn5_subtree_local(ch, local_m, builder, mat_map, report, out_children, skip_names=skip_names)
+        _emit_kn5_subtree_local(ch, local_m, builder, kn5, resolver, mat_cache, report, out_children, skip_names=skip_names)
 
 
 def convert_car_kn5_to_glb(
@@ -412,10 +772,11 @@ def convert_car_kn5_to_glb(
     """Convert an Assetto Corsa car .kn5 (and optional lod1/lod2 .kn5s) to a GT4 Revisited .glb."""
     report = ConversionReport()
     builder = _GlbBuilder()
-    tex_by_name: Dict[str, int] = {}
-    mat_map = _build_materials_and_textures(
-        kn5, builder, max_tex_dim=max_tex_dim, report=report, tex_by_name=tex_by_name
+    resolver = _MaterialTexResolver(
+        builder, max_tex_dim=max_tex_dim, report=report, is_car=True, dedup_materials=False
     )
+    resolver.register_kn5_textures(kn5)
+    mat_cache: Dict[int, int] = {}
 
     steer_nodes: List[Tuple[Kn5Node, Tuple[float, ...]]] = []
     interior_nodes: List[Tuple[Kn5Node, Tuple[float, ...]]] = []
@@ -440,16 +801,19 @@ def convert_car_kn5_to_glb(
             return
 
         if node.node_class in (2, 3) and node.is_visible and node.is_renderable and node.positions and len(node.indices) >= 3:
+            mat_idx = resolver.resolve_material(kn5, node.material_id, mat_cache)
             mesh_idx = builder.add_mesh(
                 name=node.name or "body_part",
                 positions=node.positions,
                 normals=node.normals,
                 uvs=node.uvs,
                 indices=node.indices,
-                material_idx=mat_map.get(node.material_id),
+                material_idx=mat_idx,
+                report=report,
             )
-            report.meshes_written += 1
-            builder.add_node(name=node.name or "body_part", matrix=world, mesh_idx=mesh_idx, is_root=True)
+            if mesh_idx is not None:
+                report.meshes_written += 1
+                builder.add_node(name=node.name or "body_part", matrix=world, mesh_idx=mesh_idx, is_root=True)
 
         for ch in node.children:
             walk_body(ch, world)
@@ -460,10 +824,12 @@ def convert_car_kn5_to_glb(
         found: List[Tuple[Kn5Node, Tuple[float, ...]]],
     ) -> None:
         for ch in node.children:
+            if _should_strip_car_node(ch.name):
+                continue
             ch_world = _mat4_mul(node_world, ch.matrix) if ch.node_class == 1 else node_world
             if _CAR_STEER_RE.match(ch.name.strip()):
                 found.append((ch, ch_world))
-            elif ch.active:
+            else:
                 _find_nested_steer(ch, ch_world, found)
 
     walk_body(kn5.root, IDENTITY_MAT4)
@@ -478,20 +844,23 @@ def convert_car_kn5_to_glb(
         children: List[int] = []
         # Children of STEER_HR start from IDENTITY so pivot stays at (0,0,0)
         if steer_node.node_class in (2, 3) and steer_node.positions and len(steer_node.indices) >= 3:
+            mat_idx = resolver.resolve_material(kn5, steer_node.material_id, mat_cache)
             m_idx = builder.add_mesh(
                 name="steering_wheel_mesh",
                 positions=steer_node.positions,
                 normals=steer_node.normals,
                 uvs=steer_node.uvs,
                 indices=steer_node.indices,
-                material_idx=mat_map.get(steer_node.material_id),
+                material_idx=mat_idx,
+                report=report,
             )
-            report.meshes_written += 1
-            builder.add_node(name="steering_wheel", matrix=steer_world, mesh_idx=m_idx, is_root=True)
-            report.has_steering_wheel = True
+            if m_idx is not None:
+                report.meshes_written += 1
+                builder.add_node(name="steering_wheel", matrix=steer_world, mesh_idx=m_idx, is_root=True)
+                report.has_steering_wheel = True
         else:
             for ch in steer_node.children:
-                _emit_kn5_subtree_local(ch, IDENTITY_MAT4, builder, mat_map, report, children)
+                _emit_kn5_subtree_local(ch, IDENTITY_MAT4, builder, kn5, resolver, mat_cache, report, children)
             if children:
                 builder.add_node(name="steering_wheel", matrix=steer_world, children=children, is_root=True)
                 report.has_steering_wheel = True
@@ -507,37 +876,39 @@ def convert_car_kn5_to_glb(
                 continue
             before = len(int_children)
             if int_node.node_class in (2, 3) and int_node.positions and len(int_node.indices) >= 3:
+                mat_idx = resolver.resolve_material(kn5, int_node.material_id, mat_cache)
                 m_idx = builder.add_mesh(
                     name=int_node.name or "interior_mesh",
                     positions=int_node.positions,
                     normals=int_node.normals,
                     uvs=int_node.uvs,
                     indices=int_node.indices,
-                    material_idx=mat_map.get(int_node.material_id),
+                    material_idx=mat_idx,
+                    report=report,
                 )
-                report.meshes_written += 1
-                int_children.append(builder.add_node(name=int_node.name or "interior_mesh", matrix=int_world, mesh_idx=m_idx, is_root=False))
+                if m_idx is not None:
+                    report.meshes_written += 1
+                    int_children.append(builder.add_node(name=int_node.name or "interior_mesh", matrix=int_world, mesh_idx=m_idx, is_root=False))
             else:
                 for ch in int_node.children:
-                    _emit_kn5_subtree_local(ch, int_world, builder, mat_map, report, int_children, skip_names=(_CAR_STEER_RE,))
+                    _emit_kn5_subtree_local(ch, int_world, builder, kn5, resolver, mat_cache, report, int_children, skip_names=(_CAR_STEER_RE,))
             if uname_upper.endswith("_HR") and len(int_children) > before:
                 hr_emitted = True
         if int_children:
             builder.add_node(name="interior", children=int_children, is_root=True)
             report.has_interior = True
 
-    # Emit native AC car LODs (_lod_b -> lod1, _lod_c -> lod2) matching gltf.cpp separate_lods
+    # Emit native AC car LODs (_lod_b/_lod_1 -> lod1, _lod_c/_lod_2 -> lod2) matching gltf.cpp separate_lods
     if lod_kn5s:
         for lod_name in ("lod1", "lod2"):
             lod_kn5 = lod_kn5s.get(lod_name)
             if lod_kn5 is None:
                 continue
-            lod_mat_map = _build_materials_and_textures(
-                lod_kn5, builder, max_tex_dim=max_tex_dim, report=report, tex_by_name=tex_by_name
-            )
+            resolver.register_kn5_textures(lod_kn5)
+            lod_mat_cache: Dict[int, int] = {}
             lod_children: List[int] = []
             _emit_kn5_subtree_local(
-                lod_kn5.root, IDENTITY_MAT4, builder, lod_mat_map, report, lod_children
+                lod_kn5.root, IDENTITY_MAT4, builder, lod_kn5, resolver, lod_mat_cache, report, lod_children
             )
             if lod_children:
                 builder.add_node(name=lod_name, children=lod_children, is_root=True)
@@ -988,21 +1359,120 @@ def _simplify_col_entries_topological(
     return (out_entries, total_before, total_after, True)
 
 
+def _transform_mesh_world(
+    positions: Sequence[Tuple[float, float, float]],
+    normals: Sequence[Tuple[float, float, float]],
+    uvs: Sequence[Tuple[float, float]],
+    indices: Sequence[int],
+    world: Sequence[float],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Transform mesh vertices/normals into world space, flipping winding when det(world) < 0."""
+    pos_arr = np.asarray(positions, dtype=np.float64)
+    idx_raw = np.asarray(indices, dtype=np.int64).ravel()
+    tri_count = len(idx_raw) // 3
+    tris = idx_raw[: tri_count * 3].reshape(-1, 3)
+    vcount = len(pos_arr)
+    valid = (
+        (tris[:, 0] >= 0) & (tris[:, 0] < vcount)
+        & (tris[:, 1] >= 0) & (tris[:, 1] < vcount)
+        & (tris[:, 2] >= 0) & (tris[:, 2] < vcount)
+        & (tris[:, 0] != tris[:, 1])
+        & (tris[:, 1] != tris[:, 2])
+        & (tris[:, 2] != tris[:, 0])
+    )
+    tris = tris[valid]
+    if len(tris) == 0:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 2), dtype=np.float32),
+            np.zeros(0, dtype=np.int64),
+        )
+
+    # Compact to referenced vertices BEFORE transforming (avoids transforming 500k dead vertices)
+    uniq_v, remap = np.unique(tris.ravel(), return_inverse=True)
+    pos_c = pos_arr[uniq_v]
+    nrm_c = (
+        np.asarray(normals, dtype=np.float64)[uniq_v]
+        if len(normals) == vcount
+        else np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (len(uniq_v), 1))
+    )
+    uv_c = (
+        np.asarray(uvs, dtype=np.float32)[uniq_v]
+        if len(uvs) == vcount
+        else np.zeros((len(uniq_v), 2), dtype=np.float32)
+    )
+    tris_c = remap.reshape(-1, 3)
+
+    if not _mat4_is_identity(world):
+        m = np.asarray(world, dtype=np.float64).reshape(4, 4)
+        lin = m[:3, :3]  # row k = column k of mathematical matrix M, so p_world = p @ lin + t
+        pos_c = pos_c @ lin + m[3, :3]
+        det = float(np.linalg.det(lin))
+        if abs(det) > 1e-12:
+            # Column-vector inverse-transpose (M^-T) applied to row vectors: n_world = n @ inv(M).T
+            inv_m = np.linalg.inv(lin)
+            nrm_c = nrm_c @ inv_m.T
+        else:
+            nrm_c = nrm_c @ lin
+        if det < 0.0:
+            tris_c = tris_c[:, [0, 2, 1]]
+
+    nrm_c = np.nan_to_num(nrm_c, nan=0.0, posinf=0.0, neginf=0.0)
+    nl = np.linalg.norm(nrm_c, axis=1, keepdims=True)
+    zero_n = nl[:, 0] < 1e-6
+    if np.any(zero_n):
+        nrm_c[zero_n] = (0.0, 1.0, 0.0)
+        nl = np.linalg.norm(nrm_c, axis=1, keepdims=True)
+    nrm_c = nrm_c / np.maximum(nl, 1e-6)
+
+    return (
+        pos_c.astype(np.float32),
+        nrm_c.astype(np.float32),
+        uv_c.astype(np.float32),
+        tris_c.ravel().astype(np.int64),
+    )
+
+
 def convert_track_kn5_to_glb(
     kn5: Kn5File,
     out_path: Path | str,
     max_tex_dim: int = 2048,
     synthetic_checkpoints: Optional[Sequence[SyntheticCheckpoint]] = None,
     extra_col_rules: Sequence[Tuple[re.Pattern, str, int]] = (),
+    batch_blend_cell_size: float = 160.0,
 ) -> ConversionReport:
-    """Convert an Assetto Corsa track .kn5 to a GT4 Revisited .glb."""
+    """Convert an Assetto Corsa track .kn5 to a GT4 Revisited .glb.
+
+    Features:
+      - Lazy texture resolution & material deduplication (prunes unused normal/detail/map textures).
+      - World-space scenery batching by material (opaque/MASK: 1 mesh per unique material since
+        gt4r's gltf_course.cpp performs per-triangle 40m sectoring; BLEND: spatially batched per
+        material in ~160m cells so Quest 3 frustum-culls distant blended fences/decals).
+      - Compacted vertices (eliminates AC's 500k-vertex unreferenced shared buffers).
+      - Merged world-space WALL_* collision mesh without unused normals/UVs.
+      - Distant-LOD duplicate filtering (skips nodes with lod_in >= 1.0).
+    """
     report = ConversionReport()
     builder = _GlbBuilder()
-    mat_map = _build_materials_and_textures(kn5, builder, max_tex_dim=max_tex_dim, report=report)
+    resolver = _MaterialTexResolver(
+        builder, max_tex_dim=max_tex_dim, report=report, is_car=False, dedup_materials=True
+    )
+    resolver.register_kn5_textures(kn5)
+    mat_cache: Dict[int, int] = {}
 
     col_entries: List[_ColEntry] = []
+    wall_entries: List[Tuple[str, Tuple[float, ...], List[Tuple[float, float, float]], List[int]]] = []
     time_pairs: Dict[int, Dict[str, Tuple[float, float, float]]] = {}
     time_singles: Dict[int, Tuple[float, ...]] = {}
+
+    # Scenery batch buckets: key = (gl_mat_idx_or_-1, cell_x_or_None, cell_z_or_None)
+    # value = list of (source_name, pos_f32, nrm_f32, uv_f32, idx_i64)
+    scenery_buckets: Dict[
+        Tuple[int, Optional[int], Optional[int]],
+        List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    ] = {}
+    sky_nodes_out: List[Tuple[str, Optional[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     def walk_track(node: Kn5Node, parent_world: Tuple[float, ...]) -> None:
         world = _mat4_mul(parent_world, node.matrix) if node.node_class == 1 else parent_world
@@ -1053,36 +1523,120 @@ def convert_track_kn5_to_glb(
                     )
                 )
             elif is_wall:
-                w_mesh = builder.add_mesh(
-                    name=f"WALL_{raw_name}",
-                    positions=node.positions,
-                    normals=node.normals,
-                    uvs=node.uvs,
-                    indices=node.indices,
-                )
-                report.meshes_written += 1
-                builder.add_node(name=f"WALL_{raw_name}", matrix=world, mesh_idx=w_mesh, is_root=True)
+                wall_entries.append((raw_name, world, node.positions, list(node.indices)))
 
-            # Visual mesh: keep separate per node for Quest 3 frustum culling!
-            # In AC, 1ROAD/1KERB/1GRASS/1WALL are usually both physics and visual;
-            # emit VIS_<name> whenever the mesh is visible and renderable.
-            if node.is_visible and node.is_renderable:
-                vis_name = f"VIS_{raw_name}" if (col_info is not None or is_wall) else (raw_name or "scenery")
-                v_mesh = builder.add_mesh(
-                    name=vis_name,
-                    positions=node.positions,
-                    normals=node.normals,
-                    uvs=node.uvs,
-                    indices=node.indices,
-                    material_idx=mat_map.get(node.material_id),
+            # Visual mesh: skip distant-LOD substitute meshes (lod_in >= 1.0) that would duplicate
+            # close-up geometry and cause Z-fighting in GT4.
+            if node.is_visible and node.is_renderable and node.lod_in < 1.0:
+                gl_mat = resolver.resolve_material(kn5, node.material_id, mat_cache)
+                pos_w, nrm_w, uv_w, idx_w = _transform_mesh_world(
+                    node.positions, node.normals, node.uvs, node.indices, world
                 )
-                report.meshes_written += 1
-                builder.add_node(name=vis_name, matrix=world, mesh_idx=v_mesh, is_root=True)
+                if len(idx_w) >= 3:
+                    if len(pos_w) < len(node.positions):
+                        report.vertices_compacted += len(node.positions) - len(pos_w)
+                    vis_name = f"VIS_{raw_name}" if (col_info is not None or is_wall) else (raw_name or "scenery")
+                    if raw_name.upper().startswith("SKY_"):
+                        sky_nodes_out.append((raw_name, gl_mat, pos_w, nrm_w, uv_w, idx_w))
+                    else:
+                        report.batched_nodes_before += 1
+                        mat_key = gl_mat if gl_mat is not None else -1
+                        is_blend = (
+                            gl_mat is not None
+                            and builder._materials[gl_mat].get("alphaMode") == "BLEND"
+                        )
+                        if is_blend and batch_blend_cell_size > 0.0:
+                            mid_x = 0.5 * (float(pos_w[:, 0].min()) + float(pos_w[:, 0].max()))
+                            mid_z = 0.5 * (float(pos_w[:, 2].min()) + float(pos_w[:, 2].max()))
+                            cx = int(math.floor(mid_x / batch_blend_cell_size))
+                            cz = int(math.floor(mid_z / batch_blend_cell_size))
+                            bkey: Tuple[int, Optional[int], Optional[int]] = (mat_key, cx, cz)
+                        else:
+                            bkey = (mat_key, None, None)
+                        scenery_buckets.setdefault(bkey, []).append((vis_name, pos_w, nrm_w, uv_w, idx_w))
 
         for ch in node.children:
             walk_track(ch, world)
 
     walk_track(kn5.root, IDENTITY_MAT4)
+
+    # Emit SKY_* nodes untouched
+    for sky_name, gl_mat, pos_w, nrm_w, uv_w, idx_w in sky_nodes_out:
+        s_mesh = builder.add_mesh(
+            name=sky_name, positions=pos_w, normals=nrm_w, uvs=uv_w, indices=idx_w, material_idx=gl_mat
+        )
+        if s_mesh is not None:
+            report.meshes_written += 1
+            builder.add_node(name=sky_name, mesh_idx=s_mesh, is_root=True)
+
+    # Emit batched scenery meshes (world space -> IDENTITY_MAT4)
+    for (mat_key, cx, cz), chunks in scenery_buckets.items():
+        gl_mat = None if mat_key < 0 else mat_key
+        if len(chunks) == 1:
+            node_name, pos_m, nrm_m, uv_m, idx_m = chunks[0]
+        else:
+            mat_label = (
+                builder._materials[gl_mat]["name"]
+                if gl_mat is not None and builder._materials[gl_mat].get("name")
+                else f"mat{mat_key}"
+            )
+            safe_mat = re.sub(r"[^A-Za-z0-9_]+", "_", mat_label).strip("_") or "scenery"
+            node_name = f"BATCH_{safe_mat}" if cx is None else f"BATCH_{safe_mat}_{cx}_{cz}"
+            pos_list = []
+            nrm_list = []
+            uv_list = []
+            idx_list = []
+            v_off = 0
+            for _src_name, p_arr, n_arr, u_arr, i_arr in chunks:
+                pos_list.append(p_arr)
+                nrm_list.append(n_arr)
+                uv_list.append(u_arr)
+                idx_list.append(i_arr + v_off)
+                v_off += len(p_arr)
+            pos_m = np.vstack(pos_list)
+            nrm_m = np.vstack(nrm_list)
+            uv_m = np.vstack(uv_list)
+            idx_m = np.concatenate(idx_list)
+
+        v_mesh = builder.add_mesh(
+            name=node_name,
+            positions=pos_m,
+            normals=nrm_m,
+            uvs=uv_m,
+            indices=idx_m,
+            material_idx=gl_mat,
+        )
+        if v_mesh is not None:
+            report.meshes_written += 1
+            report.batched_nodes_after += 1
+            builder.add_node(name=node_name, mesh_idx=v_mesh, is_root=True)
+
+    # Emit merged WALL_* collision mesh (positions + indices only; gltf_course.cpp ignores normals/UVs)
+    if wall_entries:
+        w_pos_list = []
+        w_idx_list = []
+        w_voff = 0
+        for _wname, w_world, w_pos, w_idx in wall_entries:
+            pw, _nw, _uw, iw = _transform_mesh_world(w_pos, [], [], w_idx, w_world)
+            if len(iw) < 3:
+                continue
+            if len(pw) < len(w_pos):
+                report.vertices_compacted += len(w_pos) - len(pw)
+            w_pos_list.append(pw)
+            w_idx_list.append(iw + w_voff)
+            w_voff += len(pw)
+        if w_pos_list:
+            wall_node_name = f"WALL_{wall_entries[0][0]}" if len(wall_entries) == 1 else "WALL_TRACK"
+            w_mesh = builder.add_mesh(
+                name=wall_node_name,
+                positions=np.vstack(w_pos_list),
+                normals=[],
+                uvs=[],
+                indices=np.concatenate(w_idx_list),
+            )
+            if w_mesh is not None:
+                report.meshes_written += 1
+                builder.add_node(name=wall_node_name, mesh_idx=w_mesh, is_root=True)
 
     # Enforce GT4 Runway 65,535-vertex (21,845-triangle) limit on COL_* meshes via
     # watertight 3D spatial vertex clustering (preserves surface continuity without holes).
@@ -1107,9 +1661,11 @@ def convert_track_kn5_to_glb(
             normals=[],
             uvs=[],
             indices=entry.indices,
+            report=report,
         )
-        report.meshes_written += 1
-        builder.add_node(name=entry.gt4_name, matrix=entry.world, mesh_idx=c_mesh, is_root=True)
+        if c_mesh is not None:
+            report.meshes_written += 1
+            builder.add_node(name=entry.gt4_name, matrix=entry.world, mesh_idx=c_mesh, is_root=True)
 
     # Emit CP_* checkpoints from AC_TIME_* pairs/singles, or fallback to synthetic checkpoints from fast_lane.ai
     valid_ac_cps = sorted(
