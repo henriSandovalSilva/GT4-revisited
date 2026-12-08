@@ -50,7 +50,9 @@ struct Video {
     // Race cars' nearest wheels and tires are their showroom models' (race::CarVisual::Options::showroom_car), read as a race
     // loads; off: the race models' (a picture on a disc for the rim).
     bool showroom_wheels = !gt3r::platform::is_mobile();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && GT3R_XR
+    int msaa = 4, anisotropy = 8;
+#elif defined(__ANDROID__)
     int msaa = gt3r::platform::default_msaa(gt3r::platform::is_mobile()), anisotropy = 8;
 #else
     int msaa = gt3r::platform::default_msaa(gt3r::platform::is_mobile()), anisotropy = 4;

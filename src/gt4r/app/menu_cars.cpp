@@ -102,7 +102,7 @@ MenuCars::~MenuCars() {
     }
 }
 
-void MenuCars::release_pictures() {
+void MenuCars::release_pictures(bool drop_assets) {
     faces_.clear();
     for (render::View3D* v : {view_.get(), mirror_view_.get(), stage_view_.get()})
         if (v) v->release_picture_targets();
@@ -110,6 +110,35 @@ void MenuCars::release_pictures() {
         if (*t) SDL_DestroyTexture(*t), *t = nullptr;
     fading_ = fading_now_ = false;
     prune_cars();
+    if (!drop_assets) return;
+    // Free heavy showroom caches when entering a 3D race / photo shoot so Quest 3 unified memory is not
+    // pinned by dealership cars, 8 backdrop stages, skinned model sets or environment textures.
+    for (auto it = cars_.begin(); it != cars_.end();) {
+        if (!it->second || !it->second->loading.valid()) it = cars_.erase(it);
+        else ++it;
+    }
+    stage_.clear();
+    stage_tire_.reset();
+    stage_tire_depth_.reset();
+    camera_motion_.reset();
+    light_motion_.reset();
+    stage_tried_ = false;
+    if (env_loading_.valid() && env_loading_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            (void)env_loading_.get();
+        } catch (const std::exception&) {
+        }
+    }
+    env_maps_.clear();
+    env_made_ = 0;
+    model_sets_.clear();
+    sim_.reset();
+    if (app_.gpu()) {
+        for (auto& [k, t] : env_)
+            if (t) app_.gpu()->release_texture(t);
+        env_.clear();
+        if (env_picture_) app_.gpu()->release_texture(env_picture_), env_picture_ = nullptr;
+    }
 }
 
 void MenuCars::begin_frame(u64 frame, u64 motion_frame) {
@@ -255,7 +284,10 @@ SDL_GPUTexture* MenuCars::env_texture(menu::Project* project, const std::string&
     if (!t) {
         render::Uploader up(app_.gpu()->device());
         t = up.texture_rgba(img->width, img->height, reinterpret_cast<const u32*>(img->rgba.data()), false);
-        up.submit();
+        if (t && !up.submit()) {
+            app_.gpu()->release_texture(t);
+            t = nullptr;
+        }
     }
     return t;
 }
@@ -297,7 +329,7 @@ void MenuCars::load_stage() {
             light_motion_ = std::make_unique<menu::StageMotion>(menu::StageMotion::parse(*f));
         Mat4 view, proj;
         Vec3 eye;
-        if (const std::optional<Bytes> f = app_.vfs()->read("menu/select/env.mdl"); f && stage_camera({}, view, proj, eye)) {
+        if (const std::optional<Bytes> f = app_.vfs()->read("menu/select/env.mdl"); f && !env_loading_.valid() && stage_camera({}, view, proj, eye)) {
             std::array<std::array<float, 3>, 3> rows;
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c) rows[size_t(r)][size_t(c)] = view.at(r, c);
@@ -343,9 +375,13 @@ SDL_GPUTexture* MenuCars::stage_environment() {
         px[k] = c;
     }
     render::Uploader up(app_.gpu()->device());
-    if (!env_picture_) env_picture_ = up.texture_rgba(kEnvSize, kEnvSize, px.data(), false);
+    const bool fresh = !env_picture_;
+    if (fresh) env_picture_ = up.texture_rgba(kEnvSize, kEnvSize, px.data(), false);
     else up.update_rgba(env_picture_, kEnvSize, kEnvSize, px.data(), false, true);
-    up.submit();
+    if (!up.submit()) {
+        if (fresh && env_picture_) app_.gpu()->release_texture(env_picture_), env_picture_ = nullptr;
+        return nullptr;
+    }
     return env_picture_;
 }
 

@@ -439,9 +439,9 @@ private:
     }
     // Another screen over the menus (a race, a photo shoot, the saves, our controls): they are not drawn under it, so
     // their pictures and the cars' and models' drawing targets are let go now, and made again when the menus are next drawn.
-    void cover(App& app, std::unique_ptr<Screen> screen) {
+    void cover(App& app, std::unique_ptr<Screen> screen, bool drop_assets = false) {
         release_pictures();
-        if (cars_) cars_->release_pictures();
+        if (cars_) cars_->release_pictures(drop_assets);
         if (models_) models_->release_pictures();
         app.push(std::move(screen));
     }
@@ -642,7 +642,7 @@ private:
                     start.attract = std::exchange(attract_replay_, false);
                     race_.reset();
                     if (audio::AppSound* sound = app.sound()) sound->menu().stop_music(), sound->menu().stop_stream();
-                    cover(app, make_race_screen(app, start));
+                    cover(app, make_race_screen(app, start), true);
                 }
             } else if (race_ && m.pressed(PadButton::Cross)) {
                 // The race the menus asked for, on the course as it is driven forward (a reversed
@@ -654,7 +654,7 @@ private:
                 start.cars = std::max(1, race_->max_entry);
                 if (race_->laps > 0) start.laps = race_->laps;
                 if (audio::AppSound* sound = app.sound()) sound->menu().stop_music(), sound->menu().stop_stream();
-                cover(app, make_race_screen(app, start));
+                cover(app, make_race_screen(app, start), true);
             }
         } catch (const std::exception& ex) {
             runtime_->note(std::string("stopped: ") + ex.what());
@@ -665,7 +665,7 @@ private:
         const menu::RaceRequest request = *race_;
         race_.reset();
         if (audio::AppSound* sound = app.sound()) sound->menu().stop_music(), sound->menu().stop_stream();
-        cover(app, make_photo_screen(app, *runtime_, request));
+        cover(app, make_photo_screen(app, *runtime_, request), true);
     }
 
     void render_running(Ui& ui) {

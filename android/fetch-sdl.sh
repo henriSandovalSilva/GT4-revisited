@@ -19,6 +19,12 @@ if [ "$1" = "--xr" ]; then
     git -C third_party/SDL-xr fetch -q --depth 1 https://github.com/libsdl-org/SDL.git "$XR_COMMIT"
     git -C third_party/SDL-xr checkout -q FETCH_HEAD
   fi
+  # Check the top-of-stack patch first: it touches context adjacent to the earlier XR patches,
+  # so once applied their individual --reverse --check probes no longer match.
+  foveation_patch=../../../engine/gt3r/android/sdl-xr-foveation-vulkan.patch
+  if git -C third_party/SDL-xr apply --reverse --check "$foveation_patch" 2>/dev/null; then
+    exit 0
+  fi
   patch=../../../engine/gt3r/android/sdl-pipeline-cache-xr.patch
   if ! git -C third_party/SDL-xr apply --reverse --check "$patch" 2>/dev/null; then
     git -C third_party/SDL-xr apply "$patch"
@@ -26,6 +32,9 @@ if [ "$1" = "--xr" ]; then
   patch=../../../engine/gt3r/android/sdl-xr-swapchain-view-format.patch
   if ! git -C third_party/SDL-xr apply --reverse --check "$patch" 2>/dev/null; then
     git -C third_party/SDL-xr apply "$patch"
+  fi
+  if ! git -C third_party/SDL-xr apply --reverse --check "$foveation_patch" 2>/dev/null; then
+    git -C third_party/SDL-xr apply "$foveation_patch"
   fi
   exit 0
 fi

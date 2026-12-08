@@ -39,9 +39,10 @@ public:
     // Draws a car face (PageDrawer::draw_live): `at` its rectangle in the page, `dst` on the screen.
     void draw(const menu::LiveWidget& face, menu::Project* project, const std::string& page, const menu::Rect& at, const SDL_FRect& dst, float opacity);
     size_t shown() const { return faces_.size(); }
-    // The faces' views and the drawing targets let go (another screen covers the menus, so end_frame does not run); the
-    // cars stay built, and the next draw makes the targets again.
-    void release_pictures();
+    // The faces' views and the drawing targets let go (another screen covers the menus, so end_frame does not run);
+    // when `drop_assets` is true (entering a race or photo shoot), also release cached showroom cars, stage models,
+    // model sets and environment textures to free unified RAM/VRAM.
+    void release_pictures(bool drop_assets = false);
     // While still, the cars' motions (their turning, their fading in) do not step: while a transition brings their page
     // in, so a car fades in once its page is in, as in a recording of the original's course pages.
     void set_still(bool still) { still_ = still; }

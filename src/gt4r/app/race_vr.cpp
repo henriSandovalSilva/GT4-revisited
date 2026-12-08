@@ -48,7 +48,9 @@ bool race_eyes(App& app, const race::ViewPose& flat, race::VrSeat seat, const ra
     race::VrSeatOptions place;
     place.level_horizon = st.level_horizon;
     if (cockpit && cockpit->seat) {
-        const float seat_x = (st.seat_side == gt3r::xr::SeatSide::Car) ? (*cockpit->seat)[0] : st.seat(0).x;
+        const bool use_car_x = (st.seat_side == gt3r::xr::SeatSide::Car) ||
+                               (st.seat_side == gt3r::xr::SeatSide::Center && cockpit->has_interior);
+        const float seat_x = use_car_x ? (*cockpit->seat)[0] : st.seat(0).x;
         place.seat = render::Vec3{seat_x, (*cockpit->seat)[1] + st.seat_height, (*cockpit->seat)[2] - st.seat_forward};
         if (cockpit->seat_in_body_frame)
             place.seat_origin = body_origin.value_or(render::Vec3{car.position.x, car.position.y, car.position.z});

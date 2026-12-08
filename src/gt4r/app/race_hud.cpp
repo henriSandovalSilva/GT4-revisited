@@ -843,6 +843,34 @@ void RaceHud::Impl::draw_top(const HudState& s) {
         draw_picture(watch, {left - 8 - watch.w, float(p->y) + 7 - watch.h, watch.w, watch.h}, kNeutral, o);
     }
     const bool with_total = cur == &total; // (0x3A2480: "Total Time" over the race's time, "Best Lap" over the best lap)
+    if (s.show_time && !s.split) {
+        // Subtle dark obsidian backdrop under Best Lap / Last Lap / Total Time so light-gray
+        // digits and placeholders (-'--.---) stay crisp against bright skies in VR and flat views.
+        const DisplayPlace* bw = cur->find(element::kBestWord);
+        const DisplayPlace* bt = cur->find(element::kBestTime);
+        const DisplayPlace* tt = cur->find(element::kTotalTime);
+        const DisplayPlace* lw = s.license ? nullptr : cur->find(element::kLastWord);
+        const DisplayPlace* lt = s.license ? nullptr : cur->find(element::kLastTime);
+        const DisplayPlace* ref = bt ? bt : tt ? tt : lt;
+        if (ref) {
+            const float cx = race::place_x(*ref, true);
+            const float box_w = 114.0f;
+            const float bx = cx - box_w * 0.5f;
+            float top_y = float(ref->y) - 20.0f;
+            float bot_y = float(ref->y) + 7.0f;
+            if (bw) top_y = std::min(top_y, float(bw->y) - 4.0f);
+            if (bt) top_y = std::min(top_y, float(bt->y) - 20.0f), bot_y = std::max(bot_y, float(bt->y) + 7.0f);
+            if (tt) top_y = std::min(top_y, float(tt->y) - 20.0f), bot_y = std::max(bot_y, float(tt->y) + 7.0f);
+            if (lw) top_y = std::min(top_y, float(lw->y) - 4.0f);
+            if (lt) bot_y = std::max(bot_y, float(lt->y) + 7.0f);
+            const float bh = bot_y - top_y;
+            if (bh > 4.0f) {
+                fill({bx, top_y, box_w, bh}, 12, 14, 18, o * 0.54f);
+                fill({bx, top_y, box_w, 1.0f}, 255, 255, 255, o * 0.10f);
+                fill({bx, top_y + bh - 1.0f, box_w, 1.0f}, 255, 255, 255, o * 0.08f);
+            }
+        }
+    }
     if (const DisplayPlace* p = cur->find(element::kBestWord); p && s.show_time) draw_at(s.bspec || with_total ? "JP/total_time" : "JP/best_time", *p, kNeutral, o);
     if (const DisplayPlace* p = cur->find(element::kTotalTime); p && s.show_time)
         draw_text(times, race::place_x(*p, true), float(p->y), kCentered | kPlain, kTextGray, o, race::format_total_time(s.total_ms));
@@ -1254,11 +1282,13 @@ void RaceHud::Impl::draw_driver_panel(const HudState& s) {
 }
 
 // Compact VR/minimal meter: digital speed, gear, suggested gear, slim RPM bar and shift lamp.
+// Anchored at the bottom-right edge so it never overlaps a 3D F1/GT steering wheel in stereo VR.
 void RaceHud::Impl::draw_compact_meter(const HudState& s) {
     const float o = s.opacity;
     if (o <= 0) return;
     const float w = 176.0f, h = 48.0f;
-    const float x = 320.0f - w * 0.5f, y = 458.0f - h;
+    const float right_edge = race::place_x({0, 616, 0, 0, 0, 13, 0}, true);
+    const float x = right_edge - w, y = 460.0f - h;
     // Single dark translucent surface + 1px hairline border.
     fill({x, y, w, h}, 12, 14, 18, o * 0.78f);
     fill({x, y, w, 1}, 255, 255, 255, o * 0.14f);

@@ -271,6 +271,9 @@ CourseScene::CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_co
     color_scale_ = 1.0f;
     scenery_fix_ = 128;
 
+    int coplanar_marked = 0;
+    for (scene::Mesh& mesh : gc.scenery.meshes) coplanar_marked += gt3r::gtm1::mark_coplanar_overlays(mesh);
+
     stats_.models = gc.scenery.meshes.size();
     stats_.textures = gc.scenery.textures.size();
     for (const scene::Mesh& m : gc.scenery.meshes)
@@ -296,8 +299,8 @@ CourseScene::CourseScene(render::GpuContext& ctx, const db::ModCourseDef& mod_co
         env_.course_lights(lights_);
         has_lights_ = true;
     }
-    LOG_INFO("Custom course %s: %zu scenery nodes, %zu triangles, %zu textures; far %.0f m", name.c_str(),
-             stats_.models, stats_.triangles, stats_.textures, env_.far_clip);
+    LOG_INFO("Custom course %s: %zu scenery nodes, %zu triangles, %zu textures, %d coplanar overlays; far %.0f m",
+             name.c_str(), stats_.models, stats_.triangles, stats_.textures, coplanar_marked, env_.far_clip);
 }
 
 CourseScene::~CourseScene() = default;
@@ -353,11 +356,26 @@ void CourseScene::add_items(std::vector<render::DrawItem>& items, const render::
     for (const render::GpuModel* model : {sky, planes}) {
         if (!model) continue;
         // With its own depth (the dome's flat top lies behind its upper ring and must not cover
-        // it), cleared after it; no fog.
-        render::DrawItem it{model, render::translate(eye), 0};
-        it.in_order = true;
-        it.in_order_join = model == planes && sky;
-        it.depth_reset = model == planes || !planes;
+        // it), cleared after it; no fog. Custom .glb skies (procedural or SKY_*) are drawn as
+        // background items scaled to fit inside even the split-screen mirror frustum (far = 60 m).
+        render::Mat4 xform = render::translate(eye);
+        if (custom_ && model == sky) {
+            float max_extent = 0.0f;
+            for (const render::GpuModel::MeshInfo& m : model->meshes())
+                max_extent = std::max(max_extent, render::length(m.center) + m.radius);
+            if (max_extent > 30.0f) {
+                const float s = 30.0f / max_extent;
+                xform = xform * render::scale({s, s, s});
+            }
+        }
+        render::DrawItem it{model, xform, 0};
+        if (custom_ && model == sky) {
+            it.background = true;
+        } else {
+            it.in_order = true;
+            it.in_order_join = model == planes && sky;
+            it.depth_reset = model == planes || !planes;
+        }
         it.no_fog = true;
         it.draw_distance = 0;
         it.lights = lights;

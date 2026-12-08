@@ -178,6 +178,131 @@ private:
     std::vector<std::future<void>> threads_;
 };
 
+// Soft rounded-rectangle contact AO shadow quad for custom .glb tracks (e.g. Interlagos/Spa),
+// drawn with kCoplanarOverlay hardware depth bias so cars sit firmly planted on asphalt without
+// z-fighting even where decimated COL_* collision meshes sit slightly below visual road meshes.
+std::unique_ptr<render::GpuModel> make_custom_contact_shadow(render::GpuContext& gpu) {
+    namespace scene = gt3r::scene;
+    constexpr u32 kSize = 64;
+    std::vector<u32> texels(size_t(kSize) * size_t(kSize));
+    auto smoothstep = [](float e0, float e1, float x) -> float {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    for (u32 py = 0; py < kSize; ++py) {
+        const float nz = ((float(py) + 0.5f) / float(kSize)) * 2.0f - 1.0f;
+        for (u32 px = 0; px < kSize; ++px) {
+            const float nx = ((float(px) + 0.5f) / float(kSize)) * 2.0f - 1.0f;
+            // Superellipse footprint (p = 3.2) matching a car floor/diffuser with soft skirt.
+            const float ax = std::pow(std::fabs(nx), 3.2f);
+            const float az = std::pow(std::fabs(nz), 3.2f);
+            const float d = std::pow(ax + az, 1.0f / 3.2f);
+            const float core = smoothstep(0.86f, 0.28f, d);
+            const float penumbra = smoothstep(0.98f, 0.50f, d);
+            const float a = std::clamp(core * 0.80f + penumbra * 0.20f, 0.0f, 0.92f);
+            const u32 a8 = u32(std::lround(a * 255.0f));
+            // Subtle cool dark shadow RGB (4, 5, 7) with smooth alpha falloff to 0 before border.
+            texels[size_t(py) * size_t(kSize) + size_t(px)] = 4u | (5u << 8) | (7u << 16) | (a8 << 24);
+        }
+    }
+
+    scene::Model model;
+    model.name = "custom_contact_shadow";
+    scene::Texture tex;
+    tex.name = "custom_contact_shadow";
+    tex.width = kSize;
+    tex.height = kSize;
+    tex.rgba = std::move(texels);
+    tex.clamp_u = true;
+    tex.clamp_v = true;
+    tex.no_mips = false;
+    tex.nearest = false;
+    model.textures.push_back(std::move(tex));
+
+    scene::Mesh mesh;
+    mesh.name = "contact_shadow_quad";
+    mesh.node = 0;
+    const float corners[4][4] = {
+        {-0.5f, -0.5f, 0.0f, 0.0f},
+        { 0.5f, -0.5f, 1.0f, 0.0f},
+        {-0.5f,  0.5f, 0.0f, 1.0f},
+        { 0.5f,  0.5f, 1.0f, 1.0f},
+    };
+    for (const auto& c : corners) {
+        scene::Vertex v;
+        v.pos[0] = c[0];
+        v.pos[1] = 0.0f;
+        v.pos[2] = c[1];
+        v.normal[0] = 0.0f;
+        v.normal[1] = 1.0f;
+        v.normal[2] = 0.0f;
+        v.uv[0] = c[2];
+        v.uv[1] = c[3];
+        v.color = 0xFFFFFFFFu;
+        mesh.vertices.push_back(v);
+    }
+    mesh.indices = {0, 2, 1, 1, 2, 3};
+
+    scene::Primitive prim;
+    prim.first_index = 0;
+    prim.index_count = 6;
+    prim.texture = 0;
+    prim.flags = scene::kAlphaBlend | scene::kNoDepthWrite | scene::kUnlit | scene::kDoubleSided
+               | scene::kCoplanarOverlay | scene::kClampU | scene::kClampV;
+    mesh.primitives.push_back(prim);
+    model.meshes.push_back(std::move(mesh));
+    model.compute_bounds();
+    return std::make_unique<render::GpuModel>(gpu, model);
+}
+
+void add_custom_contact_shadow(std::vector<render::DrawItem>& items, const render::GpuModel& model,
+                               const race::CarVisual& visual, const race::CarState& car,
+                               const race::CarVisual::ShadowView& view, bool night) {
+    render::Mat4 ground;
+    if (!visual.ground_matrix(car, ground, 0.025f)) return;
+
+    auto dist3 = [](const course::Vec3& a, const course::Vec3& b) -> float {
+        const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    const float track_f = dist3(car.wheels[1].center, car.wheels[0].center);
+    const float track_r = dist3(car.wheels[3].center, car.wheels[2].center);
+    const course::Vec3 front_mid{(car.wheels[0].center.x + car.wheels[1].center.x) * 0.5f,
+                                 (car.wheels[0].center.y + car.wheels[1].center.y) * 0.5f,
+                                 (car.wheels[0].center.z + car.wheels[1].center.z) * 0.5f};
+    const course::Vec3 rear_mid{(car.wheels[2].center.x + car.wheels[3].center.x) * 0.5f,
+                                (car.wheels[2].center.y + car.wheels[3].center.y) * 0.5f,
+                                (car.wheels[2].center.z + car.wheels[3].center.z) * 0.5f};
+    const float wheelbase = dist3(front_mid, rear_mid);
+    const float sw = std::clamp(std::max(track_f, track_r) * 1.38f, 1.85f, 3.10f);
+    const float sl = std::clamp(wheelbase * 1.62f, 3.60f, 6.20f);
+
+    float air_fade = 1.0f;
+    int grounded = 0;
+    float clear_sum = 0.0f;
+    for (int w = 0; w < 4; ++w) {
+        if (car.wheels[w].on_ground) ++grounded;
+        const float gy = car.wheels[w].ground_given ? car.wheels[w].ground : ground.at(1, 3);
+        clear_sum += std::max(0.0f, car.wheels[w].center.y - gy - 0.50f);
+    }
+    if (grounded == 0) air_fade = std::clamp(1.0f - (clear_sum * 0.25f) / 1.20f, 0.0f, 1.0f);
+    const float alpha = (night ? 0.58f : 0.88f) * air_fade;
+    if (alpha < 0.02f) return;
+
+    render::Mat4 xform = ground * render::scale({sw, 1.0f, sl});
+    if (view.near > 0.0f) {
+        const float k = view.near / (view.near + race::CarVisual::kShadowDepthBias);
+        const RVec o = view.eye * (1.0f - k);
+        render::Mat4 pull;
+        pull.m = {k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, o.x, o.y, o.z, 1};
+        xform = pull * xform;
+    }
+    render::DrawItem it{&model, xform, 0};
+    it.in_order = true;
+    it.alpha = alpha;
+    items.push_back(it);
+}
+
 } // namespace
 
 struct RaceWorld::Impl {
@@ -186,6 +311,7 @@ struct RaceWorld::Impl {
     // The afterfire's flames and their glow on the road (race/after_fire.mdl under the course's color and sizes), drawn as the
     // cars' sounds start them.
     std::unique_ptr<race::ExhaustFlameLook> flame_look;
+    std::unique_ptr<render::GpuModel> custom_contact_shadow; // soft under-chassis contact shadow for custom .glb courses
     // What each of the screen's views keeps from picture to picture: the race's one view, or a split screen's two.
     struct ViewState {
         gt3r::race::SceneryFade fade; // the scenery models it draws (GT4's list, models coming and going dithered: docs/formats/course.md "Visibility lists")
@@ -445,7 +571,7 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
                 race::CarVisual::Shadow sh;
                 sh.on = true;
                 for (int k = 0; k < 3; ++k) sh.rgb[k] = env.shadow_rgb[size_t(k)];
-                sh.alpha = env.shadow_alpha;
+                sh.alpha = course_->custom() ? std::clamp(std::max(env.shadow_alpha, 0.72f), 0.0f, 0.92f) : env.shadow_alpha;
                 // The thrown shape's second factor in full light, as the course gives it (each car's light takes it down
                 // where the road is shaded: CarLight::shadow). Past 1 the blend holds at full.
                 sh.light_factor = env.shadow_f_lit;
@@ -454,6 +580,8 @@ RaceWorld::RaceWorld(App& app, const WorldSetup& setup) : app_(app), setup_(setu
                 const float el = -env.shadow_elev * kPi / 180, az = -env.shadow_az * kPi / 180;
                 sh.shear = RVec{std::sin(az), 0, std::cos(az)} * (env.shadow_len * std::cos(el));
                 sh.headlamps = night_ ? env.headlamp_pool : 0.0f;
+                // Custom .glb tracks (e.g. AC conversions) have slight height deltas between decimated COL_* and visual road meshes.
+                if (course_->custom()) sh.lift = 0.032f;
                 visual->set_shadow(sh);
             }
         }
@@ -1833,10 +1961,11 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
     SDL_Renderer* r = ui.renderer();
 #if GT3R_XR
     gt3r::xr::Session* xr = app_.xr();
-    // OpenXR swapchain images are COLOR_TARGET-only (no SAMPLER/TRANSFER_SRC), so only render
-    // directly into them when View3D's post-grade pass is active and writes final_color write-only.
-    const bool direct_safe = xr != nullptr && grade_.on && !keep_last_ && trail_ <= 0.0f &&
-                             (!lens_ || lens_->accumulate == gt3r::render::DrawOptions::Accumulate::Off);
+    // OpenXR swapchain images are COLOR_TARGET-only (no SAMPLER/TRANSFER_SRC), so only fuse
+    // post+present directly into them when View3D's post-grade pass is active and write-only.
+    const bool direct_safe = xr != nullptr && grade_.on && !keep_last_ && trail_ <= 0.0f && dissolve_ <= 0.0f &&
+                             (!lens_ || (lens_->accumulate == gt3r::render::DrawOptions::Accumulate::Off &&
+                                         (!lens_->vignette || lens_->vignette->empty())));
 #endif
     for (size_t i = 0; i < eyes.size(); ++i) {
         const Eye& e = eyes[i];
@@ -1847,28 +1976,36 @@ void RaceWorld::render_eyes(Ui& ui, std::span<const race::CarState> cars, const 
         pose.eye = e.eye, pose.view = e.view;
         const render::Frustum& f = e.frustum;
         const render::Mat4 proj = render::frustum(f.left, f.right, f.down, f.up, 0.1f, scene.far * 100.0f);
-        SDL_Texture* target = e.canvas;
-        bool direct = false;
+        scene.options.direct_target = nullptr;
+        scene.options.direct_target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+        scene.options.direct_target_srgb = false;
+        scene.options.direct_target_written = nullptr;
 #if GT3R_XR
+        bool direct_written = false;
         if (direct_safe && i < 2) {
-            if (SDL_Texture* swapchain_target = xr->acquire_eye_target(int(i))) {
-                target = swapchain_target;
-                direct = true;
+            if (gt3r::xr::DirectEyeTarget dt = xr->acquire_eye_gpu_target(int(i)); dt.texture != nullptr) {
+                scene.options.direct_target = dt.texture;
+                scene.options.direct_target_format = dt.format;
+                scene.options.direct_target_srgb = dt.srgb_encode;
+                scene.options.direct_target_written = &direct_written;
             }
         }
 #endif
-        SDL_SetRenderTarget(r, target);
+        SDL_SetRenderTarget(r, e.canvas);
         // The picture covers the whole canvas opaquely (written straight into it, or copied without
         // blending: the clear's alpha is 1), so a clear is one more full-size store per eye for
         // nothing. Only a smaller picture (dynamic resolution) leaves an edge worth clearing.
-        if (!direct) {
+        if (!scene.options.direct_target) {
             float cw = 0, ch = 0;
-            if (!SDL_GetTextureSize(target, &cw, &ch) || int(cw) != e.w || int(ch) != e.h) {
+            if (!SDL_GetTextureSize(e.canvas, &cw, &ch) || int(cw) != e.w || int(ch) != e.h) {
                 SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
                 SDL_RenderClear(r);
             }
         }
         draw_view(ui, *m.eye_views[i % m.eye_views.size()], {0, 0, float(e.w), float(e.h)}, cars, pose, proj, f, scene);
+#if GT3R_XR
+        if (scene.options.direct_target && !direct_written) xr->cancel_eye_target(int(i));
+#endif
     }
     for (const auto& [k, t] : round_eye) m.items[k].transform = t;
     ++v.frame;
@@ -1926,12 +2063,16 @@ RaceWorld::Scene RaceWorld::collect(std::span<const race::CarState> cars, const 
     race::scenery_multiply(m.items, 0, s.wet_at, course_->scenery_fix());
     const size_t n = cars_hidden_ ? 0 : std::min(cars.size(), car_visuals_.size());
     m.lights.resize(n);
+    if (course_->custom() && !m.custom_contact_shadow && app_.gpu())
+        m.custom_contact_shadow = make_custom_contact_shadow(*app_.gpu());
     for (size_t i = 0; i < n; ++i) {
         const RVec at{cars[i].position.x, cars[i].position.y, cars[i].position.z};
         m.lights[i] = race::car_light(course_->road(), env, at, at.y + 1.0f);
         // A car's shadows go with its body: the in-car view's own car has none (docs/formats/camera.md "In-car view").
         if (int(i) == hidden) continue;
         const race::CarVisual::ShadowView shadow_view{pose.eye, pose.near};
+        if (m.custom_contact_shadow)
+            add_custom_contact_shadow(m.items, *m.custom_contact_shadow, *car_visuals_[i], cars[i], shadow_view, night_);
         car_visuals_[i]->add_shadow_items(m.items, cars[i], &m.lights[i], &shadow_view);
     }
     // The afterfire's glow on the road under each exhaust end, with the shadows.
@@ -2327,11 +2468,15 @@ void RaceWorld::render_mirror(Ui& ui, const SDL_FRect& rect, std::span<const rac
     m.mirror_items.clear();
     course_->add_items(m.mirror_items, pose.eye, half >= 0 ? race::CourseScene::View::HalfMirror : race::CourseScene::View::Mirror);
     race::scenery_multiply(m.mirror_items, 0, m.mirror_items.size(), course_->scenery_fix()); // (its own second multiply, step 9)
+    if (course_->custom() && !m.custom_contact_shadow && app_.gpu())
+        m.custom_contact_shadow = make_custom_contact_shadow(*app_.gpu());
     const size_t n = std::min(cars.size(), car_visuals_.size());
     for (size_t i = 0; i < n; ++i) {
         if (int(i) == hidden) continue;
         const race::CarLight* light = i < m.lights.size() ? &m.lights[i] : nullptr;
         const race::CarVisual::ShadowView shadow_view{pose.eye, race::kScreenNear}; // (the mirror's projection: the screen's near plane)
+        if (m.custom_contact_shadow)
+            add_custom_contact_shadow(m.mirror_items, *m.custom_contact_shadow, *car_visuals_[i], cars[i], shadow_view, night_);
         car_visuals_[i]->add_shadow_items(m.mirror_items, cars[i], light, &shadow_view);
         const size_t first = m.mirror_items.size();
         m.add_drivers(m.mirror_items, i, cars[i], pose.eye, &lod_view);
@@ -2366,6 +2511,19 @@ void RaceWorld::render_mirror(Ui& ui, const SDL_FRect& rect, std::span<const rac
     SDL_SetRenderDrawColor(ui.renderer(), 0, 0, 0, 255);
     SDL_RenderFillRect(ui.renderer(), &rect);
     v.mirror->draw(ui.renderer(), rect, view, proj, pose.eye, m.mirror_items, o);
+    // Guarantee opaque alpha = 255 over the mirror rect while preserving its RGB pixels:
+    // custom .glb courses leave alpha = 0 in the 3D color target after post_grade, which
+    // View3D::present copies via SDL_BLENDMODE_NONE onto the OpenXR HUD quad.
+    static const SDL_BlendMode kAlphaOnlyOpaque =
+        SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD,
+                                   SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ZERO, SDL_BLENDOPERATION_ADD);
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(ui.renderer(), &prev_blend);
+    if (SDL_SetRenderDrawBlendMode(ui.renderer(), kAlphaOnlyOpaque)) {
+        SDL_SetRenderDrawColor(ui.renderer(), 0, 0, 0, 255);
+        SDL_RenderFillRect(ui.renderer(), &rect);
+        SDL_SetRenderDrawBlendMode(ui.renderer(), prev_blend);
+    }
     // Its frame: a thin light edge (❓ judged from the original's in-car view).
     SDL_SetRenderDrawColor(ui.renderer(), 200, 200, 200, 255);
     SDL_RenderRect(ui.renderer(), &rect);

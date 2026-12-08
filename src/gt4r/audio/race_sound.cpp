@@ -129,8 +129,20 @@ bool RaceSound::add_car(const std::string& label, const CarSoundFiles& files, co
     auto s = std::make_unique<CarSound>(vfs_, mixer_, &driver_, library_);
     s->set_mix(mix_);
     s->share_banks(banks_);
-    bool ok = s->load(files);
-    if (mod && mod->sound.any()) ok = s->load_mod_sound(*mod) || ok;
+    bool ok = false;
+    if (mod && mod->sound.any()) {
+        // Skip loading donor PS2 exhaust/engine when the mod defines only the other custom bank,
+        // falling back to full donor files if mod audio fails to decode.
+        CarSoundFiles donor = files;
+        if (!mod->sound.engine_layers.empty() && mod->sound.exhaust_layers.empty()) donor.exhaust.clear();
+        if (!mod->sound.exhaust_layers.empty() && mod->sound.engine_layers.empty()) donor.engine.clear();
+        ok = s->load(donor);
+        const bool mod_ok = s->load_mod_sound(*mod);
+        if (!mod_ok && !ok) ok = s->load(files);
+        else ok = mod_ok || ok;
+    } else {
+        ok = s->load(files);
+    }
     if (!ok) LOG_WARN("Race sound: no engine sound for %s", label.c_str());
     cars_.push_back(std::move(s));
     contact_.push_back(0), contact_kind_.push_back(0);

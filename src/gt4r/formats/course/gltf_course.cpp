@@ -62,6 +62,16 @@ bool starts_with(std::string_view s, std::string_view prefix) {
     return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
+bool is_road_overlay_name(std::string_view uname) {
+    static constexpr std::string_view kPatterns[] = {
+        "ROADLINE", "RDLN", "ROADGRID", "STARTGRID", "GRIDBOX", "GRIDLINE",
+        "SKID", "GROOVE", "DECAL", "STARTLINE", "FINISHLINE", "PITLINE", "PAINTLINE", "MARKING",
+    };
+    for (std::string_view pat : kPatterns)
+        if (uname.find(pat) != std::string_view::npos) return true;
+    return false;
+}
+
 int parse_trailing_index(std::string_view name, std::string_view prefix) {
     if (name.size() <= prefix.size()) return 0;
     const std::string_view tail = name.substr(prefix.size());
@@ -287,35 +297,217 @@ void extract_mesh_triangles(const Glb& g, int mesh_idx, const Mat4& world,
     }
 }
 
-// Builds a procedural gradient sky dome when the .glb does not include a SKY_* mesh.
+// Builds a procedural atmospheric sky dome (horizon haze + seamless fBm clouds + subtle solar glow)
+// when the .glb does not include a SKY_* mesh.
 scene::Model make_procedural_sky(const db::ModCourseDef& def, const std::string& name) {
     scene::Model m;
     m.name = name + "/sky";
+
+    // Deterministic 2D hash & smooth value noise for seamless sky-plane cloud layers.
+    u32 name_hash = 2166136261u;
+    for (unsigned char ch : name) {
+        name_hash ^= u32(ch);
+        name_hash *= 16777619u;
+    }
+    const float seed_x = float(name_hash & 0xFFu) * 0.137f;
+    const float seed_z = float((name_hash >> 8) & 0xFFu) * 0.173f;
+
+    auto hash2 = [](int ix, int iz) -> float {
+        u32 h = u32(ix) * 374761393u + u32(iz) * 668265263u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+        return float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    };
+    auto vnoise = [&](float x, float z) -> float {
+        const float fx = std::floor(x), fz = std::floor(z);
+        const int ix = int(fx), iz = int(fz);
+        const float tx = x - fx, tz = z - fz;
+        const float ux = tx * tx * (3.0f - 2.0f * tx);
+        const float uz = tz * tz * (3.0f - 2.0f * tz);
+        const float a = hash2(ix, iz);
+        const float b = hash2(ix + 1, iz);
+        const float c = hash2(ix, iz + 1);
+        const float d = hash2(ix + 1, iz + 1);
+        return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uz;
+    };
+    auto fbm = [&](float x, float z, int octaves) -> float {
+        float sum = 0.0f, amp = 0.5f, norm = 0.0f;
+        for (int o = 0; o < octaves; ++o) {
+            sum += amp * vnoise(x, z);
+            norm += amp;
+            // Rotate each octave slightly to eliminate axis-aligned grid artifacts.
+            const float nx = x * 1.64f - z * 1.18f + 13.7f;
+            const float nz = x * 1.18f + z * 1.64f + 7.3f;
+            x = nx;
+            z = nz;
+            amp *= 0.5f;
+        }
+        return norm > 0.0f ? (sum / norm) : 0.0f;
+    };
+    auto smoothstep = [](float e0, float e1, float x) -> float {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
+    // Sun direction matches make_synthetic_env0() / SunParams::direction().
+    const float sun_el = -def.sun_elevation * (kPi / 180.0f);
+    const float sun_az = -def.sun_azimuth * (kPi / 180.0f);
+    const float sun_dx = std::sin(sun_az) * std::cos(sun_el);
+    const float sun_dy = -std::sin(sun_el);
+    const float sun_dz = std::cos(sun_az) * std::cos(sun_el);
+
+    // Compact 512x256 RGBA8 equirectangular dome texture (~512 KB VRAM).
+    constexpr u32 kTexW = 512;
+    constexpr u32 kTexH = 256;
+    std::vector<u32> texels(size_t(kTexW) * size_t(kTexH));
+
+    // Slightly deepen zenith relative to def.sky_color for natural Rayleigh falloff.
+    const std::array<float, 3> zenith_col = def.night
+        ? std::array<float, 3>{def.sky_color[0] * 0.55f, def.sky_color[1] * 0.58f, def.sky_color[2] * 0.72f}
+        : std::array<float, 3>{def.sky_color[0] * 0.72f, def.sky_color[1] * 0.80f, std::min(1.0f, def.sky_color[2] * 0.96f)};
+
+    for (u32 py = 0; py < kTexH; ++py) {
+        // v = 0 -> zenith (+90 deg), v = 1 -> below horizon (-15 deg), matching dome rings.
+        const float v = (float(py) + 0.5f) / float(kTexH);
+        const float elev = (90.0f - 105.0f * v) * (kPi / 180.0f);
+        const float sin_e = std::sin(elev);
+        const float cos_e = std::cos(elev);
+
+        for (u32 px = 0; px < kTexW; ++px) {
+            const float u = (float(px) + 0.5f) / float(kTexW);
+            const float az = 2.0f * kPi * u;
+            const float dx = std::cos(az) * cos_e;
+            const float dy = sin_e;
+            const float dz = std::sin(az) * cos_e;
+
+            const float sun_dot = std::clamp(dx * sun_dx + dy * sun_dy + dz * sun_dz, -1.0f, 1.0f);
+
+            std::array<float, 3> col{};
+            if (elev <= 0.0f) {
+                const float g = std::clamp((elev * 180.0f / kPi + 15.0f) / 15.0f, 0.0f, 1.0f);
+                const float gs = g * g * (3.0f - 2.0f * g);
+                for (int k = 0; k < 3; ++k) col[k] = def.ground_color[k] * (1.0f - gs) + def.horizon_color[k] * gs;
+            } else {
+                const float e01 = std::clamp(elev / (0.5f * kPi), 0.0f, 1.0f);
+                const float mid_t = std::pow(e01, 0.42f);
+                const float zen_t = std::pow(e01, 1.15f);
+                for (int k = 0; k < 3; ++k) {
+                    const float base = def.horizon_color[k] * (1.0f - mid_t) + def.sky_color[k] * mid_t;
+                    col[k] = base * (1.0f - zen_t) + zenith_col[k] * zen_t;
+                }
+
+                // Subtle atmospheric horizon haze band, warmer toward the sun quadrant.
+                const float haze = std::exp(-elev * 11.0f) * (0.14f + 0.10f * std::max(sun_dot, 0.0f));
+                for (int k = 0; k < 3; ++k) {
+                    const float haze_c = def.night ? def.horizon_color[k] : (def.horizon_color[k] * 0.72f + def.sun_color[k] * 0.28f);
+                    col[k] = col[k] * (1.0f - haze) + haze_c * haze;
+                }
+
+                // Solar glow: wide Mie scatter + tighter corona + soft disc core.
+                if (!def.night && sun_dy > -0.05f) {
+                    const float sd = std::max(sun_dot, 0.0f);
+                    const float mie = std::pow(sd, 6.0f) * 0.16f;
+                    const float corona = std::pow(sd, 48.0f) * 0.42f;
+                    const float disc = smoothstep(0.9975f, 0.9995f, sun_dot) * 0.85f;
+                    const float glow = mie + corona + disc;
+                    for (int k = 0; k < 3; ++k) col[k] = std::min(1.0f, col[k] + def.sun_color[k] * glow);
+                }
+
+                // Seamless curved-plane cloud projection (zero azimuth seam, zero zenith pinching).
+                if (dy > 0.012f) {
+                    const float inv_h = 1.0f / (dy + 0.19f);
+                    const float cx = dx * inv_h + seed_x;
+                    const float cz = dz * inv_h + seed_z;
+                    const float horiz_fade = smoothstep(0.015f, 0.18f, dy);
+
+                    // Layer 1: high wispy cirrus streaks.
+                    const float cirrus_n = fbm(cx * 0.45f + 4.2f, cz * 0.85f - 2.1f, 4);
+                    const float cirrus = smoothstep(0.56f, 0.82f, cirrus_n) * 0.26f * horiz_fade;
+
+                    // Layer 2: mid-altitude soft cumulus with light domain warp and sun-side shading.
+                    const float wx = fbm(cx * 0.55f + 1.3f, cz * 0.55f + 2.7f, 3) - 0.5f;
+                    const float wz = fbm(cx * 0.55f - 3.1f, cz * 0.55f + 5.4f, 3) - 0.5f;
+                    const float c_raw = fbm(cx * 0.95f + wx * 0.65f, cz * 0.95f + wz * 0.65f, 5);
+                    const float c_density = smoothstep(0.50f, 0.78f, c_raw) * horiz_fade;
+
+                    // Approximate self-shadowing by sampling slightly toward the sun direction.
+                    const float sx_off = sun_dx * 0.16f;
+                    const float sz_off = sun_dz * 0.16f;
+                    const float c_sun = fbm((cx + sx_off) * 0.95f + wx * 0.65f, (cz + sz_off) * 0.95f + wz * 0.65f, 4);
+                    const float lit = std::clamp(0.62f + (c_raw - c_sun) * 2.4f + std::max(sun_dot, 0.0f) * 0.22f, 0.25f, 1.0f);
+                    const float silver = std::pow(std::max(sun_dot, 0.0f), 10.0f) * (1.0f - c_density * 0.6f) * 0.25f;
+
+                    std::array<float, 3> c_bright{};
+                    std::array<float, 3> c_shade{};
+                    if (def.night) {
+                        for (int k = 0; k < 3; ++k) {
+                            c_bright[k] = def.horizon_color[k] * 0.65f + 0.05f;
+                            c_shade[k] = def.sky_color[k] * 0.45f;
+                        }
+                    } else {
+                        for (int k = 0; k < 3; ++k) {
+                            c_bright[k] = std::min(1.0f, 0.92f + def.sun_color[k] * 0.08f + silver);
+                            c_shade[k] = def.sky_color[k] * 0.42f + def.horizon_color[k] * 0.40f;
+                        }
+                    }
+
+                    // Blend wispy cirrus first, then volumetric cumulus deck on top.
+                    if (cirrus > 1e-4f) {
+                        for (int k = 0; k < 3; ++k) col[k] = col[k] * (1.0f - cirrus) + c_bright[k] * cirrus;
+                    }
+                    const float cov = std::clamp(c_density * (def.night ? 0.45f : 0.78f), 0.0f, 0.85f);
+                    if (cov > 1e-4f) {
+                        for (int k = 0; k < 3; ++k) {
+                            const float cc = c_shade[k] * (1.0f - lit) + c_bright[k] * lit;
+                            col[k] = col[k] * (1.0f - cov) + cc * cov;
+                        }
+                    }
+
+                    // Sparse crisp stars on night tracks.
+                    if (def.night && dy > 0.15f && cov < 0.12f) {
+                        const float st = hash2(int(px) * 17 + int(name_hash & 31u), int(py) * 31);
+                        if (st > 0.9965f) {
+                            const float mag = ((st - 0.9965f) / 0.0035f) * smoothstep(0.15f, 0.45f, dy);
+                            for (int k = 0; k < 3; ++k) col[k] = std::min(1.0f, col[k] + mag * 0.85f);
+                        }
+                    }
+                }
+            }
+
+            texels[size_t(py) * size_t(kTexW) + size_t(px)] = rgba8(col[0], col[1], col[2], 1.0f);
+        }
+    }
+
+    scene::Texture sky_tex;
+    sky_tex.name = "procedural_sky";
+    sky_tex.width = kTexW;
+    sky_tex.height = kTexH;
+    sky_tex.rgba = std::move(texels);
+    sky_tex.clamp_u = false;
+    sky_tex.clamp_v = true;
+    sky_tex.no_mips = false;
+    sky_tex.nearest = false;
+    m.textures.push_back(std::move(sky_tex));
+
     scene::Mesh mesh;
     mesh.name = "procedural_sky";
     mesh.node = 0;
 
-    constexpr int kRings = 12;
-    constexpr int kSectors = 24;
-    constexpr float kRadius = 500.0f;
+    constexpr int kRings = 16;
+    constexpr int kSectors = 32;
+    // Drawn as a background item centered on the camera; 30 m stays strictly inside even the
+    // split-screen rear-view mirror frustum (far = 60 m) while rendering identically at infinity.
+    constexpr float kRadius = 30.0f;
     for (int r = 0; r <= kRings; ++r) {
         // Elevation from -15 deg (below horizon) to +90 deg (zenith)
         const float t = float(r) / float(kRings);
         const float elev = (-15.0f + 105.0f * t) * (kPi / 180.0f);
         const float y = std::sin(elev) * kRadius;
         const float rad = std::cos(elev) * kRadius;
-        // Blend horizon -> sky smoothly above horizon, ground -> horizon below
-        std::array<float, 3> col{};
-        if (elev <= 0.0f) {
-            const float u = std::clamp((elev * 180.0f / kPi + 15.0f) / 15.0f, 0.0f, 1.0f);
-            for (int k = 0; k < 3; ++k) col[k] = def.ground_color[k] * (1.0f - u) + def.horizon_color[k] * u;
-        } else {
-            const float u = std::pow(std::clamp(elev / (0.5f * kPi), 0.0f, 1.0f), 0.55f);
-            for (int k = 0; k < 3; ++k) col[k] = def.horizon_color[k] * (1.0f - u) + def.sky_color[k] * u;
-        }
-        const u32 c32 = rgba8(col[0], col[1], col[2], 1.0f);
+        const float v_coord = 1.0f - t;
         for (int s = 0; s <= kSectors; ++s) {
-            const float az = 2.0f * kPi * float(s) / float(kSectors);
+            const float u_coord = float(s) / float(kSectors);
+            const float az = 2.0f * kPi * u_coord;
             scene::Vertex v;
             v.pos[0] = std::cos(az) * rad;
             v.pos[1] = y;
@@ -323,7 +515,9 @@ scene::Model make_procedural_sky(const db::ModCourseDef& def, const std::string&
             v.normal[0] = -std::cos(az) * std::cos(elev);
             v.normal[1] = -std::sin(elev);
             v.normal[2] = -std::sin(az) * std::cos(elev);
-            v.color = c32;
+            v.uv[0] = u_coord;
+            v.uv[1] = v_coord;
+            v.color = 0xFFFFFFFFu;
             mesh.vertices.push_back(v);
         }
     }
@@ -342,8 +536,8 @@ scene::Model make_procedural_sky(const db::ModCourseDef& def, const std::string&
     scene::Primitive prim;
     prim.first_index = 0;
     prim.index_count = u32(mesh.indices.size());
-    prim.texture = -1;
-    prim.flags = scene::kUnlit | scene::kDoubleSided;
+    prim.texture = 0;
+    prim.flags = scene::kUnlit | scene::kDoubleSided | scene::kClampV;
     mesh.primitives.push_back(prim);
     m.meshes.push_back(std::move(mesh));
     m.compute_bounds();
@@ -1019,6 +1213,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
     };
     struct MaterialBucket {
         float alpha_ref = -1.0f;
+        size_t first_order = ~size_t(0);
         std::vector<u32> indices;
     };
     struct SectorBucket {
@@ -1041,6 +1236,8 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             const int mi = pr["material"].integer();
             if (mi >= 0 && size_t(mi) < j_materials.size()) {
                 const Value& mat = j_materials[size_t(mi)];
+                const std::string mat_uname = upper(mat["name"].string());
+                if (!force_unlit && is_road_overlay_name(mat_uname)) flags |= scene::kCoplanarOverlay;
                 const Value& pbr = mat["pbrMetallicRoughness"];
                 if (pbr.is_object()) {
                     if (pbr["baseColorFactor"].size() == 4)
@@ -1236,6 +1433,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
         scene::Mesh blended_mesh;
         blended_mesh.name = node_name.empty() ? ("blended_" + std::to_string(node_id)) : node_name;
 
+        const bool node_is_overlay = is_road_overlay_name(upper(node_name));
         std::vector<scene::Vertex> prim_verts;
         std::vector<u32> prim_indices;
         for (size_t pi = 0; pi < prims.size(); ++pi) {
@@ -1246,10 +1444,13 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             float alpha_ref = -1.0f;
             bool unlit = false;
             decode_primitive_material(pr, out.scenery, tex_to_scenery, false, base_color, tex_idx, flags, alpha_ref, unlit);
+            if (node_is_overlay) flags |= scene::kCoplanarOverlay;
             if (!decode_primitive_geometry(pr, world, base_color, prim_verts, prim_indices)) continue;
 
             // Blended/transparent primitives are never merged across nodes/sectors so their
             // original draw order (decals, foliage cards, coplanar layers) is strictly preserved.
+            // Keep kCoplanarOverlay restricted to actual road markings/decals (matched by node or
+            // material name above) so fences, windows, banners and foliage never bleed through walls.
             if ((flags & scene::kAlphaBlend) != 0) {
                 const u32 base_v = u32(blended_mesh.vertices.size());
                 const u32 first_idx = u32(blended_mesh.indices.size());
@@ -1300,6 +1501,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 SectorBucket& sec = scenery_sectors[first_sec];
                 MaterialBucket& mb = sec.materials[mat_key];
                 mb.alpha_ref = alpha_ref;
+                mb.first_order = std::min(mb.first_order, scenery_source_nodes);
                 mb.indices.reserve(mb.indices.size() + prim_indices.size());
                 std::vector<u32> remap(prim_verts.size(), ~u32(0));
                 for (u32 vi : prim_indices) {
@@ -1333,6 +1535,7 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                     SectorBucket& sec = scenery_sectors[sec_key];
                     MaterialBucket& mb = sec.materials[mat_key];
                     mb.alpha_ref = alpha_ref;
+                    mb.first_order = std::min(mb.first_order, scenery_source_nodes);
                     mb.indices.reserve(mb.indices.size() + tri_idx.size());
                     for (u32 vi : tri_idx) {
                         if (remap_stamp[vi] != stamp) {
@@ -1497,11 +1700,17 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             total_idx += mb.indices.size();
             ordered_mats.emplace_back(mk, &mb);
         }
-        // Group opaque primitives before alpha-tested (MASK) ones, then by flags/texture for fewer state switches.
+        // Group opaque primitives before alpha-tested (MASK) ones and preserve original GLB draw
+        // order within each group (non-overlays before overlays) so mark_coplanar_overlays() sees
+        // road surfaces before coplanar lines, grids, and kerbs.
         std::sort(ordered_mats.begin(), ordered_mats.end(), [](const auto& a, const auto& b) {
             const bool a_mask = (a.first.flags & scene::kAlphaTest) != 0;
             const bool b_mask = (b.first.flags & scene::kAlphaTest) != 0;
             if (a_mask != b_mask) return !a_mask;
+            const bool a_ovl = (a.first.flags & scene::kCoplanarOverlay) != 0;
+            const bool b_ovl = (b.first.flags & scene::kCoplanarOverlay) != 0;
+            if (a_ovl != b_ovl) return !a_ovl;
+            if (a.second->first_order != b.second->first_order) return a.second->first_order < b.second->first_order;
             return a.first < b.first;
         });
         mesh.indices.reserve(total_idx);

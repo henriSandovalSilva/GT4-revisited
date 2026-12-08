@@ -304,7 +304,7 @@ bool CarSound::load(int sound_id, int variant) {
 
 namespace {
 
-std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_path, u32& out_rate) {
+std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_path, u32& out_rate, bool loop_crossfade = false) {
     if (host_path.empty()) return nullptr;
     std::unique_ptr<gt3r::MusicStream> stream = gt3r::open_music_file(host_path, false);
     if (!stream) {
@@ -334,7 +334,22 @@ std::shared_ptr<const std::vector<s16>> load_pcm_mono(const std::string& host_pa
             }
         }
     }
-    return pcm->empty() ? nullptr : pcm;
+    if (pcm->empty()) return nullptr;
+    // Apply a short (~20 ms) raised-cosine tail-into-head crossfade on looping engine/exhaust samples
+    // so wrapping pcm_pos back to 0 in VoiceMixer never produces periodic loop clicks.
+    if (loop_crossfade && pcm->size() >= 256) {
+        const size_t n = pcm->size();
+        const size_t fade = std::min<size_t>(std::max<size_t>(size_t(rate) / 50, 64), n / 4);
+        for (size_t i = 0; i < fade; ++i) {
+            const double t = double(i) / double(fade);
+            const double w_head = 0.5 - 0.5 * std::cos(t * double(kPi));
+            const double w_tail = 1.0 - w_head;
+            const double mixed = double((*pcm)[i]) * w_head + double((*pcm)[n - fade + i]) * w_tail;
+            (*pcm)[i] = s16(std::clamp(std::lround(mixed), -32768L, 32767L));
+        }
+        pcm->resize(n - fade);
+    }
+    return pcm;
 }
 
 std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDef& mod, const std::vector<db::ModCarDef::SoundLayer>& defs) {
@@ -343,7 +358,7 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
     for (const db::ModCarDef::SoundLayer& d : defs) {
         const std::string path = mod.sound_path(d.file);
         u32 rate = 48000;
-        const auto pcm = load_pcm_mono(path, rate);
+        const auto pcm = load_pcm_mono(path, rate, true);
         if (!pcm) continue;
         gt3r::sound::EngineLayer l;
         l.base_rpm = d.base_rpm ? d.base_rpm : 3000;
@@ -358,6 +373,27 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
     std::sort(bank->layers.begin(), bank->layers.end(), [](const auto& a, const auto& b) {
         return a.lo_rpm != b.lo_rpm ? a.lo_rpm < b.lo_rpm : a.base_rpm < b.base_rpm;
     });
+    // LayerPlayer::choose crossfades smoothly only across gaps (prev.hi_rpm < rpm < cur.lo_rpm).
+    // Convert overlapping or touching mod layer bounds into explicit crossfade bands and extend
+    // the outer bounds so RPM never hits a hard cut or silent region.
+    for (size_t i = 1; i < bank->layers.size(); ++i) {
+        auto& prev = bank->layers[i - 1];
+        auto& cur = bank->layers[i];
+        if (prev.hi_rpm >= cur.lo_rpm) {
+            int xf_lo = cur.lo_rpm;
+            int xf_hi = prev.hi_rpm;
+            if (xf_lo == xf_hi) {
+                xf_lo = std::max<int>(prev.lo_rpm + 100, prev.hi_rpm - 200);
+                xf_hi = std::min<int>(cur.hi_rpm - 100, cur.lo_rpm + 200);
+            }
+            if (xf_lo > prev.lo_rpm && xf_hi < cur.hi_rpm && xf_lo < xf_hi) {
+                prev.hi_rpm = s16(xf_lo);
+                cur.lo_rpm = s16(xf_hi);
+            }
+        }
+    }
+    bank->layers.front().lo_rpm = 0;
+    bank->layers.back().hi_rpm = s16(std::max<int>(bank->layers.back().hi_rpm, 30000));
     return bank;
 }
 
@@ -365,9 +401,10 @@ std::shared_ptr<const gt3r::sound::EngineBank> build_mod_bank(const db::ModCarDe
 
 bool CarSound::load_mod_sound(const db::ModCarDef& mod) {
     if (!mod.sound.any()) return false;
-    bool any_loaded = false;
-    const auto load_custom = [&](const std::string& cache_key, const std::vector<db::ModCarDef::SoundLayer>& defs, LayerPlayer& target) {
-        if (defs.empty()) return;
+    bool engine_loaded = false;
+    bool exhaust_loaded = false;
+    const auto load_custom = [&](const std::string& cache_key, const std::vector<db::ModCarDef::SoundLayer>& defs, LayerPlayer& target) -> bool {
+        if (defs.empty()) return false;
         std::shared_ptr<const gt3r::sound::EngineBank> b;
         if (banks_) {
             if (const auto it = banks_->find(cache_key); it != banks_->end()) b = it->second;
@@ -378,14 +415,24 @@ bool CarSound::load_mod_sound(const db::ModCarDef& mod) {
         }
         if (b) {
             target.set_bank(std::move(b));
-            any_loaded = true;
+            return true;
         }
+        return false;
     };
-    load_custom("mod:" + mod.label + ":engine", mod.sound.engine_layers, engine_);
-    load_custom("mod:" + mod.label + ":exhaust", mod.sound.exhaust_layers, exhaust_);
+    engine_loaded = load_custom("mod:" + mod.label + ":engine", mod.sound.engine_layers, engine_);
+    exhaust_loaded = load_custom("mod:" + mod.label + ":exhaust", mod.sound.exhaust_layers, exhaust_);
+    // Avoid bleeding the donor PS2 exhaust/engine underneath a mod that defines only one custom bank.
+    if (engine_loaded && !exhaust_loaded && mod.sound.exhaust_layers.empty()) {
+        exhaust_.stop(mixer_);
+        exhaust_.set_bank(nullptr);
+    } else if (exhaust_loaded && !engine_loaded && mod.sound.engine_layers.empty()) {
+        engine_.stop(mixer_);
+        engine_.set_bank(nullptr);
+    }
+    bool any_loaded = engine_loaded || exhaust_loaded;
     if (!mod.sound.backfire.empty()) {
         u32 rate = 48000;
-        if (auto pcm = load_pcm_mono(mod.sound_path(mod.sound.backfire), rate)) {
+        if (auto pcm = load_pcm_mono(mod.sound_path(mod.sound.backfire), rate, false)) {
             custom_backfire_pcm_ = std::move(pcm);
             custom_backfire_rate_ = rate;
             any_loaded = true;
@@ -689,15 +736,18 @@ void CarSound::update(const CarSoundState& car, const SoundListener& listener, b
                 top_rpm = std::max(top_rpm, float(l.base_rpm));
             if (top_rpm >= 3500.0f && top_rpm <= 20000.0f) high_rpm = std::max(4500.0f, top_rpm * 0.78f);
         }
-        const bool lift_off = prev_throttle_ > 0.65f && car.throttle < 0.15f && car.rpm > high_rpm;
+        // Track a decaying recent-throttle peak (~100 ms / 6 steps at 60 Hz) so releasing an analog
+        // trigger (50-100 ms) reliably triggers overrun lift-off backfires, not just 1-frame digital releases.
+        const bool lift_off = prev_throttle_ > 0.50f && car.throttle < 0.15f && car.rpm > high_rpm;
         const bool downshift = prev_clutch_ == 3 && car.clutch == 1 && car.rpm > prev_rpm_ + 450.0f && car.rpm > high_rpm * 0.90f;
         if ((lift_off || downshift) && backfire_cooldown_ == 0) {
             overrun_pop = true;
             backfire_cooldown_ = 18; // ~0.3 s cooldown
             flame_strength = std::max(flame_strength, 1.0f);
+            if (lift_off) prev_throttle_ = car.throttle;
         }
     }
-    prev_throttle_ = car.throttle;
+    prev_throttle_ = (car.throttle >= prev_throttle_) ? car.throttle : std::max(car.throttle, prev_throttle_ - 0.03f);
     prev_rpm_ = car.rpm;
     prev_clutch_ = car.clutch;
     flames_.step(flame_strength);

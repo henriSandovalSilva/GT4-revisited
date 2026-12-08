@@ -854,7 +854,8 @@ SDL_AppResult App::iterate() {
     if (gamma_frame_) gamma_pass_->end(video_.gamma); // (after the pictures: they keep the game's own colors)
 #if GT3R_XR
     if (xr_ && gpu_ && !xr_->stereo_submitted() && xr_->settings().loft_room && xr_->eyes_valid()) {
-        if (vr_loft_.render(*gpu_, *xr_, mods_dir())) xr_->submit_loft();
+        if (vr_loft_.render(*gpu_, *xr_, mods_dir(), xr_->settings().loft_theme, &xr_->screen_manip_visual()))
+            xr_->submit_loft();
         SDL_SetRenderTarget(renderer_, xr_->canvas());
     }
 #endif
