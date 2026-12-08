@@ -1,6 +1,7 @@
 // The app's settings: VR & Display, Audio, Controls, Views, Disc & Saves, Mods.
-// Unified AAA layout (ui-ux-guard): persistent left navigation rail, VR graphics profile cards,
-// custom switches/sliders, collapsible Advanced drawers, and a quiet contextual explanation strip.
+// AAA V4 layout (gt4r_aaa_menu_mockup.html V4 + ui-ux-guard): live 3D showroom stage on the right,
+// directional left curtain (~56% + draw_scrim_settings), horizontal top tabs (B Hub | LB ... RB | PT-BR EN),
+// single-focus VR profile strip (applied = white hairline + emerald dot; focused = GT Red), and footer context-note.
 
 #include "gt4r/app/app.h"
 #include "gt4r/app/app_identity.h"
@@ -9,8 +10,10 @@
 #include "gt4r/app/presence.h"
 #include "gt4r/app/screen_saves.h"
 #include "gt4r/app/settings_vr.h"
+#include "gt4r/app/showroom_stage.h"
 #include "gt4r/app/texture_dump.h"
 #include "gt4r/app/ui/settings_ui.h"
+#include "gt4r/app/ui/ui_tokens.h"
 #include "gt4r/app/ui_lang.h"
 #include "gt4r/app/updates.h"
 #include "gt4r/formats/db/mod_cars.h"
@@ -18,6 +21,7 @@
 #include "gt4r/input/player_controls.h"
 #include "gt4r/settings/mod_files.h"
 #include "formats/pcsx2_textures.h"
+#include "xr/xr_screen_manip.h"
 
 #include "base/file.h"
 #include "base/log.h"
@@ -40,6 +44,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace gt4r {
@@ -58,6 +63,22 @@ using Pointer = gt3r::PointerInput::Action;
 constexpr SDL_DialogFileFilter kZipFilters[] = {{"Mods (.zip)", "zip"}, {"Todos os arquivos", "*"}};
 
 std::string count_text(size_t n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
+
+gt3r::xr::LoftTheme active_loft_theme(App& app) {
+#if GT3R_XR
+    if (gt3r::xr::Session* x = app.xr()) return x->settings().loft_theme;
+#endif
+    return gt3r::xr::parse_loft_theme(app.config().get("vr", "loft_theme").value_or("f1_garage"));
+}
+
+std::pair<std::string, int> parse_car_config_entry(const std::string& raw) {
+    if (raw.empty()) return {{}, 0};
+    const size_t colon = raw.find(':');
+    std::string label = raw.substr(0, colon);
+    int paint = 0;
+    if (colon != std::string::npos) paint = std::max(0, std::atoi(raw.c_str() + colon + 1));
+    return {std::move(label), paint};
+}
 
 // Reading a mod's archive and unpacking it, off the app's thread.
 class InstallJob {
@@ -103,14 +124,20 @@ public:
     enum Page { kDisplay, kAudio, kControls, kViews, kDisc, kMods, kPages };
     static_assert(int(kDisplay) == kDisplayPage && int(kMods) == kModsPage && int(kDisc) == kDiscPage);
 
-    enum class Focus { Sidebar, Profiles, Rows };
+    enum class Focus { Profiles, Rows };
+
+    static constexpr float kHeaderBottom = 33.0f;
+    static constexpr float kFooterH = 28.0f;
 
     SettingsScreen(App& app, int page, std::string install)
         : scripted_(app.scripted()), page_(std::clamp(page, 0, int(kPages) - 1)), install_(std::move(install)) {
-#if GT3R_XR
-        if (page_ == kDisplay && app.xr()) focus_ = Focus::Profiles;
-#endif
+        // Place the 3D car cleanly in the free right third (~78% of stage) with slight pullback so
+        // the front bumper never crosses into the left settings curtain.
+        stage_.snap_framing(0.56f, 0.00f, 0.76f);
+        stage_.set_theme(active_loft_theme(app));
     }
+
+    ~SettingsScreen() override { stage_.release(); }
 
     bool menu_input_any_device() const override { return true; }
     bool takes_dropped_file(const std::string& path) const override { return dump_.running() || job_ || is_zip(path); }
@@ -121,7 +148,7 @@ public:
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) look_again_ = true;
     }
 
-    void update(App& app, double) override {
+    void update(App& app, double dt) override {
         if (!install_.empty()) {
             const std::string path = std::move(install_);
             install_.clear();
@@ -135,6 +162,10 @@ public:
             if (page_ == kMods && !detail::is_race_active(&app)) app.rescan_mods();
             if (page_ == kAudio) app.follow_music_folder(true);
         }
+
+        const bool modal_busy = question_.open() || (job_ && job_->stage() != InstallJob::Stage::Planned) || dump_.running();
+        sync_stage(app, dt, !modal_busy);
+
         if (question_.open()) return question_.update(app);
         if (job_ && job_->stage() != InstallJob::Stage::Planned) return;
         const MenuInput& m = app.menu();
@@ -147,31 +178,37 @@ public:
         const bool has_profiles = page_ == kDisplay && vr_profile_.vr_active && !vr_profile_.cards.empty();
         if (focus_ == Focus::Profiles && !has_profiles) focus_ = Focus::Rows;
 
-        // Pointer handling for sidebar, language toggle, and VR profile cards.
-        hover_profile_ = -1;
+        // Pointer handling for top tabs, language strip, and VR profile cells (strict single-focus).
         for (const Pointer& a : app.pointer()) {
             if (a.kind == Pointer::Kind::Hover) {
-                for (size_t i = 0; i < profile_rects_.size(); ++i) {
-                    if (profile_rects_[i].contains(a.x, a.y)) hover_profile_ = int(i);
+                if (has_profiles) {
+                    for (size_t i = 0; i < profile_rects_.size(); ++i) {
+                        if (profile_rects_[i].contains(a.x, a.y)) {
+                            focus_ = Focus::Profiles;
+                            profile_sel_ = int(i);
+                        }
+                    }
                 }
                 continue;
             }
             if (a.kind != Pointer::Kind::Click) continue;
-            if (lang_pt_rect_.contains(a.x, a.y)) {
-                app.config().set("ui", "language", "pt-br");
-                app.save_config();
-                build(app);
-                return;
-            }
-            if (lang_en_rect_.contains(a.x, a.y)) {
-                app.config().set("ui", "language", "en");
-                app.save_config();
-                build(app);
-                return;
+            if (lang_rects_.size() >= 2) {
+                if (lang_rects_[0].contains(a.x, a.y)) {
+                    app.config().set("ui", "language", "pt-br");
+                    app.save_config();
+                    build(app);
+                    return;
+                }
+                if (lang_rects_[1].contains(a.x, a.y)) {
+                    app.config().set("ui", "language", "en");
+                    app.save_config();
+                    build(app);
+                    return;
+                }
             }
             for (int i = 0; i < kPages; ++i) {
                 if (tabs_[i].contains(a.x, a.y)) {
-                    turn_to(app, i, false);
+                    turn_to(app, i);
                     build(app);
                     return;
                 }
@@ -179,6 +216,7 @@ public:
             if (has_profiles) {
                 for (size_t i = 0; i < profile_rects_.size(); ++i) {
                     if (profile_rects_[i].contains(a.x, a.y)) {
+                        focus_ = Focus::Profiles;
                         activate_profile(app, int(i));
                         return;
                     }
@@ -188,23 +226,7 @@ public:
 
         if (m.pressed(PadButton::Triangle)) return back(app);
         if (m.pressed(PadButton::L1) || m.pressed(PadButton::R1)) {
-            turn_to(app, (page_ + (m.pressed(PadButton::R1) ? 1 : kPages - 1)) % kPages, false);
-            build(app);
-            return;
-        }
-
-        if (focus_ == Focus::Sidebar) {
-            if (const int v = m.vertical()) {
-                turn_to(app, (page_ + v + kPages) % kPages, true);
-                build(app);
-                return;
-            }
-            if (m.horizontal() > 0 || m.pressed(PadButton::Cross)) {
-                focus_ = has_profiles ? Focus::Profiles : Focus::Rows;
-                return;
-            }
-            // Still allow mouse/pointer interaction on rows while sidebar has pad focus.
-            rows_.update(app, false);
+            turn_to(app, (page_ + (m.pressed(PadButton::R1) ? 1 : kPages - 1)) % kPages);
             build(app);
             return;
         }
@@ -213,10 +235,6 @@ public:
             const int n = int(vr_profile_.cards.size());
             profile_sel_ = std::clamp(profile_sel_, 0, std::max(0, n - 1));
             if (const int h = m.horizontal()) {
-                if (h < 0 && profile_sel_ == 0) {
-                    focus_ = Focus::Sidebar;
-                    return;
-                }
                 profile_sel_ = std::clamp(profile_sel_ + h, 0, n - 1);
                 return;
             }
@@ -230,208 +248,55 @@ public:
                 activate_profile(app, profile_sel_);
                 return;
             }
-            rows_.update(app, false);
+            const SettingsList::Done ptr = rows_.update(app, false);
+            if (ptr.pointer_focused || ptr.changed) focus_ = Focus::Rows;
             build(app);
             return;
         }
 
         // Focus::Rows
         const SettingsList::Done done = rows_.update(app, true);
-        if (done.above) {
-            focus_ = has_profiles ? Focus::Profiles : Focus::Sidebar;
-        } else if (done.left_edge) {
-            focus_ = Focus::Sidebar;
+        if (done.above && has_profiles) {
+            focus_ = Focus::Profiles;
+            if (vr_profile_.active_index >= 0 && size_t(vr_profile_.active_index) < vr_profile_.cards.size())
+                profile_sel_ = vr_profile_.active_index;
         }
         build(app);
     }
 
     void render(App& app, Ui& ui) override {
-        using namespace ui_theme;
+        using namespace ui_v4;
         const bool pt = ui_pt(app.config());
-        const float W = ui.width();
-        const float H = ui.height();
+        last_w_ = ui.width();
+        last_h_ = ui.height();
 
         float mx = -1.0f, my = -1.0f;
         const bool has_hover = app.mouse_at(mx, my);
+        const float hx = has_hover ? mx : -1.0f;
+        const float hy = has_hover ? my : -1.0f;
 
-        // 1. Clean motorsport obsidian canvas
-        ui.fill(0, 0, W, H, kCanvas);
+        if (!detail::is_race_active(&app)) stage_.render(app, ui, {0.0f, 0.0f, last_w_, last_h_});
+        else ui.fill(0.0f, 0.0f, last_w_, last_h_, kCanvas);
+        draw_scrim_settings(ui);
+        // Keep the left settings column cleanly opaque up to its right edge (~57%) so bright
+        // bodywork never bleeds behind sliders, while leaving the right third completely open.
+        ui.fill_scrim_h(0.0f, 0.0f, last_w_, last_h_, {
+            {0.00f, {5, 7, 11, 180}},
+            {0.55f, {5, 7, 11, 170}},
+            {0.62f, {5, 7, 11,   0}},
+        });
 
-        // 2. Top Header Bar (h = 28)
-        constexpr float kHeaderH = 28.0f;
-        ui.fill(0, 0, W, kHeaderH, kRail);
-        ui.fill(0, kHeaderH, W, 1, kBorderHair);
+        render_header(app, ui, pt, hx, hy);
 
-        const std::string back_lbl = tr(pt, "< Voltar", "< Back");
-        const UiRect back_btn{12.0f, 5.0f, std::max(app.touch_ui() ? 72.0f : 64.0f, ui.tab_width(back_lbl)), 18.0f};
-        const bool back_hov = has_hover && back_btn.contains(mx, my);
-        ui.fill_round(back_btn.x, back_btn.y, back_btn.w, back_btn.h, 4, back_hov ? kSurfaceFocus : kSurface);
-        ui.frame_round(back_btn.x, back_btn.y, back_btn.w, back_btn.h, 4, 1, back_hov ? kBorderFocus : kBorderSubtle);
-        ui.text_center_in(back_btn.x, back_btn.w, back_btn.y + 5.0f, back_lbl, back_hov ? kAccent : kTextPrimary);
-        app.set_back_button(back_btn);
+        const float cx = kMarginX;
+        const float cw = std::min(342.0f, std::max(220.0f, std::floor(last_w_ * 0.535f)));
+        curtain_right_ = cx + cw + 8.0f;
+        const float footer_y = last_h_ - kFooterH;
+        const float list_top = render_profile_strip(ui, pt, {cx, kHeaderBottom + 8.0f, cw - 6.0f, 34.0f}, hx, hy);
+        const float list_h = std::max(48.0f, footer_y - list_top - 4.0f);
+        rows_.render(ui, {cx, list_top, cw, list_h}, focus_ == Focus::Rows, hx, hy);
 
-        const char* names[kPages] = {
-#if GT3R_XR
-            tr(pt, "VR e Vídeo", "VR & Display"),
-#else
-            tr(pt, "Vídeo", "Display"),
-#endif
-            tr(pt, "Áudio", "Audio"),
-            tr(pt, "Controles", "Controls"),
-            tr(pt, "Câmeras", "Views"),
-            tr(pt, "Disco e Saves", "Disc & Saves"),
-            "Mods",
-        };
-
-        const float title_x = back_btn.right() + 12.0f;
-        const std::string main_title = tr(pt, "Configurações", "Settings");
-        ui.text(title_x, 10.0f, main_title, kTextPrimary);
-        const float slash_x = title_x + Ui::text_width(main_title) + 8.0f;
-        ui.text(slash_x, 10.0f, "/", kTextMuted);
-        ui.text(slash_x + 10.0f, 10.0f, names[page_], kAccent);
-
-        // Right side of header: live VR telemetry readout (when in VR) or version
-        if (vr_profile_.vr_active && !vr_profile_.status_chip.empty()) {
-            const float chip_w = Ui::text_width(vr_profile_.status_chip);
-            const float rx = W - 14.0f;
-            ui.text_right(rx, 10.0f, vr_profile_.status_chip, kTextSecondary);
-            ui.fill_circle(rx - chip_w - 8.0f, 14.0f, 2.5f, kEmerald);
-        } else {
-            ui.text_right(W - 14.0f, 10.0f, "GT4R " GT4R_VERSION, kTextMuted);
-        }
-
-        // 3. Left Navigation Sidebar (w = 136)
-        constexpr float kRailW = 136.0f;
-        constexpr float kFooterH = 18.0f;
-        ui.fill(0, kHeaderH + 1.0f, kRailW, H - kHeaderH - kFooterH - 1.0f, kRail);
-        ui.fill(kRailW, kHeaderH + 1.0f, 1.0f, H - kHeaderH - kFooterH - 1.0f, kBorderHair);
-
-        for (int i = 0; i < kPages; ++i) {
-            const float ty = 38.0f + float(i) * 30.0f;
-            const UiRect r{8.0f, ty, kRailW - 16.0f, 25.0f};
-            tabs_[i] = r;
-            const bool active = i == page_;
-            const bool focused = active && focus_ == Focus::Sidebar;
-            const bool hov = has_hover && r.contains(mx, my);
-
-            if (active) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 5, focused ? kSurfaceFocus : kSurfaceHover);
-                ui.fill_round(r.x + 1.0f, r.y + 4.0f, 2.0f, r.h - 8.0f, 1, kAccent);
-                ui.frame_round(r.x, r.y, r.w, r.h, 5, 1, focused ? kBorderFocus : kBorderHair);
-            } else if (hov) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 5, kSurface);
-                ui.frame_round(r.x, r.y, r.w, r.h, 5, 1, kBorderHair);
-            }
-            ui.text(r.x + 12.0f, r.y + 8.0f, names[i], active ? kTextPrimary : hov ? kTextPrimary : kTextSecondary);
-        }
-
-        // Compact language segmented control at the bottom of the sidebar
-        const float lang_y = H - kFooterH - 30.0f;
-        ui.fill(10.0f, lang_y - 8.0f, kRailW - 20.0f, 1.0f, kBorderHair);
-        const float half_w = std::floor((kRailW - 20.0f - 4.0f) * 0.5f);
-        lang_pt_rect_ = {10.0f, lang_y, half_w, 20.0f};
-        lang_en_rect_ = {10.0f + half_w + 4.0f, lang_y, half_w, 20.0f};
-        auto draw_lang_btn = [&](const UiRect& r, const char* lbl, bool active) {
-            const bool hov = has_hover && r.contains(mx, my);
-            ui.fill_round(r.x, r.y, r.w, r.h, 4, active ? kSurfaceFocus : hov ? kSurfaceHover : kSurface);
-            ui.frame_round(r.x, r.y, r.w, r.h, 4, 1, active ? kBorderFocus : kBorderHair);
-            ui.text_center_in(r.x, r.w, r.y + 6.0f, lbl, active ? kAccent : hov ? kTextPrimary : kTextMuted);
-        };
-        draw_lang_btn(lang_pt_rect_, "PT-BR", pt);
-        draw_lang_btn(lang_en_rect_, "EN", !pt);
-
-        // 4. Main Content Area (x = 148 .. W - 12)
-        const float cx = kRailW + 12.0f;
-        const float cw = W - cx - 12.0f;
-        constexpr float kContextH = 30.0f;
-        const float context_y = H - kFooterH - kContextH - 4.0f;
-        float list_top = kHeaderH + 8.0f;
-
-        // VR Graphics Profile Cards Band (top of VR & Display when VR is active)
-        profile_rects_.clear();
-        const bool show_profiles = page_ == kDisplay && vr_profile_.vr_active && !vr_profile_.cards.empty();
-        if (show_profiles) {
-            ui.text(cx + 2.0f, list_top, tr(pt, "Perfil Gráfico VR", "VR Graphics Profile"), kAccentMuted);
-            if (vr_profile_.needs_restart) {
-                const std::string rn = tr(pt, "Reinicie para aplicar resolução por olho", "Restart to apply eye resolution");
-                const float rnw = Ui::text_width(rn);
-                ui.text_right(cx + cw - 2.0f, list_top, rn, kAccentMuted);
-                ui.fill_circle(cx + cw - rnw - 9.0f, list_top + 4.0f, 2.3f, kAccent);
-            }
-            const float card_y = list_top + 14.0f;
-            const float card_h = 52.0f;
-            const float gap = 6.0f;
-            const int n = int(vr_profile_.cards.size());
-            const float card_w = std::floor((cw - gap * float(n - 1)) / float(n));
-
-            for (int i = 0; i < n; ++i) {
-                const VrProfileCard& c = vr_profile_.cards[size_t(i)];
-                const UiRect r{cx + float(i) * (card_w + gap), card_y, card_w, card_h};
-                profile_rects_.push_back(r);
-                const bool focused = focus_ == Focus::Profiles && profile_sel_ == i;
-                const bool hov = has_hover && r.contains(mx, my);
-
-                const Color bg = c.active ? Color{29, 36, 54, 255}
-                               : focused  ? kSurfaceFocus
-                               : hov      ? kSurfaceHover
-                                          : kSurface;
-                ui.fill_round(r.x, r.y, r.w, r.h, 5, bg);
-                if (c.active) {
-                    ui.fill_round(r.x + 1.0f, r.y + 1.0f, r.w - 2.0f, 2.0f, 1, kAccent);
-                    ui.frame_round(r.x, r.y, r.w, r.h, 5, 1, focused ? kAccent : kBorderActive);
-                    ui.fill_circle(r.right() - 9.0f, r.y + 11.0f, 2.5f, kEmerald);
-                } else {
-                    ui.frame_round(r.x, r.y, r.w, r.h, 5, 1, focused ? kBorderFocus : hov ? kBorderSubtle : kBorderHair);
-                }
-
-                ui.text(r.x + 9.0f, r.y + 8.0f, Ui::clip(c.title, r.w - 22.0f), c.active ? kAccent : kTextPrimary);
-                ui.text(r.x + 9.0f, r.y + 22.0f, Ui::clip(c.headline, r.w - 16.0f), kTextPrimary);
-                ui.text(r.x + 9.0f, r.y + 36.0f, Ui::clip(c.spec, r.w - 16.0f), kTextMuted);
-            }
-            list_top = card_y + card_h + 8.0f;
-        }
-
-        // Settings Rows List
-        const float list_h = std::max(44.0f, context_y - list_top - 4.0f);
-        if (page_ == kMods && mod_.empty() && app.vfs() && app.vfs()->mods().empty()) {
-            // Still render the rows (Install mod / Texture packs / Advanced), and show a quiet note below if space permits.
-        }
-        rows_.render(ui, {cx, list_top, cw, list_h}, focus_ == Focus::Rows, has_hover ? mx : -1.0f, has_hover ? my : -1.0f);
-
-        // 5. Contextual Explanation Strip (or status message)
-        ui.fill_round(cx, context_y, cw, kContextH, 5, kContextBar);
-        ui.frame_round(cx, context_y, cw, kContextH, 5, 1, !message_.empty() ? (message_bad_ ? Color{240, 92, 82, 130} : Color{82, 224, 142, 120}) : kBorderHair);
-        if (!message_.empty()) {
-            ui.fill_circle(cx + 11.0f, context_y + kContextH * 0.5f, 2.8f, message_bad_ ? kCoral : kEmerald);
-            ui.text(cx + 20.0f, context_y + 11.0f, Ui::elide(message_, cw - 30.0f), message_bad_ ? kCoral : kTextPrimary);
-        } else {
-            const std::string ctx = current_context_help(pt);
-            if (!ctx.empty()) {
-                const std::vector<std::string> lines = Ui::wrap(ctx, cw - 20.0f);
-                if (lines.size() == 1) {
-                    ui.text(cx + 10.0f, context_y + 11.0f, lines[0], kTextSecondary);
-                } else if (!lines.empty()) {
-                    ui.text(cx + 10.0f, context_y + 5.0f, lines[0], kTextSecondary);
-                    ui.text(cx + 10.0f, context_y + 17.0f, Ui::clip(lines[1], cw - 20.0f), kTextSecondary);
-                }
-            }
-        }
-
-        // 6. Quiet Bottom Controls Footer
-        const float fy = H - kFooterH;
-        ui.fill(0, fy, W, kFooterH, kRail);
-        ui.fill(0, fy, W, 1, kBorderHair);
-        std::string hint;
-        if (focus_ == Focus::Sidebar) {
-            hint = tr(pt, "{Up/Down}: categoria  {Cross}: entrar", "{Up/Down}: category  {Cross}: enter");
-        } else if (focus_ == Focus::Profiles) {
-            hint = tr(pt, "{Left/Right}: perfil  {Cross}: aplicar  {Down}: ajustes", "{Left/Right}: profile  {Cross}: apply  {Down}: settings");
-        } else {
-            hint = rows_.hint(pt);
-        }
-        hint += (hint.empty() ? "" : "  ") + std::string(tr(pt, "{L1} {R1}: abas  ", "{L1} {R1}: tabs  ")) +
-                (mod_.empty() ? tr(pt, "{Triangle}: voltar", "{Triangle}: back") : tr(pt, "{Triangle}: lista", "{Triangle}: list"));
-        ui.text(12.0f, fy + 5.0f, hint, kTextMuted);
+        render_footer(ui, pt, footer_y);
 
         if (job_ && (job_->stage() == InstallJob::Stage::Reading || job_->stage() == InstallJob::Stage::Installing))
             work(ui, job_->stage() == InstallJob::Stage::Reading ? tr(pt, "Lendo o pacote", "Reading archive") : tr(pt, "Instalando", "Installing"), job_->progress());
@@ -442,34 +307,250 @@ public:
     }
 
 private:
-    std::string current_context_help(bool pt) const {
-        if (page_ == kDisplay && vr_profile_.vr_active && !vr_profile_.cards.empty()) {
-            if (hover_profile_ >= 0 && size_t(hover_profile_) < vr_profile_.cards.size())
-                return vr_profile_.cards[size_t(hover_profile_)].desc;
-            if (focus_ == Focus::Profiles && profile_sel_ >= 0 && size_t(profile_sel_) < vr_profile_.cards.size())
-                return vr_profile_.cards[size_t(profile_sel_)].desc;
-        }
-        if (focus_ == Focus::Sidebar) {
-            switch (page_) {
-            case kDisplay:
-                return tr(pt, "Perfis gráficos VR, HUD de pista, conforto de cockpit e ajustes técnicos de vídeo.",
-                          "VR graphics profiles, race HUD, cockpit comfort and advanced display controls.");
-            case kAudio:
-                return tr(pt, "Volume de música e efeitos, áudio espacial 3D (HRTF), ronco DSP e suas próprias músicas.",
-                          "Music and effects levels, 3D spatial audio (HRTF), engine DSP and custom soundtrack.");
-            case kControls:
-                return tr(pt, "Controles do Jogador 1 e 2, mapeamento de botões, direção e dispositivos conectados.",
-                          "Player 1 & 2 controllers, button bindings, steering and connected devices.");
-            case kViews:
-                return tr(pt, "Câmeras disponíveis na corrida, estabilidade interna e efeitos visuais de replay.",
-                          "Available race cameras, cockpit stability and replay visual effects.");
-            case kDisc:
-                return tr(pt, "Imagem do disco GT4, saves, corridas online, atualizações e logs do sistema.",
-                          "GT4 disc image, saved games, online races, updates and system logs.");
-            default:
-                return tr(pt, "Instale pacotes de textura HD, carros, pistas e controle a ordem de prioridade dos mods.",
-                          "Install HD texture packs, cars, tracks and manage mod load priority.");
+    void render_header(App& app, Ui& ui, bool pt, float hx, float hy) {
+        using namespace ui_v4;
+        const bool has_hover = hx >= 0.0f;
+        const std::string back_lbl = (song_list_ || !mod_.empty()) ? tr(pt, "Lista", "List")
+                                   : detail::is_race_active(&app)  ? tr(pt, "Corrida", "Race")
+                                                                   : "Hub";
+        const UiRect back_probe{kMarginX, kTopY, 64.0f, kTopStripH};
+        const bool back_hov = has_hover && (back_rect_.w > 0.0f ? back_rect_.contains(hx, hy) : back_probe.contains(hx, hy));
+        back_rect_ = draw_nav_back(ui, kMarginX, kTopY, back_lbl, back_hov, "B");
+        app.set_back_button(back_rect_);
+
+        const char* tab_names[kPages] = {
+#if GT3R_XR
+            tr(pt, "VR e Vídeo", "VR & Video"),
+#else
+            tr(pt, "Vídeo", "Display"),
+#endif
+            tr(pt, "Áudio", "Audio"),
+            tr(pt, "Controles", "Controls"),
+            tr(pt, "Câmeras", "Cameras"),
+            tr(pt, "Disco", "Disc"),
+            "Mods",
+        };
+
+        const float strip_cy = kTopY + kTopStripH * 0.5f;
+        const float tab_h = Ui::text_scaled_height(TextScale::Tab);
+        const float tab_ty = std::floor(strip_cy - tab_h * 0.5f);
+        float tx = back_rect_.right() + 7.0f;
+        tx += draw_pad_glyph(ui, tx, strip_cy, "LB", false) + 4.0f;
+
+        for (int i = 0; i < kPages; ++i) {
+            const std::string up = settings_detail::to_upper_utf8(tab_names[i]);
+            const float tw = std::ceil(Ui::text_scaled_width(up, TextScale::Tab)) + 10.0f;
+            const UiRect r{tx, kTopY, tw, kTopStripH};
+            tabs_[i] = r;
+            const bool active = (i == page_);
+            const bool hov = has_hover && r.contains(hx, hy);
+            ui.text_scaled_center_in(r.x, r.w, tab_ty, up, TextScale::Tab, active ? kInk1 : (hov ? kInk2 : kInk3));
+            if (active) {
+                const float ul_pad = std::min(5.0f, r.w * 0.2f);
+                ui.fill(r.x + ul_pad, kHeaderBottom - 1.5f, r.w - ul_pad * 2.0f, 2.0f, kGtRed);
             }
+            tx += tw + 2.0f;
+        }
+        draw_pad_glyph(ui, tx + 2.0f, strip_cy, "RB", false);
+
+        int lang_hov = -1;
+        if (has_hover) {
+            for (size_t i = 0; i < lang_rects_.size(); ++i) {
+                if (lang_rects_[i].contains(hx, hy)) lang_hov = int(i);
+            }
+        }
+        draw_top_strip(ui, last_w_ - kMarginX, kTopY, {"PT-BR", "EN"}, TopStripState{pt ? 0 : 1, -1, lang_hov}, &lang_rects_);
+        ui.fill(0.0f, kHeaderBottom, last_w_, 1.0f, kHair1);
+    }
+
+    float render_profile_strip(Ui& ui, bool pt, const UiRect& strip, float hx, float hy) {
+        using namespace ui_v4;
+        profile_rects_.clear();
+        if (page_ != kDisplay || !vr_profile_.vr_active || vr_profile_.cards.empty()) {
+            return kHeaderBottom + 6.0f;
+        }
+        const bool has_hover = hx >= 0.0f;
+        const int n = int(vr_profile_.cards.size());
+        const float cell_w = std::floor(strip.w / float(n));
+        const float tab_h = Ui::text_scaled_height(TextScale::Tab);
+        const float meta_h = Ui::text_scaled_height(TextScale::Meta);
+
+        ui.fill(strip.x, strip.y, strip.w, 1.0f, kHair2);
+        ui.fill(strip.x, strip.bottom() - 1.0f, strip.w, 1.0f, kHair2);
+
+        for (int i = 0; i < n; ++i) {
+            const VrProfileCard& c = vr_profile_.cards[size_t(i)];
+            const float x0 = strip.x + float(i) * cell_w;
+            const float w0 = (i == n - 1) ? (strip.right() - x0) : cell_w;
+            const UiRect r{x0, strip.y, w0, strip.h};
+            profile_rects_.push_back(r);
+
+            const bool is_applied = c.active;
+            const bool is_focused = (focus_ == Focus::Profiles && profile_sel_ == i);
+            const bool is_hov = has_hover && r.contains(hx, hy);
+
+            if (is_focused) {
+                ui.fill(r.x, r.y + 1.0f, r.w, r.h - 2.0f, kRowFocus);
+                ui.fill(r.x, r.y, r.w, kFocusTopH, kGtRed);
+            } else if (is_applied) {
+                ui.fill(r.x, r.y + 1.0f, r.w, r.h - 2.0f, kAppliedBg);
+                ui.fill(r.x, r.y, r.w, 1.5f, kAppliedLine);
+            } else if (is_hov) {
+                ui.fill(r.x, r.y + 1.0f, r.w, r.h - 2.0f, kRowHover);
+            }
+
+            if (i > 0) ui.fill(r.x, r.y + 1.0f, 1.0f, r.h - 2.0f, kHair1);
+
+            const float name_y = r.y + 6.0f;
+            const float title_max = std::max(16.0f, r.w - (is_applied ? 18.0f : 10.0f));
+            ui.text_scaled(r.x + 5.0f, name_y, Ui::clip_scaled(settings_detail::to_upper_utf8(c.title), title_max, TextScale::Tab),
+                           TextScale::Tab, kInk1);
+            if (is_applied) {
+                ui.fill_circle(r.right() - 6.0f, name_y + tab_h * 0.5f, 2.0f, kGtEmerald);
+            }
+
+            const std::string spec_line = c.headline.empty() ? c.spec : (c.headline + " · " + c.spec);
+            const float spec_y = std::floor(r.bottom() - meta_h - 6.0f);
+            ui.text_scaled(r.x + 5.0f, spec_y, Ui::clip_scaled(spec_line, std::max(16.0f, r.w - 10.0f), TextScale::Meta),
+                           TextScale::Meta, (is_applied || is_focused) ? kInk2 : kInk3);
+        }
+
+        if (vr_profile_.needs_restart) {
+            const float ry = strip.bottom() + 4.0f;
+            ui.fill_circle(strip.x + 6.0f, ry + meta_h * 0.5f, 1.8f, kInk2);
+            ui.text_scaled(strip.x + 12.0f, ry,
+                           Ui::clip_scaled(tr(pt, "Reinicie para aplicar a nova resolução por olho",
+                                              "Restart to apply the new eye resolution"),
+                                           strip.w - 14.0f, TextScale::Meta),
+                           TextScale::Meta, kInk2);
+            return ry + meta_h + 5.0f;
+        }
+        return strip.bottom() + 6.0f;
+    }
+
+    void render_footer(Ui& ui, bool pt, float footer_y) const {
+        using namespace ui_v4;
+        ui.fill(0.0f, footer_y, last_w_, 1.0f, kHair1);
+        const float footer_cy = footer_y + kFooterH * 0.5f;
+        const float prompts_left = render_footer_prompts(ui, last_w_ - kMarginX, footer_cy, pt);
+
+        const float note_max_w = std::max(120.0f, prompts_left - kMarginX - 18.0f);
+        const Color bar_c = !message_.empty() ? (message_bad_ ? kCoral : kGtEmerald) : kGtRed;
+        ui.fill(kMarginX, std::floor(footer_cy - 6.0f), kFocusBarW, 12.0f, bar_c);
+
+        const float body_h = Ui::text_scaled_height(TextScale::Body);
+        const float note_x = kMarginX + 7.0f;
+        if (!message_.empty()) {
+            ui.text_scaled(note_x, std::floor(footer_cy - body_h * 0.5f),
+                           Ui::elide_scaled(message_, note_max_w, TextScale::Body), TextScale::Body,
+                           message_bad_ ? kCoral : kInk1);
+            return;
+        }
+        const std::string ctx = current_context_help();
+        if (ctx.empty()) return;
+        const std::vector<std::string> lines = Ui::wrap_scaled(ctx, note_max_w, TextScale::Body);
+        if (lines.size() == 1) {
+            ui.text_scaled(note_x, std::floor(footer_cy - body_h * 0.5f), lines[0], TextScale::Body, kInk2);
+        } else if (!lines.empty()) {
+            ui.text_scaled(note_x, std::floor(footer_y + 4.0f), lines[0], TextScale::Body, kInk2);
+            ui.text_scaled(note_x, std::floor(footer_y + 15.0f), Ui::clip_scaled(lines[1], note_max_w, TextScale::Body), TextScale::Body, kInk2);
+        }
+    }
+    float render_footer_prompts(Ui& ui, float right_x, float cy, bool pt) const {
+        using namespace ui_v4;
+        struct PromptPairSpec {
+            std::string glyph;
+            std::string label;
+            bool circle = false;
+        };
+        std::vector<PromptPairSpec> pairs;
+        pairs.reserve(4);
+        pairs.push_back({"LB/RB", tr(pt, "Abas", "Tabs"), false});
+
+        if (focus_ == Focus::Profiles) {
+            pairs.push_back({"A", tr(pt, "Aplicar", "Apply"), true});
+        } else if (const SettingsRow* r = rows_.focused_row()) {
+            if (r->kind == SettingsRow::Kind::Toggle) {
+                pairs.push_back({"A", tr(pt, "Alternar", "Toggle"), true});
+            } else if (r->kind == SettingsRow::Kind::Expand) {
+                pairs.push_back({"A", r->expanded ? tr(pt, "Recolher", "Collapse") : tr(pt, "Expandir", "Expand"), true});
+            } else if (r->change) {
+                pairs.push_back({"< >", r->slide ? tr(pt, "Ajustar", "Adjust") : tr(pt, "Alterar", "Change"), false});
+            } else if (r->press) {
+                pairs.push_back({"A", !r->press_hint.empty() ? r->press_hint : tr(pt, "Abrir", "Open"), true});
+            }
+            if (r->other && !r->other_hint.empty()) {
+                pairs.push_back({"X", r->other_hint, true});
+            }
+        }
+        pairs.push_back({"B", (song_list_ || !mod_.empty()) ? tr(pt, "Lista", "List") : tr(pt, "Voltar", "Back"), true});
+
+        constexpr float kPairGap = 10.0f;
+        float total_w = 0.0f;
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            total_w += measure_pad_glyph(pairs[i].glyph, pairs[i].circle) + 4.0f +
+                       std::ceil(Ui::text_scaled_width(pairs[i].label, TextScale::Meta));
+            if (i + 1 < pairs.size()) total_w += kPairGap;
+        }
+        const float start_x = std::floor(right_x - total_w);
+        float px = start_x;
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            px += draw_prompt_pair(ui, px, cy, pairs[i].glyph, pairs[i].label, pairs[i].circle);
+            if (i + 1 < pairs.size()) px += kPairGap;
+        }
+        return start_x;
+    }
+
+    void sync_stage(App& app, double dt, bool interactive) {
+        if (detail::is_race_active(&app)) {
+            stage_.release();
+            return;
+        }
+        stage_.set_theme(active_loft_theme(app));
+        if (app.disc() && app.gpu()) {
+            std::string car_label;
+            int paint = 0;
+            if (const auto custom = app.config().get("quickrace_custom", "car"); custom && !custom->empty()) {
+                std::tie(car_label, paint) = parse_car_config_entry(*custom);
+            } else if (const auto qr = app.config().get("quickrace", "car"); qr && !qr->empty()) {
+                std::tie(car_label, paint) = parse_car_config_entry(*qr);
+            } else {
+                if (!stage_fallback_resolved_) {
+                    stage_fallback_resolved_ = true;
+                    if (db::SpecDb* db = app.db()) {
+                        for (const db::ModCarStatus& c : db->mod_cars().statuses()) {
+                            if (c.loaded() && !c.label.empty()) {
+                                stage_fallback_car_ = c.label;
+                                break;
+                            }
+                        }
+                        if (stage_fallback_car_.empty()) {
+                            for (const db::CarEntry& e : db->cars()) {
+                                if (!e.label.empty() && !e.model.empty()) {
+                                    stage_fallback_car_ = e.label;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                car_label = stage_fallback_car_;
+            }
+            if (!car_label.empty()) stage_.request_car(app, car_label, paint);
+        }
+
+        ShowroomStage::InputOptions in;
+        in.drag_area = {curtain_right_, kHeaderBottom, std::max(0.0f, last_w_ - curtain_right_),
+                        std::max(0.0f, last_h_ - kFooterH - kHeaderBottom)};
+        in.allow_drag = interactive;
+        in.allow_stick = interactive;
+        stage_.update(app, dt, in);
+    }
+
+    std::string current_context_help() const {
+        if (page_ == kDisplay && vr_profile_.vr_active && !vr_profile_.cards.empty() &&
+            focus_ == Focus::Profiles && profile_sel_ >= 0 && size_t(profile_sel_) < vr_profile_.cards.size()) {
+            return vr_profile_.cards[size_t(profile_sel_)].desc;
         }
         return rows_.focused_description();
     }
@@ -492,7 +573,7 @@ private:
         }
     }
 
-    void turn_to(App& app, int page, bool keep_sidebar) {
+    void turn_to(App& app, int page) {
         if (page == page_) return;
         stop_preview(app);
         page_ = page;
@@ -501,15 +582,7 @@ private:
         song_list_ = false;
         rows_.selected = 0;
         rows_.scroll.first = 0;
-        if (keep_sidebar) {
-            focus_ = Focus::Sidebar;
-        } else {
-#if GT3R_XR
-            focus_ = (page_ == kDisplay && app.xr()) ? Focus::Profiles : Focus::Rows;
-#else
-            focus_ = Focus::Rows;
-#endif
-        }
+        focus_ = Focus::Rows;
         look_again_ = (page == kMods && !detail::is_race_active(&app)) || page == kDisc;
     }
 
@@ -528,24 +601,32 @@ private:
             return;
         }
         stop_preview(app);
+        stage_.release();
         app.pop();
     }
 
     void say(std::string text, bool bad = false) { message_ = std::move(text), message_bad_ = bad; }
 
     static void work(Ui& ui, const std::string& what, float done, const char* hint = nullptr) {
-        using namespace ui_theme;
+        using namespace ui_v4;
         const float w = ui.width(), h = ui.height();
         const float mw = std::min(300.0f, std::max(160.0f, w - 40.0f));
         const float mh = 64.0f;
         const float mx = std::floor((w - mw) * 0.5f);
         const float my = std::floor((h - mh) * 0.5f);
-        ui.fill(0, 0, w, h, Color{0, 0, 0, 175});
-        ui.fill_round(mx, my, mw, mh, 6, kRail);
-        ui.frame_round(mx, my, mw, mh, 6, 1, kBorderSubtle);
-        ui.text_center(my + 12.0f, Ui::clip(what, mw - 24.0f), kTextPrimary);
-        ui.bar(mx + 20.0f, my + 34.0f, mw - 40.0f, 6.0f, done, kAccent);
-        if (hint) ui.text_center(my + 48.0f, Ui::clip(hint, mw - 24.0f), kTextMuted);
+        ui.fill(0.0f, 0.0f, w, h, Color{4, 6, 10, 196});
+        ui.fill_round(mx, my, mw, mh, kRadius, kDrawerBg);
+        ui.frame_round(mx, my, mw, mh, kRadius, 1.0f, kHair2);
+        ui.fill(mx, my, mw, kFocusTopH, kGtRed);
+        ui.text_scaled_center_in(mx + 12.0f, mw - 24.0f, my + 12.0f,
+                                 Ui::clip_scaled(what, mw - 24.0f, TextScale::Title), TextScale::Title, kInk1);
+        ui.fill(mx + 20.0f, my + 36.0f, mw - 40.0f, 4.0f, kTrackBg);
+        const float frac = std::clamp(done, 0.0f, 1.0f);
+        if (frac > 0.0f) ui.fill(mx + 20.0f, my + 36.0f, std::max(2.0f, (mw - 40.0f) * frac), 4.0f, kGtRed);
+        if (hint) {
+            ui.text_scaled_center_in(mx + 12.0f, mw - 24.0f, my + 48.0f,
+                                     Ui::clip_scaled(hint, mw - 24.0f, TextScale::Meta), TextScale::Meta, kInk3);
+        }
     }
 
     void append_advanced_drawer(int page, SettingsList& adv, bool pt, const char* title_pt, const char* title_en,
@@ -593,6 +674,9 @@ private:
 
         SettingsList adv;
 
+#if !GT3R_XR
+        rows_.heading(tr(pt, "Tela e Gráficos", "Display & Graphics"));
+#endif
         if (!gt3r::platform::is_mobile()) {
             rows_.choice(tr(pt, "Modo de tela", "Screen"),
                          {tr(pt, "Janela", "Window"), tr(pt, "Tela cheia", "Full screen")}, v.fullscreen,
@@ -695,9 +779,9 @@ private:
             .enabled = app.gpu() != nullptr;
 
         rows_.toggle(tr(pt, "Carros nítidos nos menus", "Sharp menu cars"), v.sharp_menu_models,
-                     tr(pt, "Resolução 3D", "3D resolution"), tr(pt, "Original (640x448)", "Original (640x448)"),
-                     tr(pt, "Renderiza os carros da garagem e concessionárias na resolução 3D completa.",
-                        "Renders showroom and garage cars at full 3D resolution."),
+                     tr(pt, "Ligado", "On"), tr(pt, "Desligado", "Off"),
+                     tr(pt, "Renderiza os carros da garagem e concessionárias na resolução 3D completa (desligado usa 640x448).",
+                        "Renders showroom and garage cars at full 3D resolution (off uses original 640x448)."),
                      [set](bool on) { set([&](auto& n) { n.sharp_menu_models = on; }); })
             .enabled = app.gpu() != nullptr;
         rows_.toggle(tr(pt, "Rodas de showroom na corrida", "Showroom wheels in races"), v.showroom_wheels,
@@ -706,7 +790,7 @@ private:
                         "Uses higher-detail showroom wheel geometry during races."),
                      [set](bool on) { set([&](auto& n) { n.showroom_wheels = on; }); });
         rows_.toggle(tr(pt, "Telas de carregamento rápidas", "Quick loading screens"), v.quick_loading,
-                     tr(pt, "Rápidas", "Quick"), tr(pt, "Originais", "Original"),
+                     tr(pt, "Ligado", "On"), tr(pt, "Desligado", "Off"),
                      tr(pt, "Corta esperas artificiais do PS2 para entrar na pista em segundos.",
                         "Skips original PS2 pacing delays so races load in seconds."),
                      [set](bool on) { set([&](auto& n) { n.quick_loading = on; }); });
@@ -940,8 +1024,8 @@ private:
                          [this] { song_list_ = true, rows_.selected = 0, rows_.scroll.first = 0; });
         }
         rows_.toggle(tr(pt, "Música na pausa da corrida", "Song on race pause"), app.show_song(),
-                     tr(pt, "Mostrar ({L1}/{R1} pula)", "Shown ({L1}/{R1} skip)"), tr(pt, "Oculta", "Hidden"),
-                     tr(pt, "Mostra o nome da música atual no menu de pausa com atalho para pular faixa.",
+                     tr(pt, "Visível", "Shown"), tr(pt, "Oculta", "Hidden"),
+                     tr(pt, "Mostra o nome da música atual no menu de pausa com atalho L1/R1 para pular faixa.",
                         "Shows the current track title on pause with L1/R1 skip shortcuts."),
                      [keep](bool on) { keep("show_song", on ? "on" : "off"); });
     }
@@ -955,7 +1039,7 @@ private:
             const bool on = music.playlist().checked(song.id);
             std::string label = song.title.empty() ? song.rel : song.title;
             if (!song.artist.empty()) label += " / " + song.artist;
-            rows_.toggle(Ui::elide(label, 340), on, tr(pt, "Na lista", "Active"), tr(pt, "Fora", "Off"),
+            rows_.toggle(Ui::elide_scaled(label, 220.0f, TextScale::Body), on, tr(pt, "Na lista", "Active"), tr(pt, "Fora", "Off"),
                          tr(pt, "Ative para incluir esta faixa na rotação das corridas.",
                             "Enable to include this track in race rotation."),
                          [a, id = song.id](bool next) { a->your_music().set_checked(id, next); });
@@ -1193,7 +1277,7 @@ private:
                         "Opens another GT4 or GT4 Prologue disc image (.iso or .chd)."),
                      [a] { a->show_open_dialog(); });
         if (!app.last_error().empty()) {
-            rows_.info(tr(pt, "Erro ao abrir disco", "Disc open error"), Ui::elide(app.last_error(), 260), app.last_error()).bad = true;
+            rows_.info(tr(pt, "Erro ao abrir disco", "Disc open error"), Ui::elide_scaled(app.last_error(), 190.0f, TextScale::Tab), app.last_error()).bad = true;
         }
         rows_.action(tr(pt, "Jogos salvos", "Saved games"), "", tr(pt, "abrir lista", "open list"),
                      tr(pt, "Gerencia seus saves, cria novos perfis ou importa cartões de memória do PS2.",
@@ -1539,7 +1623,7 @@ private:
                      [this, a, id] { ask_remove(*a, id); });
         rows_.info(tr(pt, "Conteúdo", "Contents"), contents(*m, pt));
         if (!m->author.empty()) rows_.info(tr(pt, "Autor", "Author"), m->author);
-        for (const std::string& line : Ui::wrap(m->description, 440)) rows_.info(line, "");
+        for (const std::string& line : Ui::wrap_scaled(m->description, 326.0f, TextScale::Body)) rows_.info(line, "");
         mod_makers(app, *m);
         mod_cars(app, *m);
         if (!m->events.empty() || !m->liveries.empty())
@@ -1771,15 +1855,21 @@ private:
     bool scripted_ = false;
     int page_ = 0, list_row_ = 0, list_first_ = 0;
     Focus focus_ = Focus::Rows;
-    int profile_sel_ = 0, hover_profile_ = -1;
+    int profile_sel_ = 0;
     int advanced_row_index_ = -1;
     std::array<bool, kPages> advanced_open_{};
     bool look_again_ = true, discs_known_ = false, message_bad_ = false, previewing_ = false, asked_ = false;
     bool song_list_ = false, music_picking_ = false, music_refused_ = false;
+    bool stage_fallback_resolved_ = false;
+    std::string stage_fallback_car_;
+    float last_w_ = 640.0f, last_h_ = 360.0f;
+    float curtain_right_ = 386.0f;
+    ShowroomStage stage_;
     VrProfileState vr_profile_;
     SettingsList rows_;
+    UiRect back_rect_{};
     UiRect tabs_[kPages]{};
-    UiRect lang_pt_rect_{}, lang_en_rect_{};
+    std::vector<UiRect> lang_rects_;
     std::vector<UiRect> profile_rects_;
     PageQuestion question_;
     std::vector<Known> discs_;

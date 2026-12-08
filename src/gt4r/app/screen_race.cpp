@@ -32,7 +32,7 @@
 #include "gt4r/app/world_record.h"
 #include "gt4r/app/race_vr.h"
 #include "gt4r/app/settings_vr.h"
-#include "gt4r/app/ui/settings_ui.h"
+#include "gt4r/app/ui/ui_tokens.h"
 #include "gt4r/app/ui_lang.h"
 #include "gt4r/audio/app_sound.h"
 #include "gt4r/audio/race_playlist.h"
@@ -5474,27 +5474,48 @@ private:
     void open_free_photo(App& app) {
         if (vr::head_looks(app)) { // (a headset's view is the wearer's head, not a camera to fly)
             if (audio::AppSound* sound = app.sound()) sound->menu().play("disable");
-            race_->post_notice("Photo mode is not available in VR");
+            race_->post_notice(tr(ui_pt(app.config()), "Modo foto indisponível em VR", "Photo mode is not available in VR"));
             return;
         }
         free_photo_ = std::make_unique<RaceFreePhoto>(app, race_->free_photo_race(), race_->free_photo_from());
     }
-    // Where it opens from: "R3 photo mode" at the top's middle (clear of the race display's corners and its time). It is a button
-    // too: a tap or a click on it opens the photo mode (a touch screen has no R3). On a touch screen it reads "Photo mode", a
-    // finger's height, just below the on-screen controls at the top's middle (L1, SEL, START, R1).
-    void draw_free_photo_hint(const App& app, Ui& ui) const {
+    // Where it opens from: localized V4 pill at the top's middle (clear of the race display's corners and its time).
+    // It is also clickable/tappable to enter photo mode.
+    void draw_free_photo_hint(App& app, Ui& ui) const {
+        using namespace ui_v4;
         const bool touch = app.touch_ui();
-        const std::string hint = touch ? std::string("Photo mode") : Ui::expand_prompts("{R3} photo mode");
-        const float w = std::ceil(Ui::text_width(hint)) + (touch ? 32 : 16), h = touch ? 28.0f : 18.0f, x = std::floor((ui.width() - w) / 2);
-        float y = 6;
+        const bool pt = ui_pt(app.config());
+        const std::string_view label = tr(pt, "Modo foto", "Photo mode");
+        const float th = Ui::text_scaled_height(TextScale::Meta);
+        const float h = touch ? 26.0f : 19.0f;
+        const float pad_x = touch ? 14.0f : 8.0f;
+        std::string key_hint;
+        float w = 0.0f;
+        if (touch) {
+            w = std::ceil(Ui::text_scaled_width(label, TextScale::Meta)) + pad_x * 2.0f;
+        } else {
+            key_hint = Ui::expand_prompts("{R3}");
+            const float kw = std::ceil(Ui::text_scaled_width(key_hint, TextScale::Meta));
+            const float lw = std::ceil(Ui::text_scaled_width(label, TextScale::Meta));
+            w = pad_x * 2.0f + kw + 5.0f + lw;
+        }
+        const float x = std::floor((ui.width() - w) * 0.5f);
+        float y = 6.0f;
         for (bool moved = touch; moved;) {
             moved = false;
             for (const SDL_FRect& c : app.touch_control_bounds())
-                if (c.x < x + w && x < c.x + c.w && c.y < y + h && y < c.y + c.h) y = std::ceil(c.y + c.h) + 6, moved = true;
+                if (c.x < x + w && x < c.x + c.w && c.y < y + h && y < c.y + c.h) y = std::ceil(c.y + c.h) + 6.0f, moved = true;
         }
-        ui.fill(x, y, w, h, Color{0, 0, 0, 150});
-        if (touch) ui.frame(x, y, w, h, colors::kDim);
-        ui.text(x + (touch ? 16 : 8), y + std::floor((h - 8) / 2), hint, colors::kText);
+        ui.fill_round(x, y, w, h, kRadius, kDrawerBg);
+        ui.frame_round(x, y, w, h, kRadius, 1.0f, kHair2);
+        const float ty = std::floor(y + (h - th) * 0.5f);
+        if (touch) {
+            ui.text_scaled_center_in(x, w, ty, label, TextScale::Meta, kInk1);
+        } else {
+            const float kw = std::ceil(Ui::text_scaled_width(key_hint, TextScale::Meta));
+            ui.text_scaled(x + pad_x, ty, key_hint, TextScale::Meta, kInk1);
+            ui.text_scaled(x + pad_x + kw + 5.0f, ty, label, TextScale::Meta, kInk2);
+        }
         const float slack = touch ? 4.0f : 0.0f; // (a tap a little off the button still counts)
         free_photo_hint_ = {x - slack, y - slack, w + 2 * slack, h + 2 * slack};
         ui.touch_first(free_photo_hint_); // (before the on-screen controls, should any reach it)
@@ -7419,7 +7440,7 @@ private:
     };
 
     bool handle_pause_hud_click(App& app) {
-        if (pause_hud_buttons_.empty()) return false;
+        if (pause_hud_buttons_.empty() && pause_hud_rect_.w <= 0.0f) return false;
         using Kind = gt3r::PointerInput::Action::Kind;
         for (const gt3r::PointerInput::Action& a : app.pointer()) {
             if (a.kind != Kind::Click) continue;
@@ -7454,141 +7475,233 @@ private:
                 return true;
             }
             // Consume clicks anywhere on the HUD panel surface so they do not bleed through to the pause menu behind it.
-            if (pause_hud_rect_.w > 0 && pause_hud_rect_.contains(a.x, a.y)) return true;
+            if (pause_hud_rect_.w > 0.0f && pause_hud_rect_.contains(a.x, a.y)) return true;
         }
         return false;
     }
 
-    void draw_pause_hud_panel(App& app, Ui& ui) {
-        using namespace ui_theme;
-        pause_hud_buttons_.clear();
-        pause_hud_rect_ = {};
-        const bool pt = ui_pt(app.config());
-#if GT3R_XR
-        const bool has_vr = app.xr() != nullptr;
-#else
-        const bool has_vr = false;
-#endif
-        const float W = ui.width();
-        const float pw = std::min(W - 20.0f, 520.0f);
-        // Keep the Pause HUD strip strictly below the GT4 Pause menu's Exit / Screen Settings buttons (bottom ~y=278 in 360p):
-        // VR panel is 72 px tall -> py = 284 (6 px clean margin below Exit); flat panel is 46 px -> py = 310.
-        const float ph = has_vr ? 72.0f : 46.0f;
-        const float px = std::floor((W - pw) * 0.5f);
-        const float py = std::floor(Ui::kHeight - ph - 4.0f);
-        pause_hud_rect_ = {px, py, pw, ph};
+    struct PausePanelLayout {
+        float px = 0.0f, py = 0.0f, pw = 0.0f, ph = 0.0f;
+        float mx = -1.0f, my = -1.0f;
+        float meta_h = 0.0f, body_h = 0.0f;
+        bool hovering = false;
+        bool pt = true;
+        bool has_vr = false;
+    };
 
-        // Unified AAA translucent obsidian panel (6px radius, 1px hairline border).
-        ui.fill_round(px, py, pw, ph, 6, Color{11, 13, 19, 234});
-        ui.frame_round(px, py, pw, ph, 6, 1, kBorderSubtle);
+    enum class PauseActionTone : u8 { Utility, Settings };
 
-        float mx = -1, my = -1;
-        bool hovering = app.mouse_at(mx, my);
-        for (const gt3r::PointerInput::Action& a : app.pointer()) {
-            if (a.kind == gt3r::PointerInput::Action::Kind::Hover || a.kind == gt3r::PointerInput::Action::Kind::Click) {
-                mx = a.x, my = a.y, hovering = true;
+    struct PauseActionSpec {
+        gt3r::UiRect rect;
+        std::string_view label;
+        PauseActionTone tone = PauseActionTone::Utility;
+    };
+
+    void draw_pause_action_button(Ui& ui, const PausePanelLayout& lay, const PauseActionSpec& spec) const {
+        using namespace ui_v4;
+        const gt3r::UiRect& br = spec.rect;
+        const bool hot = lay.hovering && br.contains(lay.mx, lay.my);
+        const bool is_settings = spec.tone == PauseActionTone::Settings;
+        // Quiet flat action at rest (no bright border box mimicking focus alongside CONTINUE / active preset).
+        if (hot) {
+            ui.fill_round(br.x, br.y, br.w, br.h, kRadius, kRowFocus);
+            ui.frame_round(br.x, br.y, br.w, br.h, kRadius, 1.0f, kHair2);
+            if (is_settings) {
+                const float ul_pad = std::min(4.0f, br.w * 0.2f);
+                ui.fill(br.x + ul_pad, br.bottom() - 1.5f, br.w - ul_pad * 2.0f, 1.5f, kGtRed);
             }
+        } else {
+            ui.fill_round(br.x, br.y, br.w, br.h, kRadius, Color{255, 255, 255, 10});
         }
+        ui.text_scaled_center_in(br.x, br.w, std::floor(br.y + (br.h - lay.meta_h) * 0.5f), spec.label, TextScale::Meta,
+                                 hot ? kWhite : kInk2);
+    }
 
-        const float pad = 7.0f, gap = 5.0f;
+    void draw_pause_presets_row(Ui& ui, const PausePanelLayout& lay, float r1y, float r1h) {
+        using namespace ui_v4;
+        constexpr float kPadX = 8.0f;
+        constexpr float kActionGap = 5.0f;
+        constexpr float kSegGap = 2.0f;
 
-        // Row 1: 4 HUD Preset pills on the left + direct 1-click Recenter & VR Settings buttons on the right.
-        const float r1y = py + 5.0f, r1h = 16.0f;
-        const std::string cfg_lbl = has_vr ? tr(pt, "Config VR >", "VR Settings >")
-                                           : tr(pt, "Opções >", "Settings >");
-        const float cfg_w = std::ceil(Ui::text_width(cfg_lbl)) + 12.0f;
-        const gt3r::UiRect cfg_r{px + pw - pad - cfg_w, r1y, cfg_w, r1h};
-        const bool hov_cfg = hovering && cfg_r.contains(mx, my);
-        ui.fill_round(cfg_r.x, cfg_r.y, cfg_r.w, cfg_r.h, 4, hov_cfg ? Color{255, 196, 40, 42} : kSurface);
-        ui.frame_round(cfg_r.x, cfg_r.y, cfg_r.w, cfg_r.h, 4, 1, hov_cfg ? kAccent : kBorderFocus);
-        ui.text_center_in(cfg_r.x, cfg_r.w, cfg_r.y + 4.0f, cfg_lbl, kAccent);
+        const std::string_view cfg_lbl = lay.has_vr ? tr(lay.pt, "Config VR", "VR Settings")
+                                                    : tr(lay.pt, "Ajustes", "Settings");
+        const float cfg_w = std::ceil(Ui::text_scaled_width(cfg_lbl, TextScale::Meta)) + 16.0f;
+        const gt3r::UiRect cfg_r{lay.px + lay.pw - kPadX - cfg_w, r1y, cfg_w, r1h};
+        draw_pause_action_button(ui, lay, {cfg_r, cfg_lbl, PauseActionTone::Settings});
         pause_hud_buttons_.push_back({cfg_r, PauseHudButton::Kind::OpenSettings, 0, 0});
 
-        float presets_right = cfg_r.x - gap;
+        float actions_left = cfg_r.x;
 #if GT3R_XR
-        if (has_vr) {
-            const std::string rec_lbl = tr(pt, "Centralizar", "Recenter");
-            const float rec_w = std::ceil(Ui::text_width(rec_lbl)) + 10.0f;
-            const gt3r::UiRect rec_r{cfg_r.x - gap - rec_w, r1y, rec_w, r1h};
-            const bool hov_rec = hovering && rec_r.contains(mx, my);
-            ui.fill_round(rec_r.x, rec_r.y, rec_r.w, rec_r.h, 4, hov_rec ? kSurfaceFocus : kSurface);
-            ui.frame_round(rec_r.x, rec_r.y, rec_r.w, rec_r.h, 4, 1, hov_rec ? kBorderSubtle : kBorderHair);
-            ui.text_center_in(rec_r.x, rec_r.w, rec_r.y + 4.0f, rec_lbl, hov_rec ? kTextPrimary : kTextSecondary);
+        if (lay.has_vr) {
+            const std::string_view rec_lbl = tr(lay.pt, "Centralizar", "Recenter");
+            const float rec_w = std::ceil(Ui::text_scaled_width(rec_lbl, TextScale::Meta)) + 14.0f;
+            const gt3r::UiRect rec_r{cfg_r.x - kActionGap - rec_w, r1y, rec_w, r1h};
+            draw_pause_action_button(ui, lay, {rec_r, rec_lbl, PauseActionTone::Utility});
             pause_hud_buttons_.push_back({rec_r, PauseHudButton::Kind::Recenter, 0, 0});
-            presets_right = rec_r.x - gap;
+            actions_left = rec_r.x;
         }
+#else
+        (void)kActionGap;
 #endif
 
-        const float presets_w = std::max(120.0f, presets_right - (px + pad));
-        const float seg_w = std::floor((presets_w - gap * 3.0f) / 4.0f);
+        const float action_div_x = actions_left - 8.0f;
+        ui.fill(action_div_x, r1y + 3.0f, 1.0f, r1h - 6.0f, kHair2);
+
+        const float presets_x = lay.px + kPadX;
+        const float presets_w = std::max(120.0f, (action_div_x - 7.0f) - presets_x);
+        const float seg_w = std::floor((presets_w - kSegGap * 3.0f) / 4.0f);
         for (int i = 0; i < 4; ++i) {
-            const gt3r::UiRect r{px + pad + float(i) * (seg_w + gap), r1y, seg_w, r1h};
+            const gt3r::UiRect r{presets_x + float(i) * (seg_w + kSegGap), r1y, seg_w, r1h};
             const bool active = hud_preset_ == i;
-            const bool hov = hovering && r.contains(mx, my);
+            const bool hov = lay.hovering && r.contains(lay.mx, lay.my);
+            if (i > 0) ui.fill(r.x - 1.0f, r.y + 4.0f, 1.0f, r.h - 8.0f, kHair1);
+            if (active && hov) ui.fill(r.x, r.y, r.w, r.h, kRowFocus);
+            else if (active) ui.fill(r.x, r.y, r.w, r.h, kChipActive);
+            else if (hov) ui.fill(r.x, r.y, r.w, r.h, kRowHover);
             if (active) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 4, kAccentSoft);
-                ui.frame_round(r.x, r.y, r.w, r.h, 4, 1, kBorderFocus);
-            } else if (hov) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurfaceHover);
-            } else {
-                ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurface);
+                const float ul_pad = std::min(4.0f, r.w * 0.2f);
+                ui.fill(r.x + ul_pad, r.bottom() - 1.5f, r.w - ul_pad * 2.0f, 1.5f, kGtRed);
             }
-            ui.text_center_in(r.x, r.w, r.y + 4.0f, hud_preset_label(i, pt), active ? kAccent : hov ? kTextPrimary : kTextSecondary);
+            const std::string lbl = Ui::clip_scaled(hud_preset_label(i, lay.pt), std::max(0.0f, r.w - 6.0f), TextScale::Meta);
+            ui.text_scaled_center_in(r.x, r.w, std::floor(r.y + (r.h - lay.meta_h) * 0.5f), lbl, TextScale::Meta,
+                                     (active || hov) ? kInk1 : kInk2);
             pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Preset, i, 0});
         }
+    }
 
-        // Row 2: 5 direct toggles (dot + clean label).
+    void draw_pause_toggles_row(Ui& ui, const PausePanelLayout& lay, float div1_y, float r2h) {
+        using namespace ui_v4;
+        constexpr float kPadX = 8.0f;
+        constexpr float kTogGap = 2.0f;
+        constexpr float kDotR = 2.0f; // 4u diameter = 8px at 720p (ui-ux-guard dot calibre)
+        constexpr float kDotGap = 5.0f;
+
+        ui.fill(lay.px + kPadX, div1_y, lay.pw - kPadX * 2.0f, 1.0f, kHair1);
+
         const char* toggle_names[5] = {
-            tr(pt, "Mapa", "Map"), tr(pt, "Tempos", "Times"), tr(pt, "Painel", "Gauges"),
-            tr(pt, "Espelho", "Mirror"), tr(pt, "Telemetria", "Telemetry")
+            tr(lay.pt, "Mapa", "Map"), tr(lay.pt, "Tempos", "Times"), tr(lay.pt, "Painel", "Gauges"),
+            tr(lay.pt, "Espelho", "Mirror"), tr(lay.pt, "Telemetria", "Telemetry")
         };
         const bool toggle_vals[5] = {hud_map_, hud_time_, hud_meter_, hud_mirror_, hud_telemetry_};
-        const float r2y = r1y + r1h + 4.0f, r2h = 15.0f;
-        const float tog_w = std::floor((pw - pad * 2.0f - gap * 4.0f) / 5.0f);
+        const float r2y = div1_y + 2.0f;
+        const float tog_w = std::floor((lay.pw - kPadX * 2.0f - kTogGap * 4.0f) / 5.0f);
+        const Color kDotOff{kInk3.r, kInk3.g, kInk3.b, 86};
         for (int i = 0; i < 5; ++i) {
-            const gt3r::UiRect r{px + pad + float(i) * (tog_w + gap), r2y, tog_w, r2h};
+            const gt3r::UiRect r{lay.px + kPadX + float(i) * (tog_w + kTogGap), r2y, tog_w, r2h};
             const bool on = toggle_vals[i];
-            const bool hov = hovering && r.contains(mx, my);
-            if (hov) ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurfaceHover);
-            const float dot_x = r.x + 8.0f, dot_y = r.y + r.h * 0.5f;
-            ui.fill_circle(dot_x, dot_y, 2.6f, on ? kEmerald : Color{95, 100, 114, 180});
-            ui.text(dot_x + 7.0f, r.y + 3.5f, toggle_names[i], on ? kTextPrimary : kTextMuted);
+            const bool hov = lay.hovering && r.contains(lay.mx, lay.my);
+            if (i > 0) ui.fill(r.x - 1.0f, r.y + 3.0f, 1.0f, r.h - 6.0f, kHair1);
+            if (hov) ui.fill(r.x, r.y, r.w, r.h, kRowHover);
+            const float max_tw = std::max(0.0f, r.w - (kDotR * 2.0f + kDotGap + 6.0f));
+            const std::string lbl = Ui::clip_scaled(toggle_names[i], max_tw, TextScale::Body);
+            const float tw = Ui::text_scaled_width(lbl, TextScale::Body);
+            const float content_w = kDotR * 2.0f + kDotGap + tw;
+            const float start_x = std::floor(r.x + (r.w - content_w) * 0.5f);
+            ui.fill_circle(start_x + kDotR, r.y + r.h * 0.5f, kDotR, on ? kGtEmerald : kDotOff);
+            ui.text_scaled(start_x + kDotR * 2.0f + kDotGap, std::floor(r.y + (r.h - lay.body_h) * 0.5f),
+                           lbl, TextScale::Body, on ? kInk1 : hov ? kInk2 : kInk3);
             pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Toggle, i, 0});
         }
+    }
 
 #if GT3R_XR
-        // Row 3 (VR only): 4 live HUD quad controls (Distância, Tamanho, Altura, Lateral).
-        if (has_vr) {
-            const gt3r::xr::Settings& st = app.xr()->settings();
-            const float div_y = r2y + r2h + 3.0f;
-            ui.fill(px + pad, div_y, pw - pad * 2.0f, 1.0f, kBorderHair);
-            const float r3y = div_y + 3.0f;
-            const float col_w = std::floor((pw - pad * 2.0f - gap * 3.0f) / 4.0f);
-            struct VrCtrl { const char* name; float val; float step; const char* fmt; };
-            const VrCtrl ctrls[4] = {
-                {tr(pt, "Distância", "Distance"), st.hud_distance, 0.10f, "%.1fm"},
-                {tr(pt, "Tamanho", "Size"),       st.hud_width,    0.10f, "%.1fm"},
-                {tr(pt, "Altura", "Height"),     -st.hud_drop,     0.04f, "%+.2fm"},
-                {tr(pt, "Lateral", "Offset"),     st.hud_offset_x, 0.05f, "%+.2fm"},
-            };
-            for (int i = 0; i < 4; ++i) {
-                const float cx = px + pad + float(i) * (col_w + gap);
-                ui.text_center_in(cx, col_w, r3y, ctrls[i].name, kTextMuted);
-                const float by = r3y + 9.0f, bh = 13.0f, bw = 18.0f;
-                const gt3r::UiRect minus_r{cx, by, bw, bh};
-                const gt3r::UiRect plus_r{cx + col_w - bw, by, bw, bh};
-                const bool hov_m = hovering && minus_r.contains(mx, my);
-                const bool hov_p = hovering && plus_r.contains(mx, my);
-                ui.fill_round(minus_r.x, minus_r.y, minus_r.w, minus_r.h, 3, hov_m ? kSurfaceFocus : kSurface);
-                ui.fill_round(plus_r.x, plus_r.y, plus_r.w, plus_r.h, 3, hov_p ? kSurfaceFocus : kSurface);
-                ui.text_center_in(minus_r.x, minus_r.w, by + 2.0f, "-", kTextPrimary);
-                ui.text_center_in(plus_r.x, plus_r.w, by + 2.0f, "+", kTextPrimary);
-                char vbuf[20];
-                std::snprintf(vbuf, sizeof vbuf, ctrls[i].fmt, double(ctrls[i].val));
-                ui.text_center_in(cx + bw, col_w - bw * 2.0f, by + 2.0f, vbuf, kTextPrimary);
-                pause_hud_buttons_.push_back({minus_r, PauseHudButton::Kind::VrDelta, i, -ctrls[i].step});
-                pause_hud_buttons_.push_back({plus_r, PauseHudButton::Kind::VrDelta, i, +ctrls[i].step});
+    void draw_pause_vr_steppers_row(App& app, Ui& ui, const PausePanelLayout& lay, float div2_y) {
+        using namespace ui_v4;
+        constexpr float kPadX = 8.0f;
+        constexpr float kColGap = 8.0f;
+        constexpr float kStepBtnW = 17.0f;
+        constexpr float kStepBtnH = 14.0f;
+
+        const gt3r::xr::Settings& st = app.xr()->settings();
+        ui.fill(lay.px + kPadX, div2_y, lay.pw - kPadX * 2.0f, 1.0f, kHair1);
+        const float r3_lbl_y = div2_y + 3.0f;
+        const float r3_btn_y = div2_y + 13.0f;
+        const float col_w = std::floor((lay.pw - kPadX * 2.0f - kColGap * 3.0f) / 4.0f);
+        struct VrCtrl { const char* name; float val; float step; const char* fmt; };
+        const VrCtrl ctrls[4] = {
+            {tr(lay.pt, "Distância", "Distance"), st.hud_distance, 0.10f, "%.1fm"},
+            {tr(lay.pt, "Tamanho", "Size"),       st.hud_width,    0.10f, "%.1fm"},
+            {tr(lay.pt, "Altura", "Height"),     -st.hud_drop,     0.04f, "%+.2fm"},
+            {tr(lay.pt, "Lateral", "Offset"),     st.hud_offset_x, 0.05f, "%+.2fm"},
+        };
+        const auto draw_step_btn = [&](const gt3r::UiRect& br, std::string_view sym, bool hot) {
+            ui.fill_round(br.x, br.y, br.w, br.h, kRadius, hot ? kTrackBg : kRowHover);
+            ui.frame_round(br.x, br.y, br.w, br.h, kRadius, 1.0f, hot ? kHair3 : kHair2);
+            ui.text_scaled_center_in(br.x, br.w, std::floor(br.y + (br.h - lay.meta_h) * 0.5f), sym, TextScale::Meta,
+                                     hot ? kInk1 : kInk2);
+        };
+        for (int i = 0; i < 4; ++i) {
+            const float cx = lay.px + kPadX + float(i) * (col_w + kColGap);
+            if (i > 0) {
+                ui.fill(cx - kColGap * 0.5f, div2_y + 3.0f, 1.0f, (lay.py + lay.ph - 4.0f) - (div2_y + 3.0f), kHair1);
             }
+            const gt3r::UiRect minus_r{cx, r3_btn_y, kStepBtnW, kStepBtnH};
+            const gt3r::UiRect plus_r{cx + col_w - kStepBtnW, r3_btn_y, kStepBtnW, kStepBtnH};
+            const bool hov_m = lay.hovering && minus_r.contains(lay.mx, lay.my);
+            const bool hov_p = lay.hovering && plus_r.contains(lay.mx, lay.my);
+            ui.text_scaled_center_in(cx, col_w, r3_lbl_y, ctrls[i].name, TextScale::Meta,
+                                     (hov_m || hov_p) ? kInk2 : kInk3);
+            draw_step_btn(minus_r, "-", hov_m);
+            draw_step_btn(plus_r, "+", hov_p);
+            const float shown_val = std::abs(ctrls[i].val) < 0.0005f ? 0.0f : ctrls[i].val;
+            char vbuf[20];
+            std::snprintf(vbuf, sizeof vbuf, ctrls[i].fmt, double(shown_val));
+            ui.text_scaled_center_in(cx + kStepBtnW, col_w - kStepBtnW * 2.0f,
+                                     std::floor(r3_btn_y + (kStepBtnH - lay.meta_h) * 0.5f), vbuf, TextScale::Meta, kInk1);
+            pause_hud_buttons_.push_back({minus_r, PauseHudButton::Kind::VrDelta, i, -ctrls[i].step});
+            pause_hud_buttons_.push_back({plus_r, PauseHudButton::Kind::VrDelta, i, +ctrls[i].step});
+        }
+    }
+#endif
+
+    void draw_pause_hud_panel(App& app, Ui& ui) {
+        using namespace ui_v4;
+        pause_hud_buttons_.clear();
+        pause_hud_rect_ = {};
+
+        PausePanelLayout lay;
+        lay.pt = ui_pt(app.config());
+#if GT3R_XR
+        lay.has_vr = app.xr() != nullptr;
+#endif
+        const float W = ui.width();
+        lay.pw = std::min(W - 24.0f, 540.0f);
+        // Stay strictly in the safe band y >= 282 below the native GT4 Pause menu (~y=278):
+        // VR panel is 72u tall -> py = 284 (6u clear margin below Exit); flat panel is 44u -> py = 312.
+        lay.ph = lay.has_vr ? 72.0f : 44.0f;
+        lay.px = std::floor((W - lay.pw) * 0.5f);
+        lay.py = std::max(282.0f, std::floor(Ui::kHeight - lay.ph - 4.0f));
+        lay.meta_h = Ui::text_scaled_height(TextScale::Meta);
+        lay.body_h = Ui::text_scaled_height(TextScale::Body);
+
+        pause_hud_rect_ = {lay.px, lay.py, lay.pw, lay.ph};
+        ui.touch_first(pause_hud_rect_);
+
+        // V4 opaque motorsport plate (kDrawerBg, 2u corners, 1u hairline border) so native GT4
+        // speedometer, tachometer and pedal gauges never bleed through behind Pause controls.
+        ui.fill_round(lay.px, lay.py, lay.pw, lay.ph, kRadius, kDrawerBg);
+        ui.frame_round(lay.px, lay.py, lay.pw, lay.ph, kRadius, 1.0f, kHair2);
+        ui.fill(lay.px + 1.0f, lay.py, lay.pw - 2.0f, 1.0f, kHair3);
+
+        lay.hovering = app.mouse_at(lay.mx, lay.my);
+        for (const gt3r::PointerInput::Action& a : app.pointer()) {
+            if (a.kind == gt3r::PointerInput::Action::Kind::Hover || a.kind == gt3r::PointerInput::Action::Kind::Click) {
+                lay.mx = a.x, lay.my = a.y, lay.hovering = true;
+            }
+        }
+
+        const float r1y = lay.py + (lay.has_vr ? 3.0f : 4.0f);
+        constexpr float r1h = 17.0f;
+        constexpr float r2h = 15.0f;
+        draw_pause_presets_row(ui, lay, r1y, r1h);
+
+        const float div1_y = r1y + r1h + 2.0f;
+        draw_pause_toggles_row(ui, lay, div1_y, r2h);
+
+#if GT3R_XR
+        if (lay.has_vr) {
+            const float div2_y = div1_y + 2.0f + r2h + 2.0f;
+            draw_pause_vr_steppers_row(app, ui, lay, div2_y);
         }
 #endif
     }

@@ -133,7 +133,7 @@ VrProfileState vr_profile_state(App& app, bool pt) {
         {
             "Ultra",
             "72 Hz",
-            "115% · 4x MSAA",
+            "115% · 4x",
             tr(pt, "Máxima nitidez para Time Trial: 72 Hz, resolução 115% por olho, MSAA 4x e tela 2D em 1440p.",
                "Maximum sharpness for Time Trial: 72 Hz, 115% eye resolution, 4x MSAA and 1440p 2D screen."),
             out.active_index == 0,
@@ -141,7 +141,7 @@ VrProfileState vr_profile_state(App& app, bool pt) {
         {
             tr(pt, "Alto", "High"),
             "72 Hz",
-            "100% · 4x MSAA",
+            "100% · 4x",
             tr(pt, "Equilíbrio ideal para corridas com 6 carros: 72 Hz estáveis, resolução 100% e MSAA 4x.",
                "Balanced for 6-car races: steady 72 Hz, 100% eye resolution and 4x MSAA."),
             out.active_index == 1,
@@ -149,17 +149,17 @@ VrProfileState vr_profile_state(App& app, bool pt) {
         {
             "Performance",
             "90 Hz",
-            "100% · 2x MSAA",
+            "100% · 2x",
             tr(pt, "Máxima fluidez de movimento no Quest 3: 90 Hz nativos, resolução 100% e MSAA 2x.",
                "Maximum motion smoothness on Quest 3: native 90 Hz, 100% eye resolution and 2x MSAA."),
             out.active_index == 2,
         },
         {
             tr(pt, "Personalizado", "Custom"),
-            out.active_index == 3 ? (std::to_string(s.refresh_hz) + " Hz") : tr(pt, "Manual", "Manual"),
+            out.active_index == 3 ? (std::to_string(s.refresh_hz) + " Hz") : std::string(),
             out.active_index == 3
                 ? (std::to_string(scale_pct) + "% · " + (active_msaa > 1 ? std::to_string(active_msaa) + "x" : "Off"))
-                : tr(pt, "Abrir Avançado", "Open Advanced"),
+                : tr(pt, "Ajuste manual", "Manual setup"),
             tr(pt, "Ajuste fino no bloco Avançado abaixo (taxa de atualização, resolução por olho, MSAA e FFR).",
                "Fine-tune individual knobs in the Advanced section below (refresh rate, eye scale, MSAA and FFR)."),
             out.active_index == 3,
@@ -256,8 +256,24 @@ void vr_display_rows(App& app, SettingsList& primary, SettingsList& advanced) {
 
     SettingsList vr;
 
-    // --- 1. VR HUD & Time Trial ---
-    vr.heading(tr(pt, "HUD e Time Trial", "HUD & Time Trial"));
+    // --- 1. VR Room & Track HUD (LoftTheme promoted to row #1 so room swaps preview live) ---
+    vr.heading(tr(pt, "Ambiente VR e HUD de Pista", "VR Room & Track HUD"));
+    {
+        std::vector<std::string> theme_names;
+        theme_names.reserve(gt3r::xr::kLoftThemeCount);
+        for (int ti = 0; ti < gt3r::xr::kLoftThemeCount; ++ti) {
+            const auto& info = gt3r::xr::loft_theme_info(static_cast<gt3r::xr::LoftTheme>(ti));
+            theme_names.emplace_back(pt ? info.name_pt : info.name_en);
+        }
+        const size_t cur_theme = std::min(size_t(s.loft_theme), size_t(gt3r::xr::kLoftThemeCount - 1));
+        vr.choice(tr(pt, "Ambiente VR dos menus", "VR menu room"), theme_names, cur_theme,
+                  tr(pt, "Troca instantaneamente a sala 3D ao redor da tela de menus (Box F1, Showroom GT, Loft ou Cinema).",
+                     "Instantly swaps the 3D room around the menu screen (F1 Garage, GT Showroom, Modern Loft, or Dark Cinema)."),
+                  [set](size_t i) {
+                      set([&](Settings& n) { n.loft_theme = static_cast<gt3r::xr::LoftTheme>(i); });
+                  })
+            .enabled = s.loft_room;
+    }
     vr.choice(tr(pt, "Preset do HUD", "HUD preset"),
               {tr(pt, "Completo", "Full"), "Time Trial", tr(pt, "Minimalista", "Minimal"), tr(pt, "Tela Limpa", "Clean VR")},
               size_t(std::clamp(s.hud_preset, 0, 3)),
@@ -417,22 +433,6 @@ void vr_display_rows(App& app, SettingsList& primary, SettingsList& advanced) {
               tr(pt, "Renderiza o ambiente da garagem 3D ao redor dos menus em VR.",
                  "Renders the 3D garage showroom around the menus in VR."),
               [set](bool on) { set([&](Settings& n) { n.loft_room = on; }); });
-    {
-        std::vector<std::string> theme_names;
-        theme_names.reserve(gt3r::xr::kLoftThemeCount);
-        for (int ti = 0; ti < gt3r::xr::kLoftThemeCount; ++ti) {
-            const auto& info = gt3r::xr::loft_theme_info(static_cast<gt3r::xr::LoftTheme>(ti));
-            theme_names.emplace_back(pt ? info.name_pt : info.name_en);
-        }
-        const size_t cur_theme = std::min(size_t(s.loft_theme), size_t(gt3r::xr::kLoftThemeCount - 1));
-        vr.choice(tr(pt, "Ambiente VR dos menus", "VR menu room"), theme_names, cur_theme,
-                  tr(pt, "Troca instantaneamente a sala 3D ao redor da tela de menus (Box F1, Showroom GT, Loft ou Cinema).",
-                     "Instantly swaps the 3D room around the menu screen (F1 Garage, GT Showroom, Modern Loft, or Dark Cinema)."),
-                  [set](size_t i) {
-                      set([&](Settings& n) { n.loft_theme = static_cast<gt3r::xr::LoftTheme>(i); });
-                  })
-            .enabled = s.loft_room;
-    }
     vr.toggle(tr(pt, "Tela virtual curva", "Curved virtual screen"), s.curved_screen,
               tr(pt, "Curva", "Curved"), tr(pt, "Plana", "Flat"),
               tr(pt, "Curva a tela dos menus em torno da visão para leitura mais confortável.",

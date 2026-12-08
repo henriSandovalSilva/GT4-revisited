@@ -37,7 +37,7 @@ using gt3r::json::Value;
 namespace scene = gt3r::scene;
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr float kScenerySectorSize = 40.0f;
+constexpr float kScenerySectorSize = 180.0f;
 constexpr u32 kMaxCourseTextureDim = 4096;
 
 void put32(Bytes& b, size_t o, u32 v) {
@@ -1380,10 +1380,12 @@ Bytes make_synthetic_env0(const db::ModCourseDef& def) {
     Bytes b(0x1800, 0);
     b[0] = 'E', b[1] = 'n', b[2] = 'v', b[3] = '0';
 
-    // Flags at +0x10: bit 0 = car light 0, bit 11 = scene light 0, bit 15 = night.
+    // Flags at +0x10: bit 0 = car light 0, bit 10 (0x400) = sun disc & glare (daytime),
+    // bit 11 = scene light 0, bit 15 = night.
     // Glow filter (+0x1750) stays zeroed (disabled for Quest 3 performance).
     u32 flags = 1u | (1u << 11);
     if (def.night) flags |= 0x8000u;
+    else flags |= 0x400u;
     put32(b, 0x10, flags);
 
     putf(b, 0x20, def.far_clip);
@@ -1414,15 +1416,21 @@ Bytes make_synthetic_env0(const db::ModCourseDef& def) {
     putf(b, 0xD0 + 0x50, 180.0f); // cutoff
     putf(b, 0xD0 + 0x54, 1.0f);   // c0
 
-    // Sun glare params (+0x9C0..+0x9E8)
+    // Sun glare & disc params (+0x9C0..+0x9E8)
     putf3(b, 0x9C0, def.sun_color);
-    putf(b, 0x9CC, 0.5f);
+    putf(b, 0x9CC, def.night ? 0.0f : 0.45f);  // glare weight
+    putf(b, 0x9D0, def.night ? 0.0f : 0.28f);  // glare angular half-size
+    putf(b, 0x9D4, def.night ? 0.0f : 0.045f); // sun disc angular radius
+    putf(b, 0x9D8, def.night ? 0.0f : 0.90f);  // sun disc gain
     putf(b, 0x9DC, def.sun_elevation);
     putf(b, 0x9E0, def.sun_azimuth);
+    put32(b, 0x9E4, 0u);                       // style 0: race/glare.img
+    putf(b, 0x9E8, 8.0f);                      // occlusion test box (px)
 
     // Car shadows (+0xA60..+0xA78, +0xAB0 / +0xAB8)
+    const float shadow_alpha = def.night ? def.shadow_alpha : std::clamp(std::max(def.shadow_alpha, 0.75f), 0.0f, 0.92f);
     putf3(b, 0xA60, {0.0f, 0.0f, 0.0f});
-    putf(b, 0xA6C, def.shadow_alpha);
+    putf(b, 0xA6C, shadow_alpha);
     putf(b, 0xA70, def.sun_elevation);
     putf(b, 0xA74, def.sun_azimuth);
     putf(b, 0xA78, def.shadow_length);
@@ -1439,10 +1447,16 @@ Bytes make_synthetic_env0(const db::ModCourseDef& def) {
     putf(b, 0xAC0, 1.0f), putf(b, 0xAC4, 1.0f);
     putf(b, 0xAC8, 1.0f), putf(b, 0xACC, 1.0f);
 
-    // Scene light 0 (+0xAD0)
+    // Scene light 0 (+0xAD0): crisp directional sun contrast in daytime while preserving night tracks.
+    const float scene_sun_gain = def.night ? 1.0f : 1.15f;
+    const std::array<float, 3> scene_diffuse{
+        def.sun_color[0] * scene_sun_gain,
+        def.sun_color[1] * scene_sun_gain,
+        def.sun_color[2] * scene_sun_gain,
+    };
     putf3(b, 0xAD0, sun_dir);
     putf3(b, 0xAE0, def.ambient_color);
-    putf3(b, 0xAF0, def.sun_color);
+    putf3(b, 0xAF0, scene_diffuse);
     putf3(b, 0xB00, spec);
 
     // Panorama lookup (+0xEC0) & view flags (+0xF30)
@@ -1919,8 +1933,8 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
                 p.alpha_ref = alpha_ref;
                 if ((flags & scene::kUnlit) == 0) {
                     p.material.valid = true;
-                    p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
-                    p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
+                    p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.35f;
+                    p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 1.15f;
                 }
                 blended_mesh.primitives.push_back(p);
                 continue;
@@ -2164,8 +2178,8 @@ GltfCourse load_gltf_course(ByteSpan glb_bytes, const db::ModCourseDef& def, con
             p.alpha_ref = mb.alpha_ref;
             if ((mk.flags & scene::kUnlit) == 0) {
                 p.material.valid = true;
-                p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.55f;
-                p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 0.85f;
+                p.material.ambient[0] = p.material.ambient[1] = p.material.ambient[2] = 0.35f;
+                p.material.diffuse[0] = p.material.diffuse[1] = p.material.diffuse[2] = 1.15f;
             }
             mesh.indices.insert(mesh.indices.end(), mb.indices.begin(), mb.indices.end());
             mesh.primitives.push_back(p);

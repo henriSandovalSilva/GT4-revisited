@@ -43,8 +43,10 @@
 namespace gt4r {
 
 using gt3r::Color;
+using gt3r::GradStop;
 using gt3r::MenuInput;
 using gt3r::PadButton;
+using gt3r::TextScale;
 using gt3r::Ui;
 namespace colors = gt3r::colors;
 
@@ -175,7 +177,17 @@ public:
 
     // What the mouse did since the last frame (UI units), for the page on top.
     const std::vector<gt3r::PointerInput::Action>& pointer() const { return pointer_actions_; }
-    bool mouse_at(float& x, float& y) const { return !cursor_hidden_ && pointer_.hover_pos(x, y); }
+    bool mouse_at(float& x, float& y) const {
+#if GT3R_XR
+        if (xr_) {
+            if (!xr_pointer_on_) return false;
+            x = xr_pointer_x_;
+            y = xr_pointer_y_;
+            return true;
+        }
+#endif
+        return !cursor_hidden_ && pointer_.hover_pos(x, y);
+    }
     SDL_Window* window() { return window_; }
     bool touch_ui() const { return touch_ui_; } // phones and tablets: a touch screen, the on-screen controls
     // The on-screen controls' settings ([touch], input/touch_controls.h), applied at once and kept in config.ini.
@@ -194,10 +206,10 @@ public:
     }
     // The page's "< Back" (page_header) as drawn this frame, UI units: a click or tap on it is Triangle on the next.
     void set_back_button(const gt3r::UiRect& r) { back_button_ = r; }
-    // Whether a point is on that "< Back" (the header's height, a little past its sides: a finger's reach).
+    // Whether a point is on that "< Back" (the drawn button plus a 4-unit reach around it).
     bool on_back_button(float x, float y) const {
         const gt3r::UiRect& b = back_button_;
-        return b.w > 0 && x >= b.x - 4 && x < b.right() + 4 && y >= 0 && y < 22;
+        return b.w > 0 && b.h > 0 && x >= b.x - 4 && x < b.right() + 4 && y >= b.y - 4 && y < b.bottom() + 4;
     }
     // The on-screen controls' overlay: a screen's own button moved clear of them (clear_above) or drawn in the window's bars
     // beside the game area (draw_whole_window).
