@@ -31,6 +31,9 @@
 #include "gt4r/app/race_world.h"
 #include "gt4r/app/world_record.h"
 #include "gt4r/app/race_vr.h"
+#include "gt4r/app/settings_vr.h"
+#include "gt4r/app/ui/settings_ui.h"
+#include "gt4r/app/ui_lang.h"
 #include "gt4r/audio/app_sound.h"
 #include "gt4r/audio/race_playlist.h"
 #include "gt4r/audio/race_sound.h"
@@ -1695,18 +1698,21 @@ public:
             l.look = std::atan2(l.forward.x * cr.x + l.forward.y * cr.y + l.forward.z * cr.z,
                                 l.forward.x * cf.x + l.forward.y * cf.y + l.forward.z * cf.z);
         }
-        if (app_ && app_->sound()) {
+        if (app_ && app_->sound() && (!audio_opts_synced_ || audio_opts_stereo_ != vr_stereo_active_)) {
             gt3r::VoiceMixer& mixer = app_->audio().voices();
             const std::string dsp = app_->config().get("audio", "engine_dsp").value_or("on");
             mixer.set_engine_dsp(dsp != "off" && dsp != "0" && dsp != "false");
             const std::optional<std::string> hrtf_cfg = app_->config().get("audio", "hrtf");
             const bool hrtf_on = hrtf_cfg ? (*hrtf_cfg != "off" && *hrtf_cfg != "0" && *hrtf_cfg != "false") : vr_stereo_active_;
             mixer.set_hrtf(hrtf_on);
+            audio_opts_synced_ = true;
+            audio_opts_stereo_ = vr_stereo_active_;
         }
         const sim::Session* rerun = replaying_ && rerun_ ? world_->session() : nullptr; // (the race run again: its hits, wheels, torques)
         world_->present(cars, &l, int(heard), live, rerun ? rerun : replaying_ && behind_ ? &behind_->session() : nullptr);
     }
     void pause_sound(bool paused) {
+        if (!paused) audio_opts_synced_ = false; // re-sync audio DSP/HRTF options once on resume from Pause/Settings
         if (audio::RaceSound* sound = world_->sound()) sound->pause(paused);
         if (audio::Narration* n = narration(); n && narrating_) paused ? n->pause() : n->resume();
     }
@@ -3105,9 +3111,13 @@ public:
                 vr_cockpit.draw_default = (*stereo_seat() == race::VrSeat::InCar) && st.default_cockpit && !world_->is_open_top(f) && !cockpit.has_interior;
                 if (vr_cockpit.draw_default) {
                     race::VrSeatOptions place;
-                    place.level_horizon = st.level_horizon;
+                    // DefaultCockpit is part of the car body: always tilt with the car rather than floating level on hills/banking.
+                    place.level_horizon = false;
                     if (cockpit.seat) {
-                        place.seat = gt3r::render::Vec3{(*cockpit.seat)[0], (*cockpit.seat)[1] + st.seat_height, (*cockpit.seat)[2] - st.seat_forward};
+                        const bool use_car_x = (st.seat_side == gt3r::xr::SeatSide::Car) ||
+                                               (st.seat_side == gt3r::xr::SeatSide::Center && cockpit.has_interior);
+                        const float seat_x = use_car_x ? (*cockpit.seat)[0] : st.seat(0).x;
+                        place.seat = gt3r::render::Vec3{seat_x, (*cockpit.seat)[1] + st.seat_height, (*cockpit.seat)[2] - st.seat_forward};
                         if (cockpit.seat_in_body_frame) place.seat_origin = body_origin;
                     } else {
                         place.seat = st.seat(0);
@@ -3146,6 +3156,7 @@ public:
         }
     }
     bool vr_race_2d_drawn() const { return vr_race_2d_drawn_; }
+    bool vr_stereo_active() const { return vr_stereo_active_; }
 
     // Where the followed car's driver sits across it: its figure's seat (metres right of the centre line); none without a figure.
     std::optional<float> driver_x() const {
@@ -3918,6 +3929,8 @@ private:
     std::optional<race::ViewPose> vr_head_pose_;
     bool vr_stereo_active_ = false;
     bool vr_race_2d_drawn_ = false;
+    bool audio_opts_synced_ = false;
+    bool audio_opts_stereo_ = false;
     Setup setup_;
     std::unique_ptr<RaceWorld> world_;
     std::vector<race::CarInput> inputs_;
@@ -4674,9 +4687,10 @@ public:
         if (playing()) {
             hud_toast_time_ = std::max(0.0, hud_toast_time_ - dt);
             // Right Grip (R1) while driving: live-cycle HUD presets (Full -> Time Trial -> Minimal -> Clean VR).
-            // Guard against keyboard E (which is both menu R1 and race R2 Shift Up).
+            // Guard against keyboard E (which is both menu R1 and race R2 Shift Up), while still allowing GT3 layout
+            // where race_pad == menu_pad (race_uses_menu_pad == true).
             const gt3r::PadState& rp = app.input().race_pad(0);
-            if (m.pressed(PadButton::R1) && !rp.down(PadButton::R2) && !rp.down(PadButton::R1)) {
+            if (m.pressed(PadButton::R1) && !rp.down(PadButton::R2) && (!rp.down(PadButton::R1) || app.input().race_uses_menu_pad(0))) {
                 apply_hud_preset(app, (hud_preset_ + 1) % 4, true, true);
             }
             // Hold Select (or L3+R3 on Quest Touch Plus) 0.6s in Time Trial / Free Run: instant lap restart preserving best lap & ghost.
@@ -4689,7 +4703,7 @@ public:
                     race_->begin_run(spectator_);
                     result_tried_ = false, result_.reset(), reported_ = false;
                     clock_ = 0;
-                    hud_toast_ = "Volta reiniciada", hud_toast_time_ = 1.2;
+                    hud_toast_ = tr(ui_pt(app.config()), "Volta reiniciada", "Lap restarted"), hud_toast_time_ = 1.2;
                     return;
                 }
             } else {
@@ -4914,7 +4928,9 @@ public:
                 hud_state_.show_map = d.map && hud_map_, hud_state_.show_time = d.time && hud_time_, hud_state_.show_lap = d.lap && hud_lap_;
                 hud_state_.show_position = d.position && hud_position_, hud_state_.show_meter = d.meter && hud_meter_, hud_state_.show_car_name = d.car_name;
                 hud_state_.show_telemetry = hud_telemetry_;
-                hud_state_.compact_meter = hud_compact_;
+                // In stereo VR cockpit view, use the bottom-right compact meter so the 2D dials never
+                // cover the 3D F1/GT steering wheel with conflicting stereo vergence.
+                hud_state_.compact_meter = hud_compact_ || (race_->vr_stereo_active() && hud_state_.driver_view);
                 hud_state_.show_alerts = hud_alerts_;
                 hud_state_.show_mirror = hud_mirror_;
                 hud_state_.replay_display = race_->viewing() && race_->view().style() == race::ReplayStyle::Display;
@@ -5094,7 +5110,7 @@ public:
             if (free_photo_allowed()) draw_free_photo_hint(app, ui);
         } else {
             if (song_shown_ > 0) draw_song(app, ui, false), hud_2d_drawn = true;
-            if (hud_toast_time_ > 0 || quick_restart_hold_ > 0.12) draw_hud_toast(ui), hud_2d_drawn = true;
+            if (hud_toast_time_ > 0 || quick_restart_hold_ > 0.12) draw_hud_toast(app, ui), hud_2d_drawn = true;
         }
         if (!paused_ && replay_paused_ && free_photo_allowed()) draw_free_photo_hint(app, ui), hud_2d_drawn = true; // (a replay held still)
 #if GT3R_XR
@@ -5653,13 +5669,17 @@ private:
         std::string title, artist;
         if (!song.valid() || !sound->song_info(song, title, artist)) return;
         if (title.empty()) title = artist, artist.clear();
+        const bool pt = ui_pt(app.config());
         const float W = ui.width();
-        const std::string prev = controls ? Ui::expand_prompts("{L1}  Previous") : "", next = controls ? Ui::expand_prompts("Next  {R1}") : "";
+        const std::string prev = controls ? Ui::expand_prompts(tr(pt, "{L1}  Anterior", "{L1}  Previous")) : "",
+                          next = controls ? Ui::expand_prompts(tr(pt, "Próxima  {R1}", "Next  {R1}")) : "";
         const float side = controls ? std::ceil(std::max(Ui::text_width(prev), Ui::text_width(next))) + 14 : 0;
         const float text_w = std::max(Ui::text_width(title), Ui::text_width(artist));
         const float pw = std::min(W - 24, std::max(controls ? 300.0f : 160.0f, std::ceil(text_w) + 2 * side + 32));
         const float ph = artist.empty() ? 22.0f : 32.0f, px = std::floor((W - pw) / 2);
-        const float py = std::floor(controls ? (free_photo_allowed() ? 30.0f : 12.0f) : Ui::kHeight * 0.2f);
+        // Stay clear of the in-car rear-view mirror (y = 13.5..60.75 in 360p UI units) when it is enabled.
+        const float pause_y = hud_mirror_ ? 64.0f : (free_photo_allowed() ? 30.0f : 12.0f);
+        const float py = std::floor(controls ? pause_y : Ui::kHeight * 0.2f);
         ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 215});
         ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, 40});
         const float ty = std::floor(py + ph / 2 - Ui::kChar / 2.0f);
@@ -7291,12 +7311,12 @@ private:
     }
     // ---- Wave 9: HUD Presets, Live Pause HUD/VR Panel (ui-ux-guard) & Toast ----
 
-    static const char* hud_preset_label(int p) {
+    static const char* hud_preset_label(int p, bool pt) {
         switch (p) {
             case 1: return "Time Trial";
-            case 2: return "Minimalista";
-            case 3: return "Tela Limpa";
-            default: return "Completo";
+            case 2: return tr(pt, "Minimalista", "Minimal");
+            case 3: return tr(pt, "Tela Limpa", "Clean VR");
+            default: return tr(pt, "Completo", "Full");
         }
     }
     static const char* hud_preset_key(int p) {
@@ -7367,19 +7387,21 @@ private:
             }
         }
         if (show_toast) {
-            hud_toast_ = std::string("HUD: ") + hud_preset_label(hud_preset_);
+            hud_toast_ = std::string("HUD: ") + hud_preset_label(hud_preset_, ui_pt(app.config()));
             hud_toast_time_ = 1.5;
         }
     }
 
-    void draw_hud_toast(Ui& ui) {
+    void draw_hud_toast(App& app, Ui& ui) {
         const bool restarting = quick_restart_hold_ > 0.12;
         if (hud_toast_time_ <= 0 && !restarting) return;
-        const std::string msg = restarting ? "Segure L3+R3 para reiniciar..." : hud_toast_;
+        const bool pt = ui_pt(app.config());
+        const std::string msg = restarting ? tr(pt, "Segure L3+R3 para reiniciar...", "Hold L3+R3 to restart...") : hud_toast_;
         const float alpha = restarting ? 1.0f : float(std::clamp(hud_toast_time_ / 0.25, 0.0, 1.0));
         const float tw = std::ceil(Ui::text_width(msg));
         const float pw = std::max(140.0f, tw + 28.0f), ph = restarting ? 24.0f : 20.0f;
-        const float px = std::floor((ui.width() - pw) * 0.5f), py = 12.0f;
+        const float px = std::floor((ui.width() - pw) * 0.5f);
+        const float py = hud_mirror_ ? 66.0f : 12.0f;
         ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, u8(std::lround(215 * alpha))});
         ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, u8(std::lround(38 * alpha))});
         ui.text_center_in(px, pw, py + (restarting ? 5.0f : 6.0f), msg, Color{232, 234, 240, u8(std::lround(255 * alpha))});
@@ -7391,7 +7413,7 @@ private:
 
     struct PauseHudButton {
         gt3r::UiRect rect;
-        enum class Kind : u8 { Preset, Toggle, VrDelta } kind = Kind::Preset;
+        enum class Kind : u8 { Preset, Toggle, VrDelta, OpenSettings, Recenter } kind = Kind::Preset;
         int id = 0;      // preset 0..3 | toggle 0..4 | vr field 0..3
         float delta = 0; // for VrDelta
     };
@@ -7403,7 +7425,13 @@ private:
             if (a.kind != Kind::Click) continue;
             for (const PauseHudButton& b : pause_hud_buttons_) {
                 if (!b.rect.contains(a.x, a.y)) continue;
-                if (b.kind == PauseHudButton::Kind::Preset) {
+                if (b.kind == PauseHudButton::Kind::OpenSettings) {
+                    app.push(make_settings_screen(app, kDisplayPage));
+                } else if (b.kind == PauseHudButton::Kind::Recenter) {
+#if GT3R_XR
+                    if (gt3r::xr::Session* xr = app.xr()) xr->recenter();
+#endif
+                } else if (b.kind == PauseHudButton::Kind::Preset) {
                     apply_hud_preset(app, b.id, true, false);
                 } else if (b.kind == PauseHudButton::Kind::Toggle) {
                     if (b.id == 0) hud_map_ = !hud_map_;
@@ -7432,23 +7460,27 @@ private:
     }
 
     void draw_pause_hud_panel(App& app, Ui& ui) {
+        using namespace ui_theme;
         pause_hud_buttons_.clear();
         pause_hud_rect_ = {};
+        const bool pt = ui_pt(app.config());
 #if GT3R_XR
         const bool has_vr = app.xr() != nullptr;
 #else
         const bool has_vr = false;
 #endif
         const float W = ui.width();
-        const float pw = std::min(W - 24.0f, 476.0f);
-        const float ph = has_vr ? 96.0f : 60.0f;
+        const float pw = std::min(W - 20.0f, 520.0f);
+        // Keep the Pause HUD strip strictly below the GT4 Pause menu's Exit / Screen Settings buttons (bottom ~y=278 in 360p):
+        // VR panel is 72 px tall -> py = 284 (6 px clean margin below Exit); flat panel is 46 px -> py = 310.
+        const float ph = has_vr ? 72.0f : 46.0f;
         const float px = std::floor((W - pw) * 0.5f);
-        const float py = std::floor(Ui::kHeight - ph - 12.0f);
+        const float py = std::floor(Ui::kHeight - ph - 4.0f);
         pause_hud_rect_ = {px, py, pw, ph};
 
-        // Single translucent dark surface, 6px radius, 1px hairline border (ui-ux-guard).
-        ui.fill_round(px, py, pw, ph, 6, Color{12, 14, 20, 224});
-        ui.frame_round(px, py, pw, ph, 6, 1, Color{255, 255, 255, 34});
+        // Unified AAA translucent obsidian panel (6px radius, 1px hairline border).
+        ui.fill_round(px, py, pw, ph, 6, Color{11, 13, 19, 234});
+        ui.frame_round(px, py, pw, ph, 6, 1, kBorderSubtle);
 
         float mx = -1, my = -1;
         bool hovering = app.mouse_at(mx, my);
@@ -7458,37 +7490,69 @@ private:
             }
         }
 
-        // Row 1: 4 HUD Presets segmented strip.
-        const float pad = 10.0f, gap = 6.0f;
-        const float r1y = py + 8.0f, r1h = 20.0f;
-        const float seg_w = std::floor((pw - pad * 2.0f - gap * 3.0f) / 4.0f);
+        const float pad = 7.0f, gap = 5.0f;
+
+        // Row 1: 4 HUD Preset pills on the left + direct 1-click Recenter & VR Settings buttons on the right.
+        const float r1y = py + 5.0f, r1h = 16.0f;
+        const std::string cfg_lbl = has_vr ? tr(pt, "Config VR >", "VR Settings >")
+                                           : tr(pt, "Opções >", "Settings >");
+        const float cfg_w = std::ceil(Ui::text_width(cfg_lbl)) + 12.0f;
+        const gt3r::UiRect cfg_r{px + pw - pad - cfg_w, r1y, cfg_w, r1h};
+        const bool hov_cfg = hovering && cfg_r.contains(mx, my);
+        ui.fill_round(cfg_r.x, cfg_r.y, cfg_r.w, cfg_r.h, 4, hov_cfg ? Color{255, 196, 40, 42} : kSurface);
+        ui.frame_round(cfg_r.x, cfg_r.y, cfg_r.w, cfg_r.h, 4, 1, hov_cfg ? kAccent : kBorderFocus);
+        ui.text_center_in(cfg_r.x, cfg_r.w, cfg_r.y + 4.0f, cfg_lbl, kAccent);
+        pause_hud_buttons_.push_back({cfg_r, PauseHudButton::Kind::OpenSettings, 0, 0});
+
+        float presets_right = cfg_r.x - gap;
+#if GT3R_XR
+        if (has_vr) {
+            const std::string rec_lbl = tr(pt, "Centralizar", "Recenter");
+            const float rec_w = std::ceil(Ui::text_width(rec_lbl)) + 10.0f;
+            const gt3r::UiRect rec_r{cfg_r.x - gap - rec_w, r1y, rec_w, r1h};
+            const bool hov_rec = hovering && rec_r.contains(mx, my);
+            ui.fill_round(rec_r.x, rec_r.y, rec_r.w, rec_r.h, 4, hov_rec ? kSurfaceFocus : kSurface);
+            ui.frame_round(rec_r.x, rec_r.y, rec_r.w, rec_r.h, 4, 1, hov_rec ? kBorderSubtle : kBorderHair);
+            ui.text_center_in(rec_r.x, rec_r.w, rec_r.y + 4.0f, rec_lbl, hov_rec ? kTextPrimary : kTextSecondary);
+            pause_hud_buttons_.push_back({rec_r, PauseHudButton::Kind::Recenter, 0, 0});
+            presets_right = rec_r.x - gap;
+        }
+#endif
+
+        const float presets_w = std::max(120.0f, presets_right - (px + pad));
+        const float seg_w = std::floor((presets_w - gap * 3.0f) / 4.0f);
         for (int i = 0; i < 4; ++i) {
             const gt3r::UiRect r{px + pad + float(i) * (seg_w + gap), r1y, seg_w, r1h};
             const bool active = hud_preset_ == i;
             const bool hov = hovering && r.contains(mx, my);
             if (active) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 196, 40, 34});
-                ui.frame_round(r.x, r.y, r.w, r.h, 4, 1, Color{255, 196, 40, 150});
+                ui.fill_round(r.x, r.y, r.w, r.h, 4, kAccentSoft);
+                ui.frame_round(r.x, r.y, r.w, r.h, 4, 1, kBorderFocus);
             } else if (hov) {
-                ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 255, 255, 18});
+                ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurfaceHover);
+            } else {
+                ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurface);
             }
-            ui.text_center_in(r.x, r.w, r.y + 6.0f, hud_preset_label(i), active ? colors::kAccent : hov ? colors::kText : Color{186, 190, 200, 255});
+            ui.text_center_in(r.x, r.w, r.y + 4.0f, hud_preset_label(i, pt), active ? kAccent : hov ? kTextPrimary : kTextSecondary);
             pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Preset, i, 0});
         }
 
         // Row 2: 5 direct toggles (dot + clean label).
-        static const char* const kToggleNames[5] = {"Mapa", "Tempos", "Painel", "Espelho", "Telemetria"};
+        const char* toggle_names[5] = {
+            tr(pt, "Mapa", "Map"), tr(pt, "Tempos", "Times"), tr(pt, "Painel", "Gauges"),
+            tr(pt, "Espelho", "Mirror"), tr(pt, "Telemetria", "Telemetry")
+        };
         const bool toggle_vals[5] = {hud_map_, hud_time_, hud_meter_, hud_mirror_, hud_telemetry_};
-        const float r2y = r1y + r1h + 6.0f, r2h = 18.0f;
+        const float r2y = r1y + r1h + 4.0f, r2h = 15.0f;
         const float tog_w = std::floor((pw - pad * 2.0f - gap * 4.0f) / 5.0f);
         for (int i = 0; i < 5; ++i) {
             const gt3r::UiRect r{px + pad + float(i) * (tog_w + gap), r2y, tog_w, r2h};
             const bool on = toggle_vals[i];
             const bool hov = hovering && r.contains(mx, my);
-            if (hov) ui.fill_round(r.x, r.y, r.w, r.h, 4, Color{255, 255, 255, 16});
+            if (hov) ui.fill_round(r.x, r.y, r.w, r.h, 4, kSurfaceHover);
             const float dot_x = r.x + 8.0f, dot_y = r.y + r.h * 0.5f;
-            ui.fill_circle(dot_x, dot_y, 2.8f, on ? Color{80, 227, 145, 255} : Color{95, 100, 114, 180});
-            ui.text(dot_x + 7.0f, r.y + 5.0f, kToggleNames[i], on ? colors::kText : colors::kDim);
+            ui.fill_circle(dot_x, dot_y, 2.6f, on ? kEmerald : Color{95, 100, 114, 180});
+            ui.text(dot_x + 7.0f, r.y + 3.5f, toggle_names[i], on ? kTextPrimary : kTextMuted);
             pause_hud_buttons_.push_back({r, PauseHudButton::Kind::Toggle, i, 0});
         }
 
@@ -7496,32 +7560,32 @@ private:
         // Row 3 (VR only): 4 live HUD quad controls (Distância, Tamanho, Altura, Lateral).
         if (has_vr) {
             const gt3r::xr::Settings& st = app.xr()->settings();
-            const float div_y = r2y + r2h + 5.0f;
-            ui.fill(px + pad, div_y, pw - pad * 2.0f, 1.0f, Color{255, 255, 255, 24});
-            const float r3y = div_y + 5.0f, r3h = 26.0f;
+            const float div_y = r2y + r2h + 3.0f;
+            ui.fill(px + pad, div_y, pw - pad * 2.0f, 1.0f, kBorderHair);
+            const float r3y = div_y + 3.0f;
             const float col_w = std::floor((pw - pad * 2.0f - gap * 3.0f) / 4.0f);
             struct VrCtrl { const char* name; float val; float step; const char* fmt; };
             const VrCtrl ctrls[4] = {
-                {"Distância", st.hud_distance, 0.10f, "%.1fm"},
-                {"Tamanho",   st.hud_width,    0.10f, "%.1fm"},
-                {"Altura",   -st.hud_drop,     0.04f, "%+.2fm"},
-                {"Lateral",   st.hud_offset_x, 0.05f, "%+.2fm"},
+                {tr(pt, "Distância", "Distance"), st.hud_distance, 0.10f, "%.1fm"},
+                {tr(pt, "Tamanho", "Size"),       st.hud_width,    0.10f, "%.1fm"},
+                {tr(pt, "Altura", "Height"),     -st.hud_drop,     0.04f, "%+.2fm"},
+                {tr(pt, "Lateral", "Offset"),     st.hud_offset_x, 0.05f, "%+.2fm"},
             };
             for (int i = 0; i < 4; ++i) {
                 const float cx = px + pad + float(i) * (col_w + gap);
-                ui.text_center_in(cx, col_w, r3y, ctrls[i].name, colors::kDim);
-                const float by = r3y + 11.0f, bh = 15.0f, bw = 18.0f;
+                ui.text_center_in(cx, col_w, r3y, ctrls[i].name, kTextMuted);
+                const float by = r3y + 9.0f, bh = 13.0f, bw = 18.0f;
                 const gt3r::UiRect minus_r{cx, by, bw, bh};
                 const gt3r::UiRect plus_r{cx + col_w - bw, by, bw, bh};
                 const bool hov_m = hovering && minus_r.contains(mx, my);
                 const bool hov_p = hovering && plus_r.contains(mx, my);
-                ui.fill_round(minus_r.x, minus_r.y, minus_r.w, minus_r.h, 3, hov_m ? Color{255, 255, 255, 36} : Color{255, 255, 255, 16});
-                ui.fill_round(plus_r.x, plus_r.y, plus_r.w, plus_r.h, 3, hov_p ? Color{255, 255, 255, 36} : Color{255, 255, 255, 16});
-                ui.text_center_in(minus_r.x, minus_r.w, by + 3.0f, "-", colors::kText);
-                ui.text_center_in(plus_r.x, plus_r.w, by + 3.0f, "+", colors::kText);
+                ui.fill_round(minus_r.x, minus_r.y, minus_r.w, minus_r.h, 3, hov_m ? kSurfaceFocus : kSurface);
+                ui.fill_round(plus_r.x, plus_r.y, plus_r.w, plus_r.h, 3, hov_p ? kSurfaceFocus : kSurface);
+                ui.text_center_in(minus_r.x, minus_r.w, by + 2.0f, "-", kTextPrimary);
+                ui.text_center_in(plus_r.x, plus_r.w, by + 2.0f, "+", kTextPrimary);
                 char vbuf[20];
                 std::snprintf(vbuf, sizeof vbuf, ctrls[i].fmt, double(ctrls[i].val));
-                ui.text_center_in(cx + bw, col_w - bw * 2.0f, by + 3.0f, vbuf, colors::kText);
+                ui.text_center_in(cx + bw, col_w - bw * 2.0f, by + 2.0f, vbuf, kTextPrimary);
                 pause_hud_buttons_.push_back({minus_r, PauseHudButton::Kind::VrDelta, i, -ctrls[i].step});
                 pause_hud_buttons_.push_back({plus_r, PauseHudButton::Kind::VrDelta, i, +ctrls[i].step});
             }

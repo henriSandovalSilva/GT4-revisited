@@ -4,6 +4,9 @@
 #include "gt4r/app/app.h"
 #include "gt4r/settings/wheel_choice.h"
 #include "gt4r/app/screen_saves.h"
+#include "gt4r/app/settings_vr.h"
+#include "gt4r/app/ui/settings_ui.h"
+#include "gt4r/app/ui_lang.h"
 #include "gt4r/app/page.h"
 
 #include "base/log.h"
@@ -112,39 +115,70 @@ public:
     }
 
     void render(App& app, Ui& ui) override {
-        if (developer_) page_header(app, ui, "DEVELOPER TOOLS", GT4R_VERSION);
-        else ui.header("GT4 REVISITED", GT4R_VERSION); // (the bottom of the app: nothing to go back to)
+        using namespace ui_theme;
+        const bool pt = ui_pt(app.config());
+        if (last_pt_ != pt) {
+            last_pt_ = pt;
+            build(app);
+        }
+        ui.fill(0, 0, ui.width(), ui.height(), kCanvas);
+        if (developer_) page_header(app, ui, tr(pt, "FERRAMENTAS DEV", "DEVELOPER TOOLS"), GT4R_VERSION, tr(pt, "< Voltar", "< Back"));
+        else {
+            ui.fill(0, 0, ui.width(), 24, kRail);
+            ui.fill(0, 24, ui.width(), 1, kBorderHair);
+            ui.text(16, 8, "GT4 REVISITED", kAccent);
+            const std::string vr_lbl = vr_active_profile_label(app, pt);
+            if (!vr_lbl.empty()) {
+                const float vw = Ui::text_width(vr_lbl);
+                ui.text_right(ui.width() - 14, 8, vr_lbl, kTextSecondary);
+                ui.fill_circle(ui.width() - 14 - vw - 8, 12, 2.5f, kEmerald);
+            } else {
+                ui.text_right(ui.width() - 14, 8, GT4R_VERSION, kTextMuted);
+            }
+        }
         const DiscInfo& d = app.disc()->info();
-        ui.text(24, 34, d.description, colors::kAccent);
-        ui.text(24, 46, (d.serial.empty() ? std::string() : d.key + "  v" + d.version) + (d.verified ? "" : d.modified ? "  (a modified copy)" : "  (not a tested release: some things may not work)"), colors::kDim);
+        ui.text(24, 34, d.description, kTextPrimary);
+        ui.text(24, 46, (d.serial.empty() ? std::string() : d.key + "  v" + d.version) + (d.verified ? "" : d.modified ? tr(pt, "  (cópia modificada)", "  (a modified copy)") : tr(pt, "  (versão não verificada)", "  (not a tested release)")), kTextMuted);
         const float row = items_.size() > 11 ? 20.0f : 22.0f;
         mouse_.begin();
         for (size_t i = 0; i < items_.size(); ++i) {
-            const float y = 78 + float(i) * row;
+            const float y = 74 + float(i) * row;
             const bool on = int(i) == sel_;
-            ui.fill_round(20, y - 4, 300, row - 3, 4, on ? colors::kHighlight : colors::kPanel);
-            ui.text(30, y + 1, items_[i].label, on ? colors::kText : colors::kDim);
-            ui.text_right(312, y + 1, Ui::elide(items_[i].note, 190), colors::kDim);
+            const gt3r::UiRect box{20, y - 3, 304, row - 3};
+            ui.fill_round(box.x, box.y, box.w, box.h, 5, on ? kSurfaceFocus : kSurface);
+            if (on) {
+                ui.frame_round(box.x, box.y, box.w, box.h, 5, 1, kBorderFocus);
+                ui.fill_round(box.x + 1, box.y + 3, 2, box.h - 6, 1, kAccent);
+            } else {
+                ui.frame_round(box.x, box.y, box.w, box.h, 5, 1, kBorderHair);
+            }
+            ui.text(32, y + 1, items_[i].label, on ? kTextPrimary : kTextSecondary);
+            if (!items_[i].note.empty()) {
+                const bool is_vr_settings = items_[i].action == 20;
+                ui.text_right(314, y + 1, Ui::elide(items_[i].note, 175), is_vr_settings ? kAccent : kTextMuted);
+            }
         }
-        mouse_.rows(0, 0, int(items_.size()), 20, 74, 300, row);
-        float y = 82;
+        mouse_.rows(0, 0, int(items_.size()), 20, 71, 304, row);
+        float y = 78;
         if (!items_.empty())
-            for (const std::string& line : Ui::wrap(items_[size_t(std::clamp(sel_, 0, int(items_.size()) - 1))].help, 280)) ui.text(340, y, line, colors::kText), y += 12;
+            for (const std::string& line : Ui::wrap(items_[size_t(std::clamp(sel_, 0, int(items_.size()) - 1))].help, 276)) ui.text(344, y, line, kTextPrimary), y += 13;
         y += 10;
         if (!developer_)
             for (const std::string& line : Ui::wrap(app.disc()->info().game == Game::Prologue
-                                                        ? (app.touch_ui() ? "In the game, tap GT4R menu beside the title to come back here."
-                                                                          : "In the game, press {Select} on the title, or click GT4R menu beside it, to come back here.")
-                                                        : (app.touch_ui() ? "In the game, tap GT4R menu beside the title or Gran Turismo mode's map to come back here."
-                                                                          : "In the game, press {Select} on the title, or click GT4R menu beside it or beside Gran Turismo mode's map, to come back here."),
-                                                    280))
-                ui.text(340, y, line, colors::kDim), y += 12;
+                                                        ? (app.touch_ui() ? tr(pt, "No jogo, toque em GT4R menu ao lado do título para voltar aqui.", "In the game, tap GT4R menu beside the title to come back here.")
+                                                                          : tr(pt, "No jogo, aperte {Select} na tela de título ou clique em GT4R menu para voltar aqui.", "In the game, press {Select} on the title, or click GT4R menu beside it, to come back here."))
+                                                        : (app.touch_ui() ? tr(pt, "No jogo, toque em GT4R menu ao lado do título ou do mapa do Modo GT para voltar aqui.", "In the game, tap GT4R menu beside the title or Gran Turismo mode's map to come back here.")
+                                                                          : tr(pt, "No jogo, aperte {Select} no título ou clique em GT4R menu (ou na pausa da corrida) para abrir as configurações.", "In the game, press {Select} on the title, or use the Pause panel during any race to open VR settings.")),
+                                                    276))
+                ui.text(344, y, line, kTextMuted), y += 12;
         y += 8;
         if (!d.problem.empty())
-            for (const std::string& line : Ui::wrap(d.problem, 280)) ui.text(340, y, line, colors::kBad), y += 12;
-        const std::string error = error_.empty() ? app.last_error() : error_; // (or the disc image that could not be opened)
-        for (const std::string& line : Ui::wrap(error, 280)) ui.text(340, y + 8, line, colors::kBad), y += 12;
-        ui.footer(developer_ ? "{Up/Down}: select  {Cross}: open  {Triangle}: back" : "{Up/Down}: select  {Cross}: open");
+            for (const std::string& line : Ui::wrap(d.problem, 276)) ui.text(344, y, line, kCoral), y += 12;
+        const std::string error = error_.empty() ? app.last_error() : error_;
+        for (const std::string& line : Ui::wrap(error, 276)) ui.text(344, y + 8, line, kCoral), y += 12;
+        ui.fill(0, ui.safe().bottom() - 17, ui.width(), 1, kBorderHair);
+        ui.footer(developer_ ? tr(pt, "{Up/Down}: selecionar  {Cross}: abrir  {Triangle}: voltar", "{Up/Down}: select  {Cross}: open  {Triangle}: back")
+                             : tr(pt, "{Up/Down}: selecionar  {Cross}: abrir", "{Up/Down}: select  {Cross}: open"));
     }
 
 private:
@@ -155,25 +189,28 @@ private:
     void build(App& app) {
         items_.clear();
         disc_ = app.disc();
+        const bool pt = ui_pt(app.config());
+        last_pt_ = pt;
         if (!developer_) {
             const bool prologue = app.disc()->info().game == Game::Prologue;
-            // GT3 Revisited's main menu's order and words for what this app has; Saved games and Controls are this app's own.
-            items_.push_back({"Play", "", prologue ? "Gran Turismo 4 Prologue from the start: the opening movie, then the title." : "Gran Turismo 4 from the start: the opening movie, then the title.", 7});
-            if (prologue) items_.push_back({"Quick race", "", "Arcade's single race on any of its courses with any of its cars. Nothing is saved to your game.", 26});
-            else items_.push_back({"Quick race", "", "Any event of the game with any car: Gran Turismo mode's races, the license tests, the missions and Arcade's single race. Nothing is unlocked and nothing is saved to your game.", 26});
-            // Arcade's Multi-LAN Race at once (Prologue has none).
+            const std::string vr_lbl = vr_active_profile_label(app, pt);
+            items_.push_back({tr(pt, "Jogar", "Play"), "", prologue ? tr(pt, "Gran Turismo 4 Prologue desde a abertura.", "Gran Turismo 4 Prologue from the start: the opening movie, then the title.") : tr(pt, "Gran Turismo 4 completo desde a tela de título.", "Gran Turismo 4 from the start: the opening movie, then the title."), 7});
+            if (prologue) items_.push_back({tr(pt, "Corrida rápida", "Quick race"), "", tr(pt, "Corrida avulsa em qualquer pista com qualquer carro, sem salvar progresso.", "Arcade's single race on any of its courses with any of its cars. Nothing is saved to your game."), 26});
+            else items_.push_back({tr(pt, "Corrida rápida", "Quick race"), "", tr(pt, "Qualquer pista e carro do jogo na hora (Time Trial, Arcade, Licenças e Missões), sem alterar seu save.", "Any event of the game with any car: Gran Turismo mode's races, the license tests, the missions and Arcade's single race. Nothing is unlocked and nothing is saved to your game."), 26});
             if (net::online_disc(app.disc()->info()))
-                items_.push_back({"Online battle", "", "Race other players over the local network or the internet: open a lobby, join one by its code, or find one on the local network.", 28});
-            items_.push_back({"Saved games", "", "Your games: load one, start a new one beside the others, delete one, or move one to or from a PlayStation 2 memory card image.", 9});
-            items_.push_back({"Settings", "", "Display, sound, both players' controls, views and replays, the disc and the save folder.", 20});
-            items_.push_back({"Controls", app.touch_ui() && app.input().device_name(0) == "Keyboard" ? std::string("Touch screen") : app.input().device_name(0), "Which controller drives, the race controls and your own bindings, steering, rumble, triggers and a wheel's force feedback.", 8});
-            items_.push_back({"Mods", app.vfs()->mods().empty() ? std::string() : std::to_string(app.vfs()->mods().size()), "Install mods and texture packs, and choose which are used.", 21});
-            items_.push_back({"Car database", "", "Every car of the disc: its specifications, power and torque, the tune shops' parts and the events it may enter.", 27});
-            items_.push_back({"Save editor", "", "Change a saved game: credits, the garage, licenses, events and more. The save as it was is kept.", 22});
-            items_.push_back({"Discs...", "", "Your disc library: switch to another disc, or add one.", 25});
-            items_.push_back({"Developer tools", "", "Viewers for the disc's cars, courses, menu pages and files, and a race set up by hand.", 23});
-#if !defined(SDL_PLATFORM_IOS) // (iOS apps do not quit themselves: the app switcher closes them)
-            items_.push_back({"Quit", "", "Leave GT4 Revisited.", 4});
+                items_.push_back({tr(pt, "Corrida online", "Online battle"), "", tr(pt, "Corra contra outros jogadores na rede local ou pela internet.", "Race other players over the local network or the internet: open a lobby, join one by its code, or find one on the local network."), 28});
+            items_.push_back({vr_lbl.empty() ? tr(pt, "Configurações", "Settings") : tr(pt, "Configurações VR", "VR Settings"),
+                              vr_lbl,
+                              tr(pt, "Perfis gráficos VR (Ultra 72 Hz, Alto 72 Hz, Performance 90 Hz), HUD, cockpit, áudio, controles e mods.", "VR graphics profiles (Ultra 72 Hz, High 72 Hz, Performance 90 Hz), HUD, cockpit, audio, controls and mods."), 20});
+            items_.push_back({tr(pt, "Jogos salvos", "Saved games"), "", tr(pt, "Carregue um save, crie outro perfil ou importe um Memory Card do PS2.", "Your games: load one, start a new one beside the others, delete one, or move one to or from a PlayStation 2 memory card image."), 9});
+            items_.push_back({tr(pt, "Controles", "Controls"), app.touch_ui() && app.input().device_name(0) == "Keyboard" ? std::string(tr(pt, "Tela de toque", "Touch screen")) : app.input().device_name(0), tr(pt, "Mapeamento de botões, direção, vibração, gatilhos e force feedback.", "Which controller drives, the race controls and your own bindings, steering, rumble, triggers and a wheel's force feedback."), 8});
+            items_.push_back({"Mods", app.vfs()->mods().empty() ? std::string() : std::to_string(app.vfs()->mods().size()), tr(pt, "Instale carros, pistas e pacotes de textura HD, e ajuste prioridades.", "Install mods and texture packs, and choose which are used."), 21});
+            items_.push_back({tr(pt, "Catálogo de carros", "Car database"), "", tr(pt, "Todos os carros do disco com ficha técnica, potência, peças e eventos.", "Every car of the disc: its specifications, power and torque, the tune shops' parts and the events it may enter."), 27});
+            items_.push_back({tr(pt, "Editor de save", "Save editor"), "", tr(pt, "Edite créditos, garagem, licenças e eventos de um save com segurança.", "Change a saved game: credits, the garage, licenses, events and more. The save as it was is kept."), 22});
+            items_.push_back({tr(pt, "Discos...", "Discs..."), "", tr(pt, "Troque ou adicione imagens de disco (.iso / .chd).", "Your disc library: switch to another disc, or add one."), 25});
+            items_.push_back({tr(pt, "Ferramentas dev", "Developer tools"), "", tr(pt, "Visualizador 3D de carros e pistas, explorador de arquivos e corrida manual.", "Viewers for the disc's cars, courses, menu pages and files, and a race set up by hand."), 23});
+#if !defined(SDL_PLATFORM_IOS)
+            items_.push_back({tr(pt, "Sair", "Quit"), "", tr(pt, "Fecha o GT4 Revisited.", "Leave GT4 Revisited."), 4});
 #endif
             return;
         }
@@ -200,6 +237,7 @@ private:
         items_.push_back({"Back", "", "Back to the home screen.", 24});
     }
     bool developer_ = false;
+    bool last_pt_ = true;
     std::vector<Item> items_;
     const Disc* disc_ = nullptr;
     RowPointer mouse_;
